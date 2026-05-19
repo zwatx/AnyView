@@ -249,7 +249,7 @@ def run_video_inference(
             low_confidence=max(0.05, min(confidence * 0.5, 0.25)),
             iou_threshold=0.32,
             fps=effective_fps or fps or 30.0,
-            coast_seconds=0.2,
+            coast_seconds=0.75,
             reacquire_seconds=4.0,
             long_lost_seconds=30.0,
         )
@@ -312,6 +312,7 @@ def run_video_inference(
             _project_detection_to_field(det, homography, video_width, video_height)
         tracks = tracker.update(frame_index, detections, frame)
         det_track_ids = {id(track.detection): track.track_id for track in tracks}
+        current_detection_ids = {id(det) for det in detections}
         tentative_reasons = {
             id(item.detection): item.reason
             for item in getattr(tracker, "tentative_detections", [])
@@ -354,6 +355,44 @@ def run_video_inference(
                 "field_x": round(det.field_x, 4) if det.field_x is not None else None,
                 "field_y": round(det.field_y, 4) if det.field_y is not None else None,
                 "tracking_debug": {"reason": tentative_reasons[id(det)]} if id(det) in tentative_reasons else None,
+            })
+
+        for track in tracks:
+            if track.state != "coasting" or id(track.detection) in current_detection_ids:
+                continue
+            predicted = tracker.predicted_detection(track, frame_index) if hasattr(tracker, "predicted_detection") else track.detection
+            full_track_id = f"{job_id}_{track.track_id}"
+            summary = track_summaries.setdefault(track.track_id, {
+                "track_id": full_track_id,
+                "job_id": job_id,
+                "match_key": match_key,
+                "alliance": predicted.label.lower(),
+                "start_frame": frame_index,
+                "end_frame": frame_index,
+                "lost_count": 0,
+                "reacquired_count": 0,
+            })
+            summary["end_frame"] = frame_index
+            summary["alliance"] = predicted.label.lower()
+            summary["lost_count"] = int(summary.get("lost_count", 0)) + 1
+            track_points.append({
+                "track_id": full_track_id,
+                "frame_index": frame_index,
+                "video_ts": video_ts,
+                "bbox": [round(v, 1) for v in predicted.bbox],
+                "field_x": predicted.field_x,
+                "field_y": predicted.field_y,
+                "confidence": 0.0,
+            })
+            frame_dets.append({
+                "bbox": [round(v, 1) for v in predicted.bbox],
+                "confidence": 0.0,
+                "label": predicted.label,
+                "robot_id": track.track_id,
+                "track_id": full_track_id,
+                "field_x": round(predicted.field_x, 4) if predicted.field_x is not None else None,
+                "field_y": round(predicted.field_y, 4) if predicted.field_y is not None else None,
+                "tracking_debug": {"reason": "coasted_motion_prediction"},
             })
         total_detections += len(frame_dets)
 

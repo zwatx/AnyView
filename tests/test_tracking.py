@@ -20,6 +20,17 @@ def det(label: str, x: float, y: float, conf: float = 0.9) -> Detection:
     )
 
 
+def det_with_bbox(label: str, x: float, y: float, bbox: tuple[float, float, float, float], conf: float = 0.9) -> Detection:
+    return Detection(
+        bbox=bbox,
+        confidence=conf,
+        class_id=0 if label == "red" else 1,
+        label=label,
+        field_x=x,
+        field_y=y,
+    )
+
+
 def ids_by_position(tracks):
     return {(round(t.detection.field_x, 2), round(t.detection.field_y, 2)): t.track_id for t in tracks}
 
@@ -111,7 +122,7 @@ def test_occluded_top_red_does_not_steal_lower_red_reacquisition():
     by_id = {track.track_id: track for track in tracks}
     top_track = tracker.tracks[2]
 
-    assert top_track.state == "lost"
+    assert top_track.state == "coasting"
     assert round(top_track.detection.field_y, 3) == 0.192
     assert all(round(track.detection.field_y or 0, 3) != 0.734 for track in by_id.values())
     assert any(
@@ -165,6 +176,46 @@ def test_active_track_cannot_teleport_across_close_neighbor():
     assert by_id[right_id].detection.field_x == 0.51
     assert tracker.tracks[left_id].detection.field_x == 0.40
     assert tracker.tracks[left_id].state == "coasting"
+
+
+def test_coasting_track_exposes_motion_prediction():
+    tracker = HybridRobotTracker(fps=20, coast_seconds=0.75)
+
+    first = tracker.update(0, [det("red", 0.40, 0.50)])
+    track_id = first[0].track_id
+    tracker.update(1, [det("red", 0.42, 0.50)])
+
+    tracks = tracker.update(2, [])
+    track = next(track for track in tracks if track.track_id == track_id)
+    predicted = tracker.predicted_detection(track, 2)
+
+    assert track.state == "coasting"
+    assert predicted.field_x > track.detection.field_x
+    assert predicted.confidence == 0.01
+
+
+def test_raw_motion_must_agree_before_close_overlap_switch():
+    tracker = HybridRobotTracker(fps=20, active_field_jitter=0.08)
+
+    tracker.update(0, [
+        det_with_bbox("red", 0.50, 0.50, (100, 100, 140, 140)),
+        det_with_bbox("red", 0.54, 0.50, (300, 100, 340, 140)),
+    ])
+    first = tracker.update(1, [
+        det_with_bbox("red", 0.51, 0.50, (110, 100, 150, 140)),
+        det_with_bbox("red", 0.55, 0.50, (290, 100, 330, 140)),
+    ])
+    ids = ids_by_position(first)
+    left_id = ids[(0.51, 0.5)]
+    right_id = ids[(0.55, 0.5)]
+
+    tracker.update(2, [
+        det_with_bbox("red", 0.55, 0.50, (280, 100, 320, 140)),
+        det_with_bbox("red", 0.52, 0.50, (120, 100, 160, 140)),
+    ])
+
+    assert tracker.tracks[left_id].detection.field_x == 0.52
+    assert tracker.tracks[right_id].detection.field_x == 0.55
 
 
 def test_two_lost_robots_reacquire_by_nearest_anchor_not_loss_order():
