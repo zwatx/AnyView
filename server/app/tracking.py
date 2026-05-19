@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import dataclass, field
 from itertools import combinations, permutations
 from typing import Iterable
@@ -79,7 +80,7 @@ class HybridRobotTracker:
         low_confidence: float = 0.1,
         iou_threshold: float = 0.2,
         fps: float = 30.0,
-        coast_seconds: float = 0.2,
+        coast_seconds: float = 0.75,
         reacquire_seconds: float = 4.0,
         long_lost_seconds: float = 30.0,
         active_field_gate: float = 0.12,
@@ -212,6 +213,16 @@ class HybridRobotTracker:
         x1, y1, x2, y2 = track.detection.bbox
         return (x1 + dx, y1 + dy, x2 + dx, y2 + dy)
 
+    def predicted_detection(self, track: Track, frame_index: int) -> Detection:
+        frame_delta = max(0, frame_index - track.last_frame)
+        det = copy(track.detection)
+        det.bbox = self._predicted_bbox(track, frame_delta)
+        pred_x, pred_y = self._field_prediction(track, frame_delta)
+        det.field_x = pred_x
+        det.field_y = pred_y
+        det.confidence = min(det.confidence, 0.01)
+        return det
+
     def _best_assignment(
         self,
         track_ids: list[int],
@@ -261,6 +272,60 @@ class HybridRobotTracker:
                         return True
             return False
 
+        def motion_model_disagrees(pairs: list[tuple[int, int, str]]) -> bool:
+            active_pairs = {track_id: det_idx for track_id, det_idx, state in pairs if state in {"active", "coasting"}}
+            if len(active_pairs) < 2:
+                return False
+            for track_id, det_idx in active_pairs.items():
+                track = self.tracks[track_id]
+                det = dets[det_idx]
+                missing = max(0, frame_index - track.last_frame)
+                own_bbox = self._predicted_bbox(track, missing)
+                own_cx, own_cy = self._bbox_center(Detection(
+                    bbox=own_bbox,
+                    confidence=track.detection.confidence,
+                    class_id=track.detection.class_id,
+                    label=track.detection.label,
+                    field_x=track.detection.field_x,
+                    field_y=track.detection.field_y,
+                ))
+                det_cx, det_cy = self._bbox_center(det)
+                own_bbox_dist = ((own_cx - det_cx) ** 2 + (own_cy - det_cy) ** 2) ** 0.5
+                own_field_dist = None
+                pred_x, pred_y = self._field_prediction(track, missing)
+                if pred_x is not None and pred_y is not None and det.field_x is not None and det.field_y is not None:
+                    own_field_dist = ((pred_x - det.field_x) ** 2 + (pred_y - det.field_y) ** 2) ** 0.5
+
+                for other_id, other_det_idx in active_pairs.items():
+                    if other_id == track_id or other_det_idx == det_idx:
+                        continue
+                    other = self.tracks[other_id]
+                    other_missing = max(0, frame_index - other.last_frame)
+                    other_bbox = self._predicted_bbox(other, other_missing)
+                    other_cx, other_cy = self._bbox_center(Detection(
+                        bbox=other_bbox,
+                        confidence=other.detection.confidence,
+                        class_id=other.detection.class_id,
+                        label=other.detection.label,
+                        field_x=other.detection.field_x,
+                        field_y=other.detection.field_y,
+                    ))
+                    other_bbox_dist = ((other_cx - det_cx) ** 2 + (other_cy - det_cy) ** 2) ** 0.5
+                    other_field_dist = None
+                    other_pred_x, other_pred_y = self._field_prediction(other, other_missing)
+                    if other_pred_x is not None and other_pred_y is not None and det.field_x is not None and det.field_y is not None:
+                        other_field_dist = ((other_pred_x - det.field_x) ** 2 + (other_pred_y - det.field_y) ** 2) ** 0.5
+
+                    bbox_prefers_other = other_bbox_dist + 12 < own_bbox_dist
+                    field_prefers_other = (
+                        own_field_dist is not None
+                        and other_field_dist is not None
+                        and other_field_dist + self.active_field_jitter < own_field_dist
+                    )
+                    if bbox_prefers_other and (field_prefers_other or own_field_dist is None):
+                        return True
+            return False
+
         for size in range(min(len(track_ids), len(dets)), 0, -1):
             for chosen_tracks in combinations(track_indices, size):
                 for chosen_dets in permutations(det_indices, size):
@@ -275,7 +340,7 @@ class HybridRobotTracker:
                         score, state = candidate
                         total += score
                         pairs.append((track_ids[ti], di, state))
-                    if not valid or crosses_nearby_tracks(pairs):
+                    if not valid or crosses_nearby_tracks(pairs) or motion_model_disagrees(pairs):
                         continue
                     if total > best_score:
                         second_best_score = best_score
