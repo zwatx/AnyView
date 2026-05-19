@@ -29,6 +29,15 @@ def _bbox_center_y(det: Detection) -> float:
     return (det.bbox[1] + det.bbox[3]) / 2.0
 
 
+def _alliance(label: str | None) -> str | None:
+    value = (label or "").strip().lower()
+    if "red" in value:
+        return "red"
+    if "blue" in value:
+        return "blue"
+    return None
+
+
 @dataclass
 class Track:
     track_id: int
@@ -37,6 +46,8 @@ class Track:
     lost_frames: int = 0
     reacquired_count: int = 0
     ignored: bool = False
+    vx: float = 0.0
+    vy: float = 0.0
     history: list[tuple[int, Detection]] = field(default_factory=list)
 
 
@@ -56,33 +67,29 @@ class ByteTrackLayer:
         high_confidence: float = 0.5,
         low_confidence: float = 0.1,
         iou_threshold: float = 0.2,
-        field_gate: float = 0.12,
+        field_gate: float = 0.2,
         max_lost_frames: int = 30,
         fps: float = 30.0,
-        max_lost_seconds: float = 4.0,
-        recovery_field_gate: float = 0.5,
-        recovery_iou_threshold: float = 0.08,
+        max_lost_seconds: float | None = 0.45,
+        recovery_field_gate: float = 0.28,
+        recovery_iou_threshold: float = 0.4,
     ) -> None:
         self.high_confidence = high_confidence
         self.low_confidence = low_confidence
         self.iou_threshold = iou_threshold
         self.field_gate = field_gate
-        self.max_lost_frames = max(max_lost_frames, int(fps * max_lost_seconds))
+        self.max_lost_frames = max(1, int(fps * max_lost_seconds)) if max_lost_seconds is not None else max_lost_frames
         self.recovery_field_gate = recovery_field_gate
         self.recovery_iou_threshold = recovery_iou_threshold
         self._red_ids: list[int] = [3, 2, 1]
         self._blue_ids: list[int] = [6, 5, 4]
         self.tracks: dict[int, Track] = {}
 
-    def _assign_id(self, alliance: str) -> int | None:
+    def _assign_id(self, alliance: str | None) -> int | None:
         if alliance == "red":
             return self._red_ids.pop() if self._red_ids else None
         if alliance == "blue":
             return self._blue_ids.pop() if self._blue_ids else None
-        if self._red_ids:
-            return self._red_ids.pop()
-        if self._blue_ids:
-            return self._blue_ids.pop()
         return None
 
     def _release_id(self, track_id: int) -> None:
@@ -106,6 +113,14 @@ class ByteTrackLayer:
         unmatched_tracks = set(self.tracks.keys())
         matched_dets: set[int] = set()
 
+        def predicted_bbox(track: Track) -> tuple[float, float, float, float]:
+            if track.lost_frames <= 0:
+                return track.detection.bbox
+            dx = track.vx * track.lost_frames
+            dy = track.vy * track.lost_frames
+            x1, y1, x2, y2 = track.detection.bbox
+            return (x1 + dx, y1 + dy, x2 + dx, y2 + dy)
+
         def associate(candidates: list[Detection]) -> None:
             nonlocal unmatched_tracks
             for det_idx, det in enumerate(candidates):
@@ -113,6 +128,15 @@ class ByteTrackLayer:
                 best_score = -1.0
                 for track_id in list(unmatched_tracks):
                     track = self.tracks[track_id]
+                    if track.lost_frames > 0:
+                        continue
+                    alliance = _alliance(det.label)
+                    if alliance == "red" and track_id > 3:
+                        continue
+                    if alliance == "blue" and track_id <= 3:
+                        continue
+                    if alliance is None:
+                        continue
                     dist = _field_distance(track.detection, det)
                     if dist is not None and dist <= self.field_gate:
                         score = 2.0 - dist
@@ -128,9 +152,17 @@ class ByteTrackLayer:
                     track = self.tracks[best_track_id]
                     if track.lost_frames:
                         track.reacquired_count += 1
+                    previous = track.detection
+                    frame_delta = max(1, frame_index - track.last_frame)
                     track.detection = det
                     track.last_frame = frame_index
                     track.lost_frames = 0
+                    old_cx = (previous.bbox[0] + previous.bbox[2]) / 2
+                    old_cy = (previous.bbox[1] + previous.bbox[3]) / 2
+                    new_cx = (det.bbox[0] + det.bbox[2]) / 2
+                    new_cy = (det.bbox[1] + det.bbox[3]) / 2
+                    track.vx = (track.vx * 0.55) + (((new_cx - old_cx) / frame_delta) * 0.45)
+                    track.vy = (track.vy * 0.55) + (((new_cy - old_cy) / frame_delta) * 0.45)
                     track.history.append((frame_index, det))
                     unmatched_tracks.remove(best_track_id)
                     matched_dets.add(id(det))
@@ -147,23 +179,41 @@ class ByteTrackLayer:
                 best_score = -1.0
                 for track_id in list(lost_track_ids):
                     track = self.tracks[track_id]
+                    alliance = _alliance(det.label)
+                    if alliance == "red" and track_id > 3:
+                        continue
+                    if alliance == "blue" and track_id <= 3:
+                        continue
+                    if alliance is None:
+                        continue
                     dist = _field_distance(track.detection, det)
-                    if dist is not None and dist <= self.recovery_field_gate:
+                    predicted = predicted_bbox(track)
+                    iou = _iou(predicted, det.bbox)
+                    if dist is not None:
+                        if dist > self.recovery_field_gate or iou < self.iou_threshold:
+                            continue
                         score = 2.0 - dist
                     else:
-                        iou = _iou(track.detection.bbox, det.bbox)
                         if iou < self.recovery_iou_threshold:
                             continue
-                        score = iou
+                        score = iou - (track.lost_frames * 0.05)
                     if score > best_score:
                         best_score = score
                         best_track_id = track_id
                 if best_track_id:
                     track = self.tracks[best_track_id]
                     track.reacquired_count += 1
+                    previous = track.detection
+                    frame_delta = max(1, frame_index - track.last_frame)
                     track.detection = det
                     track.last_frame = frame_index
                     track.lost_frames = 0
+                    old_cx = (previous.bbox[0] + previous.bbox[2]) / 2
+                    old_cy = (previous.bbox[1] + previous.bbox[3]) / 2
+                    new_cx = (det.bbox[0] + det.bbox[2]) / 2
+                    new_cy = (det.bbox[1] + det.bbox[3]) / 2
+                    track.vx = (track.vx * 0.4) + (((new_cx - old_cx) / frame_delta) * 0.6)
+                    track.vy = (track.vy * 0.4) + (((new_cy - old_cy) / frame_delta) * 0.6)
                     track.history.append((frame_index, det))
                     unmatched_tracks.remove(best_track_id)
                     lost_track_ids.discard(best_track_id)
@@ -172,16 +222,15 @@ class ByteTrackLayer:
         new_dets = [d for d in high if id(d) not in matched_dets]
         if new_dets and (self._red_ids or self._blue_ids):
             red_dets = sorted(
-                [d for d in new_dets if d.label.lower() == "red"],
+                [d for d in new_dets if _alliance(d.label) == "red"],
                 key=_bbox_center_y,
             )
             blue_dets = sorted(
-                [d for d in new_dets if d.label.lower() == "blue"],
+                [d for d in new_dets if _alliance(d.label) == "blue"],
                 key=lambda d: -_bbox_center_y(d),
             )
-            other_dets = [d for d in new_dets if d.label.lower() not in ("red", "blue")]
-            for det in red_dets + blue_dets + other_dets:
-                tid = self._assign_id(det.label.lower())
+            for det in red_dets + blue_dets:
+                tid = self._assign_id(_alliance(det.label))
                 if tid is None:
                     break
                 self.tracks[tid] = Track(
