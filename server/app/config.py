@@ -1,6 +1,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except Exception:
+    pass
 
 
 class Settings:
@@ -12,6 +19,8 @@ class Settings:
     output_dir: Path = data_dir / "outputs"
     db_path: Path = data_dir / "app.sqlite3"
     model_path: Path = base_dir / "server" / "best.onnx"
+    roboflow_workspace: str = os.getenv("ROBOFLOW_WORKSPACE", "zawatx")
+    roboflow_model_id: str = os.getenv("ROBOFLOW_MODEL_ID", "vigil-dataset-26s5n/2")
     tba_base_url: str = "https://www.thebluealliance.com/api/v3"
 
 

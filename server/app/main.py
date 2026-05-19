@@ -7,6 +7,8 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+import cv2
+import numpy as np
 from fastapi import BackgroundTasks, FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -14,7 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from .config import settings
 from .db import dumps, init_db, loads, one, rows, tx, utcnow
 from .inference import run_video_inference
-from .models import AppSettingsIn, CalibrationIn, JobRequestIn, LocalVideoInferenceIn, TbaSettingsIn, TbaSyncIn, TbaTestIn, WatchBotIn
+from .models import AppSettingsIn, CalibrationIn, JobRequestIn, LocalVideoInferenceIn, TbaSettingsIn, TbaSyncIn, TbaTestIn, TrackAssignmentIn, WatchBotIn
 from .outbox import enqueue_change
 from .sync import run_sync, sync_status
 from .tba import get_tba_settings, set_setting, sync_tba_event_detail, sync_tba_events, test_tba_connection
@@ -32,6 +34,39 @@ app.add_middleware(
 _OFFLINE_SNAPSHOT_TTL_SECONDS = 1.5
 _offline_snapshot_lock = threading.Lock()
 _offline_snapshot_cache: dict[str, object] = {"expires_at": 0.0, "value": None}
+
+
+def _compute_homography(image_points: list[list[float]], field_points: list[list[float]]) -> dict[str, object]:
+    if len(image_points) != len(field_points):
+        raise HTTPException(status_code=400, detail="image_points and field_points must have the same length")
+    if len(image_points) < 4:
+        return {"homography": None, "rms_error": None, "errors": [], "inliers": []}
+
+    src = np.asarray(image_points, dtype=np.float64)
+    dst = np.asarray(field_points, dtype=np.float64)
+    if src.shape[1] != 2 or dst.shape[1] != 2:
+        raise HTTPException(status_code=400, detail="points must be [x, y] pairs")
+    if np.linalg.matrix_rank(src[:4] - src[:4].mean(axis=0)) < 2:
+        raise HTTPException(status_code=400, detail="image points are degenerate")
+    if np.linalg.matrix_rank(dst[:4] - dst[:4].mean(axis=0)) < 2:
+        raise HTTPException(status_code=400, detail="field points are degenerate")
+
+    method = 0 if len(src) == 4 else getattr(cv2, "USAC_MAGSAC", cv2.RANSAC)
+    h, mask = cv2.findHomography(src, dst, method, ransacReprojThreshold=0.015, maxIters=10000, confidence=0.999)
+    if h is None:
+        raise HTTPException(status_code=400, detail="could not solve homography from these points")
+
+    projected = cv2.perspectiveTransform(src.reshape(-1, 1, 2), h).reshape(-1, 2)
+    errors = np.linalg.norm(projected - dst, axis=1)
+    rms_error = float(np.sqrt(np.mean(np.square(errors))))
+    inliers = mask.reshape(-1).astype(bool).tolist() if mask is not None else [True] * len(src)
+    h = h / h[2, 2]
+    return {
+        "homography": h.round(12).tolist(),
+        "rms_error": rms_error,
+        "errors": errors.round(6).tolist(),
+        "inliers": inliers,
+    }
 
 
 def _setting(key: str, fallback: object = None) -> object:
@@ -57,6 +92,15 @@ def _storage_targets() -> dict[str, dict[str, object]]:
 
 
 def _build_offline_snapshot() -> dict[str, object]:
+    job_list = rows("SELECT * FROM inference_jobs ORDER BY started_at DESC LIMIT 200")
+    for job in job_list:
+        job["params"] = loads(job.get("params_json", "{}"), {})
+    calibration_list = rows("SELECT * FROM calibrations ORDER BY created_at DESC")
+    for calibration in calibration_list:
+        calibration["image_points"] = loads(calibration.get("image_points_json", "[]"), [])
+        calibration["field_points"] = loads(calibration.get("field_points_json", "[]"), [])
+        calibration["homography"] = loads(calibration.get("homography_json"), None)
+
     return {
         "events": rows("SELECT * FROM events ORDER BY start_date DESC"),
         "teams": rows("SELECT * FROM teams ORDER BY team_number LIMIT 500"),
@@ -64,8 +108,8 @@ def _build_offline_snapshot() -> dict[str, object]:
             "SELECT m.*, (SELECT COUNT(*) > 0 FROM match_videos mv WHERE mv.match_key = m.match_key) as has_video FROM matches m ORDER BY m.event_key, m.comp_level, m.match_number"
         ),
         "match_alliances": rows("SELECT * FROM match_alliances ORDER BY match_key, alliance, station"),
-        "calibrations": rows("SELECT * FROM calibrations ORDER BY created_at DESC"),
-        "jobs": rows("SELECT * FROM inference_jobs ORDER BY started_at DESC LIMIT 200"),
+        "calibrations": calibration_list,
+        "jobs": job_list,
         "watch_bots": rows("SELECT * FROM watch_bots ORDER BY name"),
     }
 
@@ -105,7 +149,9 @@ def health() -> dict[str, object]:
         "db_path": str(settings.db_path),
         "model_path": str(settings.model_path),
         "model_exists": settings.model_path.exists(),
-        "local_inference_available": settings.model_path.exists(),
+        "roboflow_workspace": settings.roboflow_workspace,
+        "roboflow_model_id": settings.roboflow_model_id,
+        "local_inference_available": True,
     }
 
 
@@ -124,22 +170,35 @@ def trigger_sync() -> dict[str, object]:
 @app.get("/api/settings")
 def get_settings() -> dict[str, object]:
     tba = get_tba_settings()
+    tba["tba_key_configured"] = bool(tba.get("auth_key"))
     inf = _setting("inference.defaults", _default_inference_settings())
     storage = {}
     for key, target in _storage_targets().items():
         path = target["path"]
         exists = path.exists() if isinstance(path, Path) else Path(path).exists()
         storage[key] = {**target, "path": str(target["path"]), "exists": exists}
-    return {"tba": tba, "inference": inf, "storage": storage}
+    model = {
+        "model_path": str(settings.model_path),
+        "model_exists": settings.model_path.exists(),
+        "roboflow_workspace": settings.roboflow_workspace,
+        "roboflow_model_id": settings.roboflow_model_id,
+        "runtime_type": "roboflow-local",
+    }
+    return {"tba": tba, "inference": inf, "model": model, "storage": storage}
 
 
 @app.put("/api/settings")
 def update_settings(payload: AppSettingsIn) -> dict[str, object]:
-    if payload.tba and payload.tba.auth_key:
-        set_setting("tba.auth_key", payload.tba.auth_key)
+    if payload.tba is not None:
+        auth_key = payload.tba.get("auth_key")
+        if auth_key:
+            set_setting("tba.auth_key", auth_key)
+        options = {key: value for key, value in payload.tba.items() if key != "auth_key"}
+        if options:
+            set_setting("tba.options", options)
     if payload.inference:
         set_setting("inference.defaults", payload.inference)
-    return {"ok": True}
+    return get_settings()
 
 
 @app.put("/api/settings/tba")
@@ -286,6 +345,7 @@ def _run_queued_video_job(job_id: str, payload: JobRequestIn) -> None:
     try:
         run_video_inference(
             video_path=payload.upload_path or "",
+            model_id=payload.model_id,
             event_key=payload.event_key,
             match_key=payload.match_key,
             job_id=job_id,
@@ -379,7 +439,7 @@ def create_job(payload: JobRequestIn) -> dict[str, object]:
                 now, now,
             ),
         )
-    if payload.upload_path and settings.model_path.exists():
+    if payload.upload_path:
         _start_local_video_job(job_id, payload)
     else:
         _queue_remote_job_request(job_id, payload, now)
@@ -407,9 +467,10 @@ def retry_job(job_id: str) -> dict[str, object]:
         match_key=job.get("match_key"),
         upload_path=upload_path,
         calibration_id=params.get("calibration_id"),
+        model_id=job.get("model_id"),
         params=params,
     )
-    if upload_path and settings.model_path.exists():
+    if upload_path:
         _start_local_video_job(job_id, payload)
     return {"ok": True, "job_id": job_id}
 
@@ -488,6 +549,52 @@ def unignore_track(job_id: str, track_id: str) -> dict[str, object]:
     return {"ok": True, "track_id": full_track_id, "ignored": False}
 
 
+@app.put("/api/jobs/{job_id}/tracks/{track_id}/assignment")
+def assign_track_team(job_id: str, track_id: str, payload: TrackAssignmentIn) -> dict[str, object]:
+    full_track_id = f"{job_id}_{track_id}"
+    track = one("SELECT * FROM tracks WHERE track_id = ?", (full_track_id,))
+    if not track:
+        raise HTTPException(status_code=404, detail="track not found")
+
+    team_key = payload.team_key
+    if payload.team_number is not None:
+        team_key = f"frc{payload.team_number}"
+    if team_key:
+        team = one("SELECT team_key FROM teams WHERE team_key = ?", (team_key,))
+        if not team:
+            raise HTTPException(status_code=404, detail="team not found")
+    station_row = None
+    if team_key and track.get("match_key"):
+        station_row = one(
+            "SELECT alliance, station FROM match_alliances WHERE match_key = ? AND team_key = ?",
+            (track["match_key"], team_key),
+        )
+
+    with tx() as conn:
+        if team_key:
+            conn.execute(
+                "UPDATE tracks SET team_key = NULL, updated_at = ? WHERE job_id = ? AND team_key = ? AND track_id != ?",
+                (utcnow(), job_id, team_key, full_track_id),
+            )
+        conn.execute(
+            "UPDATE tracks SET team_key = ?, alliance = COALESCE(?, alliance), station = ?, updated_at = ? WHERE track_id = ?",
+            (
+                team_key,
+                station_row["alliance"] if station_row else None,
+                station_row["station"] if station_row else None,
+                utcnow(),
+                full_track_id,
+            ),
+        )
+    return {
+        "ok": True,
+        "track_id": full_track_id,
+        "team_key": team_key,
+        "alliance": station_row["alliance"] if station_row else track.get("alliance"),
+        "station": station_row["station"] if station_row else track.get("station"),
+    }
+
+
 # ─── Job Requests (remote sync) ──────────────────────────────
 
 @app.post("/api/job-requests")
@@ -541,25 +648,50 @@ def list_calibrations() -> list[dict]:
     for c in cal_list:
         c["image_points"] = loads(c.get("image_points_json", "[]"), [])
         c["field_points"] = loads(c.get("field_points_json", "[]"), [])
+        c["homography"] = loads(c.get("homography_json"), None)
     return cal_list
+
+
+@app.get("/api/calibrations/{calibration_id}")
+def get_calibration(calibration_id: str) -> dict:
+    calibration = one("SELECT * FROM calibrations WHERE calibration_id = ?", (calibration_id,))
+    if not calibration:
+        raise HTTPException(status_code=404, detail="calibration not found")
+    calibration["image_points"] = loads(calibration.get("image_points_json", "[]"), [])
+    calibration["field_points"] = loads(calibration.get("field_points_json", "[]"), [])
+    calibration["homography"] = loads(calibration.get("homography_json"), None)
+    return calibration
 
 
 @app.post("/api/calibrations")
 def create_calibration(payload: CalibrationIn) -> dict[str, object]:
     cal_id = payload.calibration_id or f"cal_{uuid4().hex[:12]}"
     now = utcnow()
+    solve = _compute_homography(payload.image_points, payload.field_points)
+    metadata = {
+        "matrix": solve["homography"],
+        "image_to_field": True,
+        "field_units": "normalized_playing_surface",
+        "source_video_path": payload.source_video_path,
+        "source_video_time": payload.source_video_time,
+        "point_errors": solve["errors"],
+        "inliers": solve["inliers"],
+    } if solve["homography"] is not None else None
     with tx() as conn:
         conn.execute(
             """
             INSERT INTO calibrations
               (calibration_id, event_key, camera_label, image_points_json, field_points_json,
-               created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+               homography_json, rms_error, verified, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(calibration_id) DO UPDATE SET
               event_key=excluded.event_key,
               camera_label=excluded.camera_label,
               image_points_json=excluded.image_points_json,
               field_points_json=excluded.field_points_json,
+              homography_json=excluded.homography_json,
+              rms_error=excluded.rms_error,
+              verified=excluded.verified,
               updated_at=excluded.updated_at
             """,
             (
@@ -568,11 +700,14 @@ def create_calibration(payload: CalibrationIn) -> dict[str, object]:
                 payload.camera_label,
                 dumps(payload.image_points),
                 dumps(payload.field_points),
+                dumps(metadata) if metadata else None,
+                solve["rms_error"],
+                1 if solve["homography"] is not None else 0,
                 now,
                 now,
             ),
         )
-    return {"ok": True, "calibration_id": cal_id}
+    return {"ok": True, "calibration_id": cal_id, **solve}
 
 
 # ─── Watch bots ───────────────────────────────────────────────
@@ -624,6 +759,7 @@ def offline_snapshot() -> dict[str, object]:
 def direct_video_inference(payload: LocalVideoInferenceIn) -> dict[str, object]:
     result = run_video_inference(
         video_path=payload.video_path,
+        model_id=payload.model_id,
         model_path=payload.model_path,
         event_key=payload.event_key,
         match_key=payload.match_key,

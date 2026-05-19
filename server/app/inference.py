@@ -1,15 +1,23 @@
 from __future__ import annotations
 
+import os
 import json
 from pathlib import Path
 import shutil
+from typing import Any
 from uuid import uuid4
 
 import cv2
+import numpy as np
 
 from .config import settings
-from .db import dumps, tx, utcnow
+from .db import dumps, loads, one, tx, utcnow
 from .model_adapter import OnnxModelAdapter
+from .model_adapter import Detection
+from .tracking import ByteTrackLayer
+
+
+ROBOFLOW_RUNTIME_MODEL_ID = "roboflow-local"
 
 
 def _append_job_log(conn, job_id: str, level: str, message: str) -> None:
@@ -23,8 +31,87 @@ def _append_job_log(conn, job_id: str, level: str, message: str) -> None:
     )
 
 
+def _is_roboflow_model(model_id: str | None) -> bool:
+    if not model_id:
+        return True
+    return model_id in {ROBOFLOW_RUNTIME_MODEL_ID, settings.roboflow_model_id} or "/" in model_id
+
+
+def _normalize_detection_label(label: object) -> str:
+    value = str(label or "robot").strip().lower()
+    if "red" in value:
+        return "red"
+    if "blue" in value:
+        return "blue"
+    return value or "robot"
+
+
+def _prediction_to_detections(prediction: dict[str, Any]) -> list[Detection]:
+    detections: list[Detection] = []
+    for item in prediction.get("predictions", []) or []:
+        try:
+            width = float(item.get("width", 0))
+            height = float(item.get("height", 0))
+            x = float(item.get("x", 0))
+            y = float(item.get("y", 0))
+            confidence = float(item.get("confidence", 0))
+        except (TypeError, ValueError):
+            continue
+        if width <= 0 or height <= 0:
+            continue
+        detections.append(Detection(
+            bbox=(x - width / 2, y - height / 2, x + width / 2, y + height / 2),
+            confidence=confidence,
+            class_id=int(item.get("class_id") or 0),
+            label=_normalize_detection_label(item.get("class") or item.get("class_name")),
+        ))
+    return detections
+
+
+def _frame_index_from_video_frame(video_frame: Any, fps: float, processed: int) -> int:
+    frame_id = getattr(video_frame, "frame_id", None)
+    if isinstance(frame_id, (int, float)):
+        return max(0, int(frame_id) - 1)
+    frame_timestamp = getattr(video_frame, "frame_timestamp", None)
+    if isinstance(frame_timestamp, (int, float)) and fps:
+        return max(0, round(frame_timestamp * fps))
+    return processed
+
+
+def _load_calibration_matrix(calibration_id: str | None) -> np.ndarray | None:
+    if not calibration_id:
+        return None
+    row = one("SELECT homography_json FROM calibrations WHERE calibration_id = ?", (calibration_id,))
+    if not row:
+        return None
+    metadata = loads(row.get("homography_json"), {}) or {}
+    matrix = metadata.get("matrix") if isinstance(metadata, dict) else metadata
+    if not matrix:
+        return None
+    h = np.asarray(matrix, dtype=np.float64)
+    return h if h.shape == (3, 3) else None
+
+
+def _project_detection_to_field(det: Detection, h: np.ndarray | None, video_width: float, video_height: float) -> None:
+    if h is None or video_width <= 0 or video_height <= 0:
+        return
+    x1, y1, x2, y2 = det.bbox
+    # Use the bottom center of the robot box: it is closest to the field contact point.
+    px = ((x1 + x2) / 2.0) / video_width
+    py = y2 / video_height
+    denom = h[2, 0] * px + h[2, 1] * py + h[2, 2]
+    if abs(denom) < 1e-9:
+        return
+    fx = (h[0, 0] * px + h[0, 1] * py + h[0, 2]) / denom
+    fy = (h[1, 0] * px + h[1, 1] * py + h[1, 2]) / denom
+    if np.isfinite(fx) and np.isfinite(fy):
+        det.field_x = float(max(0.0, min(1.0, fx)))
+        det.field_y = float(max(0.0, min(1.0, fy)))
+
+
 def run_video_inference(
     video_path: str,
+    model_id: str | None = None,
     model_path: str | None = None,
     event_key: str | None = None,
     match_key: str | None = None,
@@ -42,8 +129,10 @@ def run_video_inference(
     source = Path(video_path).expanduser()
     if not source.exists():
         raise FileNotFoundError(f"video not found: {source}")
+    use_roboflow = _is_roboflow_model(model_id)
+    resolved_model_id = model_id if use_roboflow and model_id not in (None, ROBOFLOW_RUNTIME_MODEL_ID) else settings.roboflow_model_id
     model = Path(model_path).expanduser() if model_path else settings.model_path
-    if not model.exists():
+    if not use_roboflow and not model.exists():
         raise FileNotFoundError(f"model not found: {model}")
 
     job_id = job_id or f"job_{uuid4().hex[:12]}"
@@ -52,7 +141,9 @@ def run_video_inference(
     requested_max_width = int(max_width) if max_width not in (None, 0) else None
     params = {
         "video_path": str(source),
-        "model_path": str(model),
+        "model_path": str(model) if not use_roboflow else None,
+        "roboflow_workspace": settings.roboflow_workspace if use_roboflow else None,
+        "roboflow_model_id": resolved_model_id if use_roboflow else None,
         "confidence": confidence,
         "iou_threshold": iou_threshold,
         "frame_stride": frame_stride,
@@ -80,7 +171,7 @@ def run_video_inference(
                 request_id,
                 event_key,
                 match_key,
-                "onnx-local",
+                ROBOFLOW_RUNTIME_MODEL_ID if use_roboflow else "onnx-local",
                 "processing",
                 0,
                 "video_path",
@@ -91,9 +182,12 @@ def run_video_inference(
             ),
         )
         _append_job_log(conn, job_id, "info", f"Opened source video {source.name}")
-        _append_job_log(conn, job_id, "info", f"Loading model {model.name}")
+        if use_roboflow:
+            _append_job_log(conn, job_id, "info", f"Loading Roboflow model {resolved_model_id} from workspace {settings.roboflow_workspace}")
+        else:
+            _append_job_log(conn, job_id, "info", f"Loading model {model.name}")
 
-    adapter = OnnxModelAdapter(model, labels=["red", "blue"])
+    adapter = None if use_roboflow else OnnxModelAdapter(model, labels=["red", "blue"])
     cap = cv2.VideoCapture(str(source))
     if not cap.isOpened():
         raise RuntimeError(f"could not open video: {source}")
@@ -104,87 +198,193 @@ def run_video_inference(
     sample_interval = max(1.0, fps / target_fps) if target_fps else float(max(1, frame_stride))
     effective_fps = fps / sample_interval if fps else (target_fps or 0)
     next_sample_frame = 0.0
+    video_width = float(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+    video_height = float(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    homography = _load_calibration_matrix(calibration_id)
 
     with tx() as conn:
         duration = total_frames / fps if fps and total_frames else 0
+        params["source_fps"] = fps
+        params["effective_fps"] = effective_fps
+        params["total_frames"] = total_frames
+        params["duration_seconds"] = duration
+        conn.execute(
+            "UPDATE inference_jobs SET params_json = ?, updated_at = ? WHERE job_id = ?",
+            (dumps(params), utcnow(), job_id),
+        )
         _append_job_log(conn, job_id, "ok", f"Video ready: {total_frames:,} frames at {fps:.2f} fps ({duration:.1f}s)")
         if target_fps:
             _append_job_log(conn, job_id, "info", f"FPS cap set to {target_fps:g} fps; sampling about {effective_fps:.2f} fps")
-        if requested_max_width:
+        if requested_max_width and not use_roboflow:
             _append_job_log(conn, job_id, "info", f"Working resolution cap set to {requested_max_width}px wide")
+        if requested_max_width and use_roboflow:
+            _append_job_log(conn, job_id, "info", "Roboflow pipeline uses model-native preprocessing; max_width is recorded but not applied")
+        if homography is not None:
+            _append_job_log(conn, job_id, "ok", f"Loaded calibration {calibration_id}; writing field_x/field_y projections")
+        elif calibration_id:
+            _append_job_log(conn, job_id, "warn", f"Calibration {calibration_id} has no usable homography; top-down output will be empty")
         _append_job_log(conn, job_id, "info", "Inference started")
 
     processed = 0
     total_detections = 0
     last_logged_bucket = -1
+    tracker = ByteTrackLayer(
+        high_confidence=max(confidence, 0.5),
+        low_confidence=max(0.05, min(confidence * 0.5, 0.25)),
+        iou_threshold=0.38,
+        fps=effective_fps or fps or 30.0,
+        max_lost_seconds=0.2,
+        recovery_field_gate=0.24,
+        recovery_iou_threshold=0.46,
+    )
 
     settings.output_dir.mkdir(parents=True, exist_ok=True)
     detections_path = settings.output_dir / f"{job_id}_detections.json"
 
     all_frames: list[dict] = []
+    track_summaries: dict[int, dict[str, object]] = {}
+    track_points: list[dict[str, object]] = []
+
+    with tx() as conn:
+        existing_track_ids = [
+            row["track_id"]
+            for row in conn.execute("SELECT track_id FROM tracks WHERE job_id = ?", (job_id,)).fetchall()
+        ]
+        for track_id in existing_track_ids:
+            conn.execute("DELETE FROM track_points WHERE track_id = ?", (track_id,))
+        conn.execute("DELETE FROM tracks WHERE job_id = ?", (job_id,))
+
+    def handle_detections(frame_index: int, detections: list[Detection]) -> None:
+        nonlocal processed, total_detections, last_logged_bucket
+
+        if max_frames is not None and processed >= max_frames:
+            return
+        video_ts = frame_index / fps if fps else 0.0
+        for det in detections:
+            _project_detection_to_field(det, homography, video_width, video_height)
+        tracks = tracker.update(frame_index, detections)
+        det_track_ids = {id(track.detection): track.track_id for track in tracks}
+
+        frame_dets = []
+        for det in detections:
+            robot_id = det_track_ids.get(id(det))
+            if robot_id is not None:
+                full_track_id = f"{job_id}_{robot_id}"
+                summary = track_summaries.setdefault(robot_id, {
+                    "track_id": full_track_id,
+                    "job_id": job_id,
+                    "match_key": match_key,
+                    "alliance": det.label.lower(),
+                    "start_frame": frame_index,
+                    "end_frame": frame_index,
+                    "lost_count": 0,
+                    "reacquired_count": 0,
+                })
+                summary["end_frame"] = frame_index
+                summary["alliance"] = det.label.lower()
+                track_points.append({
+                    "track_id": full_track_id,
+                    "frame_index": frame_index,
+                    "video_ts": video_ts,
+                    "bbox": [round(v, 1) for v in det.bbox],
+                    "field_x": det.field_x,
+                    "field_y": det.field_y,
+                    "confidence": det.confidence,
+                })
+            frame_dets.append({
+                "bbox": [round(v, 1) for v in det.bbox],
+                "confidence": round(det.confidence, 4),
+                "label": det.label,
+                "robot_id": robot_id,
+                "track_id": f"{job_id}_{robot_id}" if robot_id is not None else None,
+                "field_x": round(det.field_x, 4) if det.field_x is not None else None,
+                "field_y": round(det.field_y, 4) if det.field_y is not None else None,
+            })
+        total_detections += len(frame_dets)
+
+        all_frames.append({
+            "frame_index": frame_index,
+            "video_ts": round(video_ts, 4),
+            "detections": frame_dets,
+        })
+
+        progress = min(0.99, frame_index / total_frames) if total_frames else 0
+        with tx() as conn:
+            conn.execute(
+                "UPDATE inference_jobs SET progress = ?, updated_at = ? WHERE job_id = ?",
+                (progress, utcnow(), job_id),
+            )
+            bucket = int(progress * 10)
+            if bucket > last_logged_bucket and (bucket > 0 or processed == 0):
+                last_logged_bucket = bucket
+                _append_job_log(
+                    conn,
+                    job_id,
+                    "info",
+                    f"Processed frame {frame_index:,} / {total_frames:,}; {total_detections:,} detections so far",
+                )
+        processed += 1
 
     try:
-        frame_index = -1
-        while True:
-            ok, frame = cap.read()
-            if not ok:
-                break
-            frame_index += 1
-            if frame_index + 1e-9 < next_sample_frame:
-                continue
-            while next_sample_frame <= frame_index + 1e-9:
-                next_sample_frame += sample_interval
-            if max_frames is not None and processed >= max_frames:
-                break
+        if use_roboflow:
+            try:
+                from inference import InferencePipeline
+            except Exception as exc:
+                raise RuntimeError("Roboflow local inference is not installed. Run `pip install -r requirements.txt` and set ROBOFLOW_API_KEY.") from exc
+            if not os.getenv("ROBOFLOW_API_KEY"):
+                raise RuntimeError("ROBOFLOW_API_KEY is required to load the Roboflow model for local inference.")
 
-            inference_frame = frame
-            scale_back = 1.0
-            if requested_max_width and requested_max_width > 0 and frame.shape[1] > requested_max_width:
-                scale_back = frame.shape[1] / requested_max_width
-                target_h = max(1, round(frame.shape[0] / scale_back))
-                inference_frame = cv2.resize(frame, (requested_max_width, target_h), interpolation=cv2.INTER_AREA)
+            def roboflow_sink(predictions: Any, video_frame: Any) -> None:
+                if max_frames is not None and processed >= max_frames:
+                    pipeline.terminate()
+                    return
+                if predictions is None or video_frame is None:
+                    return
+                frame_index = _frame_index_from_video_frame(video_frame, fps, processed)
+                handle_detections(frame_index, _prediction_to_detections(predictions))
 
-            detections = adapter.predict(inference_frame, confidence=confidence, iou_threshold=iou_threshold)
-            if scale_back != 1.0:
-                for det in detections:
-                    x1, y1, x2, y2 = det.bbox
-                    det.bbox = (x1 * scale_back, y1 * scale_back, x2 * scale_back, y2 * scale_back)
+            pipeline_kwargs = {
+                "model_id": resolved_model_id,
+                "video_reference": str(source),
+                "on_prediction": roboflow_sink,
+                "api_key": os.environ["ROBOFLOW_API_KEY"],
+                "confidence": confidence,
+                "iou_threshold": iou_threshold,
+            }
+            if target_fps:
+                pipeline_kwargs["max_fps"] = target_fps
+            pipeline = InferencePipeline.init(**pipeline_kwargs)
+            pipeline.start()
+            pipeline.join()
+        else:
+            frame_index = -1
+            while True:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                frame_index += 1
+                if frame_index + 1e-9 < next_sample_frame:
+                    continue
+                while next_sample_frame <= frame_index + 1e-9:
+                    next_sample_frame += sample_interval
+                if max_frames is not None and processed >= max_frames:
+                    break
 
-            video_ts = frame_index / fps if fps else 0.0
+                inference_frame = frame
+                scale_back = 1.0
+                if requested_max_width and requested_max_width > 0 and frame.shape[1] > requested_max_width:
+                    scale_back = frame.shape[1] / requested_max_width
+                    target_h = max(1, round(frame.shape[0] / scale_back))
+                    inference_frame = cv2.resize(frame, (requested_max_width, target_h), interpolation=cv2.INTER_AREA)
 
-            frame_dets = []
-            for det in detections:
-                frame_dets.append({
-                    "bbox": [round(v, 1) for v in det.bbox],
-                    "confidence": round(det.confidence, 4),
-                    "label": det.label,
-                    "field_x": round(det.field_x, 4) if det.field_x is not None else None,
-                    "field_y": round(det.field_y, 4) if det.field_y is not None else None,
-                })
-            total_detections += len(frame_dets)
+                assert adapter is not None
+                detections = adapter.predict(inference_frame, confidence=confidence, iou_threshold=iou_threshold)
+                if scale_back != 1.0:
+                    for det in detections:
+                        x1, y1, x2, y2 = det.bbox
+                        det.bbox = (x1 * scale_back, y1 * scale_back, x2 * scale_back, y2 * scale_back)
 
-            all_frames.append({
-                "frame_index": frame_index,
-                "video_ts": round(video_ts, 4),
-                "detections": frame_dets,
-            })
-
-            progress = min(0.99, frame_index / total_frames) if total_frames else 0
-            with tx() as conn:
-                conn.execute(
-                    "UPDATE inference_jobs SET progress = ?, updated_at = ? WHERE job_id = ?",
-                    (progress, utcnow(), job_id),
-                )
-                bucket = int(progress * 10)
-                if bucket > last_logged_bucket and (bucket > 0 or processed == 0):
-                    last_logged_bucket = bucket
-                    _append_job_log(
-                        conn,
-                        job_id,
-                        "info",
-                        f"Processed frame {frame_index:,} / {total_frames:,}; {total_detections:,} detections so far",
-                    )
-            processed += 1
+                handle_detections(frame_index, detections)
     except Exception as exc:
         with tx() as conn:
             conn.execute(
@@ -213,6 +413,7 @@ def run_video_inference(
         "effective_fps": effective_fps,
         "frames_processed": processed,
         "total_detections": total_detections,
+        "total_tracks": len(track_summaries),
         "confidence_threshold": confidence,
         "iou_threshold": iou_threshold,
         "frames": all_frames,
@@ -226,10 +427,63 @@ def run_video_inference(
         shutil.copy2(source, source_copy_path)
 
     with tx() as conn:
+        for track in tracker.tracks.values():
+            if track.track_id in track_summaries:
+                track_summaries[track.track_id]["lost_count"] = track.lost_frames
+                track_summaries[track.track_id]["reacquired_count"] = track.reacquired_count
+
+        for summary in track_summaries.values():
+            conn.execute(
+                """
+                INSERT INTO tracks
+                  (track_id, job_id, match_key, alliance, start_frame, end_frame,
+                   lost_count, reacquired_count, ignored, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                ON CONFLICT(track_id) DO UPDATE SET
+                  match_key=excluded.match_key,
+                  alliance=excluded.alliance,
+                  start_frame=excluded.start_frame,
+                  end_frame=excluded.end_frame,
+                  lost_count=excluded.lost_count,
+                  reacquired_count=excluded.reacquired_count,
+                  updated_at=excluded.updated_at
+                """,
+                (
+                    summary["track_id"],
+                    summary["job_id"],
+                    summary["match_key"],
+                    summary["alliance"],
+                    summary["start_frame"],
+                    summary["end_frame"],
+                    summary["lost_count"],
+                    summary["reacquired_count"],
+                    utcnow(),
+                ),
+            )
+
+        for point in track_points:
+            conn.execute(
+                """
+                INSERT INTO track_points
+                  (track_id, frame_index, video_ts, bbox_json, field_x, field_y, confidence)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    point["track_id"],
+                    point["frame_index"],
+                    point["video_ts"],
+                    dumps(point["bbox"]),
+                    point["field_x"],
+                    point["field_y"],
+                    point["confidence"],
+                ),
+            )
+
         params["source_fps"] = fps
         params["effective_fps"] = effective_fps
         params["frames_processed"] = processed
         params["total_detections"] = total_detections
+        params["total_tracks"] = len(track_summaries)
         params["detections_path"] = str(detections_path)
         params["source_video_path"] = str(source_copy_path)
         conn.execute(
@@ -248,4 +502,5 @@ def run_video_inference(
         "source_fps": fps,
         "effective_fps": effective_fps,
         "total_detections": total_detections,
+        "total_tracks": len(track_summaries),
     }

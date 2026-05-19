@@ -16,7 +16,7 @@ class TbaTestIn(BaseModel):
 
 
 class AppSettingsIn(BaseModel):
-    tba: TbaSettingsIn | None = None
+    tba: dict | None = None
     inference: dict | None = None
 
 
@@ -26,6 +26,8 @@ class CalibrationIn(BaseModel):
     camera_label: str = "default"
     image_points: list[list[float]] = []
     field_points: list[list[float]] = []
+    source_video_path: str | None = None
+    source_video_time: float | None = None
 
 
 class JobRequestIn(BaseModel):
@@ -41,6 +43,7 @@ class JobRequestIn(BaseModel):
 
 class LocalVideoInferenceIn(BaseModel):
     video_path: str
+    model_id: str | None = None
     model_path: str | None = None
     event_key: str | None = None
     match_key: str | None = None
@@ -59,3 +62,8 @@ class WatchBotIn(BaseModel):
     event_key: str | None = None
     auto_track: bool = True
     settings: dict = {}
+
+
+class TrackAssignmentIn(BaseModel):
+    team_number: int | None = None
+    team_key: str | None = None
