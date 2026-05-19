@@ -1351,6 +1351,14 @@ window.HeatmapLayer = HeatmapLayer;
 window.fcoord = fcoord;
 window.FIELD_BOUNDS = FIELD_BOUNDS;
 
+let backendSnapshotRefresh = () => {
+  window.dispatchEvent(new Event("backend-snapshot-refresh"));
+};
+
+function requestBackendSnapshotRefresh() {
+  backendSnapshotRefresh();
+}
+
 
 // ===== view-library.jsx =====
 // src/view-library.jsx — Home, Events, Event detail, Matches, Match detail, Teams, Team detail
@@ -1380,7 +1388,7 @@ function HomeView({ navigate, variant, onVariantChange }) {
             { id: "split", label: "Split", icon: "splitview" },
             { id: "wide",  label: "Wide", icon: "widetable" },
           ]}/>
-          <button className="btn"><Icon name="reload" size={12}/> Sync TBA</button>
+          <button className="btn" onClick={requestBackendSnapshotRefresh}><Icon name="reload" size={12}/> Refresh</button>
           <button className="btn primary" onClick={() => navigate({ view: "jobs", new: true })}>
             <Icon name="plus" size={12}/> New job
           </button>
@@ -1639,7 +1647,7 @@ function EventsView({ navigate }) {
           <div className="lede">{EVENTS.length} events · {EVENTS.filter(e=>e.status!=="upcoming").length} have data</div>
         </div>
         <div className="tail">
-          <button className="btn"><Icon name="reload" size={12}/> Sync TBA</button>
+          <button className="btn" onClick={requestBackendSnapshotRefresh}><Icon name="reload" size={12}/> Refresh</button>
           <button className="btn"><Icon name="plus" size={12}/> Add event</button>
         </div>
       </div>
@@ -1730,7 +1738,7 @@ function EventDetailView({ id, navigate }) {
       const data = await res.json();
       if (data.ok) {
         toast.success("Event synced from TBA", { description: `${data.matches} matches · ${data.teams} teams` });
-        window.location.reload();
+        requestBackendSnapshotRefresh();
       } else {
         toast.error("Event sync failed", { description: data.message || "Check TBA key and internet" });
       }
@@ -2448,7 +2456,7 @@ function JobsView({ navigate, route }) {
           <div className="lede">Inference runs, watch bots, queue management</div>
         </div>
         <div className="tail">
-          <button className="btn"><Icon name="reload" size={12}/> Refresh</button>
+          <button className="btn" onClick={requestBackendSnapshotRefresh}><Icon name="reload" size={12}/> Refresh</button>
           <button className="btn primary" onClick={() => setTab("new")}>
             <Icon name="plus" size={12}/> New job
           </button>
@@ -2552,6 +2560,7 @@ function NewJobForm({ navigate, route }) {
   const [iou, setIou] = React.useState(0.55);
   const [maxFps, setMaxFps] = React.useState(20);
   const [maxW, setMaxW] = React.useState(960);
+  const [tracker, setTracker] = React.useState("frc-anchor-hybrid");
   const [selectedFile, setSelectedFile] = React.useState(null);
   const [sourceUrl, setSourceUrl] = React.useState("");
   const [queueState, setQueueState] = React.useState({ busy: false, error: "" });
@@ -2570,6 +2579,7 @@ function NewJobForm({ navigate, route }) {
         if (typeof defaults.iou_threshold === "number") setIou(defaults.iou_threshold);
         if (typeof defaults.max_fps === "number") setMaxFps(defaults.max_fps);
         if (typeof defaults.max_width === "number") setMaxW(defaults.max_width);
+        if (typeof defaults.tracker === "string") setTracker(defaults.tracker);
       })
       .catch(() => {});
     return () => {
@@ -2623,6 +2633,7 @@ function NewJobForm({ navigate, route }) {
             iou_threshold: iou,
             max_fps: maxFps,
             max_width: maxW,
+            tracker,
             detect_match_bounds: detect,
             auto_pair_schedule: autoPair,
             write_annotated_mp4: writeAnnotated,
@@ -2657,6 +2668,7 @@ function NewJobForm({ navigate, route }) {
             iou_threshold: iou,
             max_fps: maxFps,
             max_width: maxW,
+            tracker,
             detect_match_bounds: detect,
             auto_pair_schedule: autoPair,
             write_annotated_mp4: writeAnnotated,
@@ -2665,6 +2677,7 @@ function NewJobForm({ navigate, route }) {
           },
         });
       }
+      requestBackendSnapshotRefresh();
       navigate({ view: "job", id: jobId });
     } catch (err) {
       setQueueState({ busy: false, error: err instanceof Error ? err.message : "Could not queue job." });
@@ -2838,7 +2851,7 @@ function NewJobForm({ navigate, route }) {
             <label className="field">
               <span className="l">Model</span>
               <select className="input" value={modelId} onChange={e=>setModelId(e.target.value)}>
-                <option value="roboflow-local">Roboflow vigil-dataset-26s5n/2 (local video pipeline)</option>
+                <option value="roboflow-local">Roboflow vigil-dataset-26s5n/7 (local video pipeline)</option>
                 <option value="yolo11m">YOLO11m (local ONNX)</option>
               </select>
               <span className="help">Runs locally with Roboflow InferencePipeline using <code>ROBOFLOW_API_KEY</code></span>
@@ -2868,6 +2881,16 @@ function NewJobForm({ navigate, route }) {
                 <option value={20}>20 fps (recommended)</option>
                 <option value={10}>10 fps</option>
               </select>
+            </label>
+            <label className="field">
+              <span className="l">Tracker</span>
+              <select className="input" value={tracker} onChange={e=>setTracker(e.target.value)}>
+                <option value="frc-anchor-hybrid">FRC anchor hybrid (recommended)</option>
+                <option value="boxmot-bytetrack">BoxMOT ByteTrack</option>
+                <option value="boxmot-ocsort">BoxMOT OC-SORT</option>
+                <option value="legacy-custom">Legacy custom tracker</option>
+              </select>
+              <span className="help">Anchor hybrid keeps long-lost robot IDs reserved and blocks unsafe cross-field jumps</span>
             </label>
             <div className="col" style={{ gap: 8 }}>
               <Checkbox checked={detect} onChange={setDetect}>Detect match start &amp; stop, trim output</Checkbox>
@@ -3024,7 +3047,8 @@ function JobDetailView({ id, navigate }) {
         const detail = await res.text();
         throw new Error(detail || `${action} failed (${res.status})`);
       }
-      window.location.reload();
+      requestBackendSnapshotRefresh();
+      setActionBusy(null);
     } catch (error) {
       setActionBusy(null);
       toast.error(`Could not ${action} job`, {
@@ -3045,6 +3069,7 @@ function JobDetailView({ id, navigate }) {
       JOBS = JOBS.filter((job) => job.id !== j.id);
       window.JOBS = JOBS;
       toast.success("Job deleted", { description: j.id });
+      requestBackendSnapshotRefresh();
       navigate({ view: "jobs" });
     } catch (error) {
       setActionBusy(null);
@@ -3468,7 +3493,14 @@ function detectionInZones(det, zones = []) {
   return zones.some(z => cx >= z.x1 && cx <= z.x2 && cy >= z.y1 && cy <= z.y2);
 }
 
-function buildMotionTrackedFrames(frames, vw = 1280, vh = 720, ignoreZones = []) {
+function detectionInSection(det, section, vw = 1280, vh = 720) {
+  if (!section) return true;
+  const [bx1, by1, bx2, by2] = det.bbox;
+  const cx = (bx1 + bx2) / 2, cy = (by1 + by2) / 2;
+  return cx >= section.x1 * vw && cx <= section.x2 * vw && cy >= section.y1 * vh && cy <= section.y2 * vh;
+}
+
+function buildMotionTrackedFrames(frames, vw = 1280, vh = 720, ignoreZones = [], sectionOfInterest = null) {
   if (!frames?.length) return [];
   const tracks = new Map();
   const visibleCoastSeconds = 0.06;
@@ -3496,7 +3528,9 @@ function buildMotionTrackedFrames(frames, vw = 1280, vh = 720, ignoreZones = [])
   };
 
   return frames.map((frame) => {
-    const dets = (frame.detections || []).filter(det => !detectionInZones(det, ignoreZones));
+    const dets = (frame.detections || [])
+      .filter(det => detectionInSection(det, sectionOfInterest, vw, vh))
+      .filter(det => !detectionInZones(det, ignoreZones));
     const frameTime = frame.video_ts ?? 0;
     const activeTracks = [...tracks.values()].filter(track => frameTime - track.lastSeen <= reacquireSeconds);
     const assignments = [];
@@ -3680,6 +3714,7 @@ function PlayerView({ id, route, navigate }) {
   });
   const [ignoredDets, setIgnoredDets] = React.useState(new Set());
   const [selectedDet, setSelectedDet] = React.useState(null);
+  const [calibrationDetails, setCalibrationDetails] = React.useState(null);
 
   const zoneStorageKey = job ? `ignoreZones_${job.id}` : null;
   const [ignoreZones, setIgnoreZones] = React.useState(() => {
@@ -3692,9 +3727,10 @@ function PlayerView({ id, route, navigate }) {
   const stageRef = React.useRef(null);
   const vw = detData?.video_width || 1280;
   const vh = detData?.video_height || 720;
+  const sectionOfInterest = calibrationDetails?.section_of_interest || null;
   const trackedFrames = React.useMemo(
-    () => detData ? buildMotionTrackedFrames(detData.frames, vw, vh, ignoreZones) : [],
-    [detData, vw, vh, ignoreZones],
+    () => detData ? buildMotionTrackedFrames(detData.frames, vw, vh, ignoreZones, sectionOfInterest) : [],
+    [detData, vw, vh, ignoreZones, sectionOfInterest],
   );
 
   const seekVideoTime = React.useCallback((nextTime) => {
@@ -3725,6 +3761,24 @@ function PlayerView({ id, route, navigate }) {
   React.useEffect(() => {
     if (zoneStorageKey) localStorage.setItem(zoneStorageKey, JSON.stringify(ignoreZones));
   }, [ignoreZones, zoneStorageKey]);
+
+  React.useEffect(() => {
+    const calibrationId = job?.calibration_id || job?.calibration;
+    if (!calibrationId || calibrationId === "none") {
+      setCalibrationDetails(null);
+      return;
+    }
+    let cancelled = false;
+    fetch(`/api/calibrations/${encodeURIComponent(calibrationId)}`)
+      .then(res => res.ok ? res.json() : Promise.reject(res.status))
+      .then(data => {
+        if (!cancelled) setCalibrationDetails(normalizeBackendCalibration(data));
+      })
+      .catch(() => {
+        if (!cancelled) setCalibrationDetails(null);
+      });
+    return () => { cancelled = true; };
+  }, [job?.calibration_id, job?.calibration]);
 
   const addIgnoreZone = (zone) => setIgnoreZones(prev => [...prev, zone]);
   const removeIgnoreZone = (idx) => setIgnoreZones(prev => prev.filter((_, i) => i !== idx));
@@ -3928,6 +3982,25 @@ function PlayerView({ id, route, navigate }) {
             <svg className="zone-overlay" viewBox={`0 0 ${vw} ${vh}`} preserveAspectRatio="xMidYMid meet"
                  onPointerDown={onZonePointerDown} onPointerMove={onZonePointerMove} onPointerUp={onZonePointerUp}
                  style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: drawingZone ? "all" : "none" }}>
+              {sectionOfInterest && (
+                <g pointerEvents="none">
+                  <path
+                    d={`M0 0H${vw}V${vh}H0Z M${sectionOfInterest.x1*vw} ${sectionOfInterest.y1*vh}H${sectionOfInterest.x2*vw}V${sectionOfInterest.y2*vh}H${sectionOfInterest.x1*vw}Z`}
+                    fill="rgba(0,0,0,0.24)"
+                    fillRule="evenodd"
+                  />
+                  <rect
+                    x={sectionOfInterest.x1 * vw}
+                    y={sectionOfInterest.y1 * vh}
+                    width={(sectionOfInterest.x2 - sectionOfInterest.x1) * vw}
+                    height={(sectionOfInterest.y2 - sectionOfInterest.y1) * vh}
+                    fill="rgba(42,181,255,0.08)"
+                    stroke="rgba(42,181,255,0.75)"
+                    strokeWidth="2"
+                    strokeDasharray="8 5"
+                  />
+                </g>
+              )}
               {ignoreZones.map((z, i) => (
                 <rect key={i} x={z.x1} y={z.y1} width={z.x2 - z.x1} height={z.y2 - z.y1}
                       fill="rgba(255,50,50,0.15)" stroke="rgba(255,50,50,0.6)" strokeWidth="2" strokeDasharray="6 3"/>
@@ -3996,6 +4069,14 @@ function PlayerView({ id, route, navigate }) {
           <div className="panel" style={{ margin: 12, marginBottom: 0 }}>
             <div className="hd">Detection</div>
             <div style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10 }}>
+              {sectionOfInterest && (
+                <div className="row" style={{ fontSize: 11, color: "var(--text-3)" }}>
+                  <Icon name="zone" size={11}/>
+                  <span>Calibration section of interest</span>
+                  <span className="grow"/>
+                  <span className="mono">{Math.round((sectionOfInterest.x2 - sectionOfInterest.x1) * 100)}% x {Math.round((sectionOfInterest.y2 - sectionOfInterest.y1) * 100)}%</span>
+                </div>
+              )}
               <label className="field">
                 <div className="row">
                   <span className="l">Confidence threshold</span>
@@ -4947,6 +5028,31 @@ window.HeatmapView = HeatmapView;
 // src/view-calibration.jsx — Calibrations list + editor
 
 function CalibrationsView({ navigate }) {
+  const [deletingId, setDeletingId] = React.useState("");
+
+  const deleteCalibration = async (calibration, event) => {
+    event?.stopPropagation();
+    if (!calibration?.id || deletingId) return;
+    if (!window.confirm(`Delete calibration ${calibration.id}?`)) return;
+    setDeletingId(calibration.id);
+    try {
+      const res = await fetch(`/api/calibrations/${encodeURIComponent(calibration.id)}`, { method: "DELETE" });
+      if (!res.ok) {
+        const detail = await res.text();
+        throw new Error(detail || `delete failed (${res.status})`);
+      }
+      CALIBRATIONS = CALIBRATIONS.filter(c => c.id !== calibration.id);
+      window.CALIBRATIONS = CALIBRATIONS;
+      toast.success("Calibration deleted", { description: calibration.id });
+    } catch (error) {
+      toast.error("Could not delete calibration", {
+        description: error instanceof Error ? error.message.slice(0, 180) : String(error),
+      });
+    } finally {
+      setDeletingId("");
+    }
+  };
+
   return (
     <>
       <div className="view-head">
@@ -5003,7 +5109,11 @@ function CalibrationsView({ navigate }) {
                 <td className="mono">{c.used_by}</td>
                 <td className="muted mono">{c.created}</td>
                 <td>{c.draft ? <Pill kind="warn">draft</Pill> : c.verified ? <Pill kind="ok">verified</Pill> : <Pill kind="gray">unverified</Pill>}</td>
-                <td className="muted"><Icon name="chevr" size={11}/></td>
+                <td>
+                  <button className="icon-btn" disabled={deletingId === c.id} onClick={(e)=>deleteCalibration(c, e)} title="Delete calibration">
+                    <Icon name="trash" size={11}/>
+                  </button>
+                </td>
               </tr>
             ))}
           </tbody>
@@ -5084,6 +5194,7 @@ function normalizeBackendCalibration(cal) {
     points: imagePoints.length,
     raw_image_points: imagePoints,
     raw_field_points: fieldPoints,
+    section_of_interest: cal.section_of_interest || cal.sectionOfInterest || null,
     homography: cal.homography,
     rms: cal.rms_error ?? cal.rms ?? null,
     created: cal.created_at || cal.created || "local",
@@ -5114,8 +5225,11 @@ function CalibrationEditorView({ id, navigate }) {
   const [videoSrc, setVideoSrc] = React.useState("");
   const [videoPath, setVideoPath] = React.useState("");
   const [videoTime, setVideoTime] = React.useState(0);
+  const [sectionOfInterest, setSectionOfInterest] = React.useState(cal?.section_of_interest || null);
+  const [drawingSection, setDrawingSection] = React.useState(false);
   const [pending, setPending] = React.useState({ img: null, field: null });
   const [saving, setSaving] = React.useState(false);
+  const [deleting, setDeleting] = React.useState(false);
   const solve = React.useMemo(() => computeHomography(points), [points]);
   const rms = solve.rms;
 
@@ -5130,6 +5244,7 @@ function CalibrationEditorView({ id, navigate }) {
         setLoadedCal(nextCal);
         setCameraLabel(nextCal.camera || "default");
         setEventKey(nextCal.event_id || "");
+        setSectionOfInterest(nextCal.section_of_interest || null);
         setPoints((nextCal.raw_image_points || []).map((img, i) => ({
           img: { x: img[0], y: img[1] },
           field: { x: nextCal.raw_field_points?.[i]?.[0] ?? 0.5, y: nextCal.raw_field_points?.[i]?.[1] ?? 0.5 },
@@ -5180,6 +5295,7 @@ function CalibrationEditorView({ id, navigate }) {
           camera_label: cameraLabel || "default",
           image_points: points.map(p => [p.img.x, p.img.y]),
           field_points: points.map(p => [p.field.x, p.field.y]),
+          section_of_interest: sectionOfInterest,
           source_video_path: videoPath || null,
           source_video_time: videoTime || 0,
         }),
@@ -5192,6 +5308,32 @@ function CalibrationEditorView({ id, navigate }) {
       toast.error("Could not save calibration", { description: String(error.message || error) });
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function deleteCalibration() {
+    if (isNew || !id || deleting) {
+      navigate({ view: "calibrations" });
+      return;
+    }
+    if (!window.confirm(`Delete calibration ${id}?`)) return;
+    setDeleting(true);
+    try {
+      const res = await fetch(`/api/calibrations/${encodeURIComponent(id)}`, { method: "DELETE" });
+      if (!res.ok) {
+        const detail = await res.text();
+        throw new Error(detail || `delete failed (${res.status})`);
+      }
+      CALIBRATIONS = CALIBRATIONS.filter(c => c.id !== id);
+      window.CALIBRATIONS = CALIBRATIONS;
+      toast.success("Calibration deleted", { description: id });
+      navigate({ view: "calibrations" });
+    } catch (error) {
+      toast.error("Could not delete calibration", {
+        description: error instanceof Error ? error.message.slice(0, 180) : String(error),
+      });
+    } finally {
+      setDeleting(false);
     }
   }
 
@@ -5213,7 +5355,9 @@ function CalibrationEditorView({ id, navigate }) {
             { id: "pick", label: "Pick points" },
             { id: "preview", label: "Residuals" },
           ]}/>
-          <button className="btn"><Icon name="trash" size={12}/> Discard</button>
+          <button className="btn" onClick={deleteCalibration} disabled={deleting || saving}>
+            <Icon name="trash" size={12}/> {isNew ? "Discard" : deleting ? "Deleting..." : "Delete"}
+          </button>
           <button className="btn primary" onClick={saveCalibration} disabled={saving || points.length < 4 || !solve.matrix}>
             <Icon name="check" size={12}/> {saving ? "Saving..." : "Save calibration"}
           </button>
@@ -5247,6 +5391,11 @@ function CalibrationEditorView({ id, navigate }) {
           <span className="muted" style={{ fontSize: 11 }}>HOMOGRAPHY</span>
           {solve.matrix ? <Pill kind="ok">valid</Pill> : <Pill kind="warn">needs at least 4 points</Pill>}
         </span>
+        <span style={{ width: 1, height: 16, background: "var(--border)" }}/>
+        <span className="row" style={{ gap: 6 }}>
+          <span className="muted" style={{ fontSize: 11 }}>SECTION</span>
+          {sectionOfInterest ? <Pill kind="ok">set</Pill> : <Pill kind="gray">full frame</Pill>}
+        </span>
         <span className="grow"/>
         <span className="muted" style={{ fontSize: 11 }}>
           Click one point on the video and the matching point on the field. Shift-click an existing point to delete it.
@@ -5273,19 +5422,33 @@ function CalibrationEditorView({ id, navigate }) {
             <div className="hd">
               <Icon name="play" size={12}/>
               <span>Video frame</span>
-              <span className="tail muted mono">t = {fmtTime(videoTime)}</span>
+              <span className="tail row" style={{ gap: 6 }}>
+                <span className="muted mono">t = {fmtTime(videoTime)}</span>
+                {sectionOfInterest && (
+                  <button className="btn sm ghost" onClick={()=>setSectionOfInterest(null)} title="Clear section of interest">
+                    <Icon name="trash" size={10}/>
+                  </button>
+                )}
+                <button className={`btn sm ${drawingSection ? "primary" : "ghost"}`} onClick={()=>setDrawingSection(v => !v)}>
+                  <Icon name="zone" size={10}/> {drawingSection ? "Cancel" : "Set section"}
+                </button>
+              </span>
             </div>
             <div className="cal-canvas">
               <SnapshotCanvas
                 src={videoSrc}
                 points={points}
                 pending={pending.img}
+                sectionOfInterest={sectionOfInterest}
+                drawingSection={drawingSection}
                 activeIdx={activeIdx}
                 onPick={(img) => {
                   const next = { ...pending, img };
                   setPending(next);
                   addOrUpdatePoint(next);
                 }}
+                onSetSection={setSectionOfInterest}
+                onDrawingSectionChange={setDrawingSection}
                 onSelect={setActiveIdx}
                 onDelete={(idx)=>setPoints(prev => prev.filter((_, i) => i !== idx))}
                 onTime={setVideoTime}
@@ -5372,15 +5535,55 @@ function svgPointFromEvent(svg, event) {
   return pt.matrixTransform(svg.getScreenCTM().inverse());
 }
 
-function SnapshotCanvas({ src, points, pending, activeIdx, onPick, onSelect, onDelete, onTime }) {
+function SnapshotCanvas({ src, points, pending, sectionOfInterest, drawingSection, activeIdx, onPick, onSetSection, onDrawingSectionChange, onSelect, onDelete, onTime }) {
   const videoRef = React.useRef(null);
+  const [sectionDraft, setSectionDraft] = React.useState(null);
+
+  const sectionPointFromEvent = (svg, event) => {
+    const p = svgPointFromEvent(svg, event);
+    return {
+      x: Math.min(1, Math.max(0, p.x / 1280)),
+      y: Math.min(1, Math.max(0, p.y / 720)),
+    };
+  };
+  const normalizeSection = (z) => ({
+    x1: Math.min(z.x1, z.x2),
+    y1: Math.min(z.y1, z.y2),
+    x2: Math.max(z.x1, z.x2),
+    y2: Math.max(z.y1, z.y2),
+  });
+  const sectionRect = sectionDraft ? normalizeSection(sectionDraft) : sectionOfInterest;
+
   return (
     <div style={{ position: "absolute", inset: 0 }}>
       <svg viewBox="0 0 1280 720" preserveAspectRatio="xMidYMid meet"
            onClick={(e)=>{
+             if (drawingSection) return;
              if (e.target.closest("[data-point]")) return;
              const p = svgPointFromEvent(e.currentTarget, e);
              onPick({ x: Math.min(1, Math.max(0, p.x / 1280)), y: Math.min(1, Math.max(0, p.y / 720)) });
+           }}
+           onPointerDown={(e) => {
+             if (!drawingSection) return;
+             const p = sectionPointFromEvent(e.currentTarget, e);
+             e.preventDefault();
+             e.stopPropagation();
+             setSectionDraft({ x1: p.x, y1: p.y, x2: p.x, y2: p.y });
+           }}
+           onPointerMove={(e) => {
+             if (!drawingSection || !sectionDraft) return;
+             const p = sectionPointFromEvent(e.currentTarget, e);
+             e.preventDefault();
+             setSectionDraft(prev => ({ ...prev, x2: p.x, y2: p.y }));
+           }}
+           onPointerUp={(e) => {
+             if (!drawingSection || !sectionDraft) return;
+             const p = sectionPointFromEvent(e.currentTarget, e);
+             e.preventDefault();
+             const next = normalizeSection({ ...sectionDraft, x2: p.x, y2: p.y });
+             if ((next.x2 - next.x1) > 0.01 && (next.y2 - next.y1) > 0.01) onSetSection(next);
+             setSectionDraft(null);
+             onDrawingSectionChange(false);
            }}
            style={{ position: "absolute", inset: 0, width: "100%", height: "100%", cursor: "crosshair" }}>
         <defs>
@@ -5405,6 +5608,27 @@ function SnapshotCanvas({ src, points, pending, activeIdx, onPick, onSelect, onD
             <rect x="0" y="0" width="1280" height="720" fill="oklch(0.12 0.01 240)"/>
             <text x="640" y="348" textAnchor="middle" fontFamily="Geist, system-ui" fontSize="24" fill="white" opacity="0.86">Choose a video to calibrate</text>
             <text x="640" y="384" textAnchor="middle" fontFamily="Geist Mono, monospace" fontSize="14" fill="white" opacity="0.48">saved point pairs still load without the source video</text>
+          </g>
+        )}
+
+        {sectionRect && (
+          <g pointerEvents="none">
+            <path
+              d={`M0 0H1280V720H0Z M${sectionRect.x1*1280} ${sectionRect.y1*720}H${sectionRect.x2*1280}V${sectionRect.y2*720}H${sectionRect.x1*1280}Z`}
+              fill="rgba(0,0,0,0.38)"
+              fillRule="evenodd"
+            />
+            <rect
+              x={sectionRect.x1*1280}
+              y={sectionRect.y1*720}
+              width={(sectionRect.x2 - sectionRect.x1)*1280}
+              height={(sectionRect.y2 - sectionRect.y1)*720}
+              fill="rgba(42,181,255,0.10)"
+              stroke="var(--accent)"
+              strokeWidth="3"
+              strokeDasharray="10 6"
+            />
+            <text x={sectionRect.x1*1280 + 12} y={sectionRect.y1*720 + 24} fontFamily="Geist Mono" fontSize="13" fill="white">section of interest</text>
           </g>
         )}
 
@@ -5439,7 +5663,7 @@ function SnapshotCanvas({ src, points, pending, activeIdx, onPick, onSelect, onD
       </svg>
       {/* hud */}
       <div style={{ position: "absolute", top: 10, left: 10, background: "rgba(0,0,0,0.55)", padding: "4px 8px", borderRadius: 4, fontFamily: "Geist Mono", fontSize: 11, color: "white" }}>
-        normalized image space
+        {drawingSection ? "drag to set section of interest" : "normalized image space"}
       </div>
     </div>
   );
@@ -5506,6 +5730,7 @@ function SettingsView() {
     iou_threshold: 0.55,
     max_width: 960,
     max_fps: 20,
+    tracker: "frc-anchor-hybrid",
   });
   const [modelInfo, setModelInfo] = React.useState({ model_path: "data/cache/models/model.onnx", model_exists: false });
   const [tbaState, setTbaState] = React.useState({
@@ -5606,13 +5831,14 @@ function SettingsView() {
       const res = await fetch("/api/tba/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ year: new Date().getFullYear() }),
+        body: JSON.stringify({ year: new Date().getFullYear(), include_details: true, detail_limit: 20 }),
       });
       const data = await res.json();
       setTbaState((prev) => ({ ...prev, syncing: false, lastSync: data, configured: data.ok ? true : prev.configured }));
       if (data.ok) {
-        toast.success("TBA sync complete", { description: `${data.events} events pulled for ${data.year}` });
-        window.location.reload();
+        const detailText = data.details_synced ? ` · ${data.matches || 0} matches · ${data.teams || 0} teams` : "";
+        toast.success("TBA sync complete", { description: `${data.events} events pulled for ${data.year}${detailText}` });
+        requestBackendSnapshotRefresh();
       } else {
         toast.error("TBA sync failed", { description: data.message || "Check the auth key" });
       }
@@ -5729,7 +5955,7 @@ function SettingsView() {
             <div style={{ padding: 14, display: "grid", gap: 12 }}>
               <label className="field">
                 <span className="l">Roboflow model</span>
-                <input className="input" value={`${modelInfo.roboflow_workspace || "zawatx"}/${modelInfo.roboflow_model_id || "vigil-dataset-26s5n/2"}`} readOnly/>
+                <input className="input" value={`${modelInfo.roboflow_workspace || "zawatx"}/${modelInfo.roboflow_model_id || "vigil-dataset-26s5n/7"}`} readOnly/>
               </label>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
                 <label className="field">
@@ -5749,7 +5975,7 @@ function SettingsView() {
               </div>
               <div className="row" style={{ gap: 14 }}>
                 <Pill kind="ok">local video pipeline</Pill>
-                <span className="muted mono">{modelInfo.roboflow_workspace || "zawatx"}/{modelInfo.roboflow_model_id || "vigil-dataset-26s5n/2"}</span>
+                <span className="muted mono">{modelInfo.roboflow_workspace || "zawatx"}/{modelInfo.roboflow_model_id || "vigil-dataset-26s5n/7"}</span>
               </div>
             </div>
           </div>
@@ -5779,6 +6005,15 @@ function SettingsView() {
               <label className="field">
                 <span className="l">FPS cap</span>
                 <select className="input" value={inferenceDefaults.max_fps} onChange={(e)=>setInferenceDefaults(prev => ({ ...prev, max_fps: +e.target.value }))}><option value={20}>20 fps (recommended)</option><option value={30}>30 fps</option><option value={60}>60 fps</option></select>
+              </label>
+              <label className="field">
+                <span className="l">Default tracker</span>
+                <select className="input" value={inferenceDefaults.tracker || "frc-anchor-hybrid"} onChange={(e)=>setInferenceDefaults(prev => ({ ...prev, tracker: e.target.value }))}>
+                  <option value="frc-anchor-hybrid">FRC anchor hybrid (recommended)</option>
+                  <option value="boxmot-bytetrack">BoxMOT ByteTrack</option>
+                  <option value="boxmot-ocsort">BoxMOT OC-SORT</option>
+                  <option value="legacy-custom">Legacy custom tracker</option>
+                </select>
               </label>
             </div>
           </div>
@@ -5876,13 +6111,13 @@ function App() {
 
   return (
     <div className="shell">
-      <Sidebar route={route} navigate={navigate}/>
+      <Sidebar route={route} navigate={navigate} dataVersion={backendData.version || 0}/>
       <div className="work">
-        <Topbar route={route} navigate={navigate} onOpenCmd={() => setCmdOpen(true)}/>
+        <Topbar route={route} navigate={navigate} onOpenCmd={() => setCmdOpen(true)} onRefresh={requestBackendSnapshotRefresh} refreshing={backendData.refreshing}/>
         <SyncFreshnessBanner status={syncStatus}/>
         <BackendDataBanner data={backendData}/>
         <div className="view">
-          {renderView(route, navigate, homeVariant, setHomeVariant)}
+          {renderView(route, navigate, homeVariant, setHomeVariant, backendData.version || 0)}
         </div>
       </div>
       {cmdOpen && <CommandPalette onClose={()=>setCmdOpen(false)} navigate={navigate}/>}
@@ -6076,31 +6311,50 @@ function applyBackendSnapshot(snapshot) {
 }
 
 function useBackendSnapshot() {
-  const [state, setState] = React.useState({ loading: true, loaded: false, error: null });
+  const [state, setState] = React.useState({ loading: true, loaded: false, refreshing: false, error: null });
 
   React.useEffect(() => {
     let cancelled = false;
     let inFlight = false;
     let controller = null;
+    let interval = null;
+    let requestId = 0;
 
-    const load = async () => {
-      if (cancelled || inFlight) return;
+    const load = async ({ force = false } = {}) => {
+      if (cancelled) return;
+      if (inFlight && !force) return;
+      if (inFlight && force) {
+        controller?.abort();
+        inFlight = false;
+      }
+      const currentRequestId = ++requestId;
       inFlight = true;
       controller?.abort();
       controller = new AbortController();
+      if (force) {
+        setState((prev) => ({ ...prev, loading: !prev.loaded, refreshing: true, error: null }));
+      }
 
       try {
-        const res = await fetch("/api/offline/snapshot", { signal: controller.signal });
+        const res = await fetch(`/api/offline/snapshot?ts=${Date.now()}`, {
+          cache: "no-store",
+          signal: controller.signal,
+        });
         if (!res.ok) throw new Error(`snapshot ${res.status}`);
         const snapshot = await res.json();
-        if (cancelled) return;
+        if (cancelled || currentRequestId !== requestId) return;
         applyBackendSnapshot(snapshot);
         setState({
           loading: false,
           loaded: true,
+          refreshing: false,
           error: null,
+          version: currentRequestId,
+          lastLoadedAt: new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" }),
           counts: {
             events: EVENTS.length,
+            teams: TEAMS.length,
+            matches: MATCHES.length,
             jobs: JOBS.length,
             calibrations: CALIBRATIONS.length,
             watchBots: WATCHBOTS.length,
@@ -6111,19 +6365,41 @@ function useBackendSnapshot() {
         setState({
           loading: false,
           loaded: false,
+          refreshing: false,
           error: error instanceof Error ? error.message : String(error),
         });
       } finally {
-        inFlight = false;
+        if (currentRequestId === requestId) inFlight = false;
       }
     };
 
+    const loadIfVisible = () => {
+      if (document.visibilityState !== "hidden") load();
+    };
+    const forceLoad = () => load({ force: true });
+    backendSnapshotRefresh = forceLoad;
+    window.refreshBackendSnapshot = forceLoad;
+
     load();
-    const interval = window.setInterval(load, 2000);
+    interval = window.setInterval(loadIfVisible, 2000);
+    window.addEventListener("focus", load);
+    window.addEventListener("online", load);
+    window.addEventListener("backend-snapshot-refresh", forceLoad);
+    document.addEventListener("visibilitychange", loadIfVisible);
     return () => {
       cancelled = true;
       controller?.abort();
-      window.clearInterval(interval);
+      if (interval != null) window.clearInterval(interval);
+      window.removeEventListener("focus", load);
+      window.removeEventListener("online", load);
+      window.removeEventListener("backend-snapshot-refresh", forceLoad);
+      document.removeEventListener("visibilitychange", loadIfVisible);
+      if (backendSnapshotRefresh === forceLoad) {
+        backendSnapshotRefresh = () => window.dispatchEvent(new Event("backend-snapshot-refresh"));
+      }
+      if (window.refreshBackendSnapshot === forceLoad) {
+        delete window.refreshBackendSnapshot;
+      }
     };
   }, []);
 
@@ -6131,7 +6407,14 @@ function useBackendSnapshot() {
 }
 
 function BackendDataBanner({ data }) {
-  if (data.loading) return null;
+  if (data.refreshing) {
+    return (
+      <div className="backend-data-banner">
+        <Icon name="spinner" size={13}/>
+        <span>Refreshing backend snapshot...</span>
+      </div>
+    );
+  }
   if (data.error) {
     return (
       <div className="backend-data-banner err">
@@ -6140,8 +6423,34 @@ function BackendDataBanner({ data }) {
       </div>
     );
   }
+  if (data.loading) {
+    return (
+      <div className="backend-data-banner">
+        <Icon name="spinner" size={13}/>
+        <span>Loading backend snapshot...</span>
+      </div>
+    );
+  }
   const total = Object.values(data.counts || {}).reduce((sum, n) => sum + Number(n || 0), 0);
-  if (total > 0) return null;
+  if ((data.counts?.events || 0) > 0 && (data.counts?.matches || 0) === 0 && (data.counts?.teams || 0) === 0) {
+    return (
+      <div className="backend-data-banner">
+        <Icon name="info" size={13}/>
+        <span>Event catalog loaded. Match and team details are missing; run Settings / Resync now to hydrate event details.</span>
+      </div>
+    );
+  }
+  if (total > 0) {
+    return (
+      <div className="backend-data-banner">
+        <Icon name="check" size={13}/>
+        <span>
+          Backend loaded {data.counts.events || 0} events, {data.counts.matches || 0} matches, {data.counts.teams || 0} teams
+          {data.lastLoadedAt ? ` at ${data.lastLoadedAt}` : ""}.
+        </span>
+      </div>
+    );
+  }
   return (
     <div className="backend-data-banner">
       <Icon name="info" size={13}/>
@@ -6170,6 +6479,7 @@ function useSyncStatus() {
           toast.success("Pulled fresh server data", {
             description: `Cloud revision ${next.cloud_revision}`,
           });
+          requestBackendSnapshotRefresh();
         }
         previousRevision.current = next.cloud_revision;
         previousPull.current = next.last_pull_at;
@@ -6210,23 +6520,23 @@ function SyncFreshnessBanner({ status }) {
   );
 }
 
-function renderView(route, navigate, homeVariant, setHomeVariant) {
+function renderView(route, navigate, homeVariant, setHomeVariant, dataVersion = 0) {
   switch (route.view) {
-    case "home":         return <HomeView navigate={navigate} variant={homeVariant} onVariantChange={setHomeVariant}/>;
-    case "events":       return <EventsView navigate={navigate}/>;
-    case "event":        return <EventDetailView id={route.id} navigate={navigate}/>;
-    case "matches":      return <MatchesView navigate={navigate}/>;
-    case "match":        return <MatchDetailView id={route.id} navigate={navigate}/>;
-    case "teams":        return <TeamsView navigate={navigate}/>;
-    case "team":         return <TeamDetailView id={route.id} navigate={navigate}/>;
-    case "jobs":         return <JobsView navigate={navigate} route={route}/>;
-    case "job":          return <JobDetailView id={route.id} navigate={navigate}/>;
-    case "player":       return <PlayerView id={route.id} route={route} navigate={navigate}/>;
-    case "tracking":     return <TrackingView id={route.id} navigate={navigate}/>;
-    case "calibrations": return <CalibrationsView navigate={navigate}/>;
-    case "calibration":  return <CalibrationEditorView id={route.id} navigate={navigate}/>;
-    case "heatmap":      return <HeatmapView navigate={navigate} route={route}/>;
-    case "settings":     return <SettingsView/>;
+    case "home":         return <HomeView navigate={navigate} variant={homeVariant} onVariantChange={setHomeVariant} dataVersion={dataVersion}/>;
+    case "events":       return <EventsView navigate={navigate} dataVersion={dataVersion}/>;
+    case "event":        return <EventDetailView id={route.id} navigate={navigate} dataVersion={dataVersion}/>;
+    case "matches":      return <MatchesView navigate={navigate} dataVersion={dataVersion}/>;
+    case "match":        return <MatchDetailView id={route.id} navigate={navigate} dataVersion={dataVersion}/>;
+    case "teams":        return <TeamsView navigate={navigate} dataVersion={dataVersion}/>;
+    case "team":         return <TeamDetailView id={route.id} navigate={navigate} dataVersion={dataVersion}/>;
+    case "jobs":         return <JobsView navigate={navigate} route={route} dataVersion={dataVersion}/>;
+    case "job":          return <JobDetailView id={route.id} navigate={navigate} dataVersion={dataVersion}/>;
+    case "player":       return <PlayerView id={route.id} route={route} navigate={navigate} dataVersion={dataVersion}/>;
+    case "tracking":     return <TrackingView id={route.id} navigate={navigate} dataVersion={dataVersion}/>;
+    case "calibrations": return <CalibrationsView navigate={navigate} dataVersion={dataVersion}/>;
+    case "calibration":  return <CalibrationEditorView id={route.id} navigate={navigate} dataVersion={dataVersion}/>;
+    case "heatmap":      return <HeatmapView navigate={navigate} route={route} dataVersion={dataVersion}/>;
+    case "settings":     return <SettingsView dataVersion={dataVersion}/>;
     default:             return <Empty title="Unknown view"/>;
   }
 }
@@ -6319,7 +6629,7 @@ function Sidebar({ route, navigate }) {
 }
 
 // ─── Topbar ──────────────────────────────────────────────────
-function Topbar({ route, navigate, onOpenCmd }) {
+function Topbar({ route, navigate, onOpenCmd, onRefresh, refreshing = false }) {
   const crumbs = buildCrumbs(route, navigate);
   return (
     <div className="topbar">
@@ -6330,7 +6640,9 @@ function Topbar({ route, navigate, onOpenCmd }) {
         <span className="kbd">⌘K</span>
       </div>
       <div className="top-actions">
-        <button className="icon-btn" title="Refresh"><Icon name="reload" size={13}/></button>
+        <button className="icon-btn" title={refreshing ? "Refreshing" : "Refresh"} onClick={onRefresh} disabled={refreshing}>
+          <Icon name={refreshing ? "spinner" : "reload"} size={13}/>
+        </button>
         <button className="btn" onClick={() => navigate({ view: "jobs", new: true })}>
           <Icon name="plus" size={12}/> New job
         </button>
