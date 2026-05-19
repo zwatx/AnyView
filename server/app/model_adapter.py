@@ -86,7 +86,7 @@ class OnnxModelAdapter:
             x2 = (cx + w / 2) / scale_x
             y2 = (cy + h / 2) / scale_y
 
-            label = self.labels[class_id] if class_id < len(self.labels) else "robot"
+            label = self.labels[class_id] if class_id < len(self.labels) else "unknown"
             detections.append(Detection(
                 bbox=(float(x1), float(y1), float(x2), float(y2)),
                 confidence=conf,
