@@ -9,6 +9,8 @@ class TbaSettingsIn(BaseModel):
 
 class TbaSyncIn(BaseModel):
     year: int = 2026
+    include_details: bool = True
+    detail_limit: int = 20
 
 
 class TbaTestIn(BaseModel):
@@ -26,6 +28,7 @@ class CalibrationIn(BaseModel):
     camera_label: str = "default"
     image_points: list[list[float]] = []
     field_points: list[list[float]] = []
+    section_of_interest: dict | None = None
     source_video_path: str | None = None
     source_video_time: float | None = None
 
@@ -54,6 +57,7 @@ class LocalVideoInferenceIn(BaseModel):
     max_fps: float | None = None
     max_width: int | None = None
     max_frames: int | None = None
+    tracker: str | None = None
 
 
 class WatchBotIn(BaseModel):

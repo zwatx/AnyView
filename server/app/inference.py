@@ -14,7 +14,8 @@ from .config import settings
 from .db import dumps, loads, one, tx, utcnow
 from .model_adapter import OnnxModelAdapter
 from .model_adapter import Detection
-from .tracking import ByteTrackLayer
+from .boxmot_tracking import BoxMOTLayer
+from .tracking import ByteTrackLayer, HybridRobotTracker
 
 
 ROBOFLOW_RUNTIME_MODEL_ID = "roboflow-local"
@@ -124,6 +125,7 @@ def run_video_inference(
     max_fps: float | None = None,
     max_width: int | None = None,
     max_frames: int | None = None,
+    tracker: str | None = None,
     **_kwargs,
 ) -> dict[str, object]:
     source = Path(video_path).expanduser()
@@ -139,6 +141,7 @@ def run_video_inference(
     now = utcnow()
     requested_max_fps = float(max_fps) if max_fps not in (None, 0) else None
     requested_max_width = int(max_width) if max_width not in (None, 0) else None
+    tracker_name = (tracker or "custom").strip().lower()
     params = {
         "video_path": str(source),
         "model_path": str(model) if not use_roboflow else None,
@@ -151,6 +154,7 @@ def run_video_inference(
         "max_width": requested_max_width,
         "max_frames": max_frames,
         "calibration_id": calibration_id,
+        "tracker": tracker_name,
     }
     with tx() as conn:
         conn.execute(
@@ -228,15 +232,56 @@ def run_video_inference(
     processed = 0
     total_detections = 0
     last_logged_bucket = -1
-    tracker = ByteTrackLayer(
-        high_confidence=max(confidence, 0.5),
-        low_confidence=max(0.05, min(confidence * 0.5, 0.25)),
-        iou_threshold=0.38,
-        fps=effective_fps or fps or 30.0,
-        max_lost_seconds=0.2,
-        recovery_field_gate=0.24,
-        recovery_iou_threshold=0.46,
-    )
+    def create_legacy_tracker() -> ByteTrackLayer:
+        return ByteTrackLayer(
+            high_confidence=max(confidence, 0.5),
+            low_confidence=max(0.05, min(confidence * 0.5, 0.25)),
+            iou_threshold=0.38,
+            fps=effective_fps or fps or 30.0,
+            max_lost_seconds=0.2,
+            recovery_field_gate=0.24,
+            recovery_iou_threshold=0.46,
+        )
+
+    def create_hybrid_tracker() -> HybridRobotTracker:
+        return HybridRobotTracker(
+            high_confidence=max(confidence, 0.5),
+            low_confidence=max(0.05, min(confidence * 0.5, 0.25)),
+            iou_threshold=0.32,
+            fps=effective_fps or fps or 30.0,
+            coast_seconds=0.2,
+            reacquire_seconds=4.0,
+            long_lost_seconds=30.0,
+        )
+
+    if tracker_name.startswith("boxmot-"):
+        try:
+            tracker = BoxMOTLayer(
+                tracker_name=tracker_name,
+                confidence=confidence,
+                fps=effective_fps or fps or 30.0,
+                max_lost_seconds=0.35,
+            )
+        except RuntimeError as exc:
+            tracker = create_hybrid_tracker()
+            tracker_name = "frc-anchor-hybrid"
+            params["tracker"] = tracker_name
+            with tx() as conn:
+                conn.execute(
+                    "UPDATE inference_jobs SET params_json = ?, updated_at = ? WHERE job_id = ?",
+                    (dumps(params), utcnow(), job_id),
+                )
+                _append_job_log(conn, job_id, "warn", f"{exc} Falling back to FRC anchor hybrid tracker.")
+    elif tracker_name in {"custom", "frc-hybrid", "frc-anchor-hybrid"}:
+        tracker = create_hybrid_tracker()
+        tracker_name = "frc-anchor-hybrid"
+        params["tracker"] = tracker_name
+    elif tracker_name == "legacy-custom":
+        tracker = create_legacy_tracker()
+    else:
+        tracker = create_hybrid_tracker()
+        tracker_name = "frc-anchor-hybrid"
+        params["tracker"] = tracker_name
 
     settings.output_dir.mkdir(parents=True, exist_ok=True)
     detections_path = settings.output_dir / f"{job_id}_detections.json"
@@ -244,6 +289,7 @@ def run_video_inference(
     all_frames: list[dict] = []
     track_summaries: dict[int, dict[str, object]] = {}
     track_points: list[dict[str, object]] = []
+    track_events: list[dict[str, object]] = []
 
     with tx() as conn:
         existing_track_ids = [
@@ -252,9 +298,11 @@ def run_video_inference(
         ]
         for track_id in existing_track_ids:
             conn.execute("DELETE FROM track_points WHERE track_id = ?", (track_id,))
+            conn.execute("DELETE FROM track_events WHERE track_id = ?", (track_id,))
+        conn.execute("DELETE FROM track_events WHERE track_id = ?", (job_id,))
         conn.execute("DELETE FROM tracks WHERE job_id = ?", (job_id,))
 
-    def handle_detections(frame_index: int, detections: list[Detection]) -> None:
+    def handle_detections(frame_index: int, detections: list[Detection], frame: np.ndarray | None = None) -> None:
         nonlocal processed, total_detections, last_logged_bucket
 
         if max_frames is not None and processed >= max_frames:
@@ -262,8 +310,14 @@ def run_video_inference(
         video_ts = frame_index / fps if fps else 0.0
         for det in detections:
             _project_detection_to_field(det, homography, video_width, video_height)
-        tracks = tracker.update(frame_index, detections)
+        tracks = tracker.update(frame_index, detections, frame)
         det_track_ids = {id(track.detection): track.track_id for track in tracks}
+        tentative_reasons = {
+            id(item.detection): item.reason
+            for item in getattr(tracker, "tentative_detections", [])
+        }
+        while len(track_events) < len(getattr(tracker, "events", [])):
+            track_events.append(getattr(tracker, "events")[len(track_events)])
 
         frame_dets = []
         for det in detections:
@@ -299,6 +353,7 @@ def run_video_inference(
                 "track_id": f"{job_id}_{robot_id}" if robot_id is not None else None,
                 "field_x": round(det.field_x, 4) if det.field_x is not None else None,
                 "field_y": round(det.field_y, 4) if det.field_y is not None else None,
+                "tracking_debug": {"reason": tentative_reasons[id(det)]} if id(det) in tentative_reasons else None,
             })
         total_detections += len(frame_dets)
 
@@ -341,7 +396,8 @@ def run_video_inference(
                 if predictions is None or video_frame is None:
                     return
                 frame_index = _frame_index_from_video_frame(video_frame, fps, processed)
-                handle_detections(frame_index, _prediction_to_detections(predictions))
+                frame_image = getattr(video_frame, "image", None)
+                handle_detections(frame_index, _prediction_to_detections(predictions), frame_image)
 
             pipeline_kwargs = {
                 "model_id": resolved_model_id,
@@ -384,7 +440,7 @@ def run_video_inference(
                         x1, y1, x2, y2 = det.bbox
                         det.bbox = (x1 * scale_back, y1 * scale_back, x2 * scale_back, y2 * scale_back)
 
-                handle_detections(frame_index, detections)
+                handle_detections(frame_index, detections, frame)
     except Exception as exc:
         with tx() as conn:
             conn.execute(
@@ -416,6 +472,7 @@ def run_video_inference(
         "total_tracks": len(track_summaries),
         "confidence_threshold": confidence,
         "iou_threshold": iou_threshold,
+        "tracker": tracker_name,
         "frames": all_frames,
     }
 
@@ -476,6 +533,24 @@ def run_video_inference(
                     point["field_x"],
                     point["field_y"],
                     point["confidence"],
+                ),
+            )
+
+        for event in track_events:
+            track_id = event.get("track_id")
+            conn.execute(
+                """
+                INSERT INTO track_events
+                  (track_id, event_type, frame_index, video_ts, details_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    f"{job_id}_{track_id}" if track_id is not None else job_id,
+                    str(event.get("event_type", "tracking_event")),
+                    event.get("frame_index"),
+                    (float(event["frame_index"]) / fps) if fps and event.get("frame_index") is not None else None,
+                    dumps({k: v for k, v in event.items() if k not in {"event_type", "track_id", "frame_index"}}),
+                    utcnow(),
                 ),
             )
 
