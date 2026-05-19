@@ -3,6 +3,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 import threading
+import time
 from pathlib import Path
 from uuid import uuid4
 
@@ -28,6 +29,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+_OFFLINE_SNAPSHOT_TTL_SECONDS = 1.5
+_offline_snapshot_lock = threading.Lock()
+_offline_snapshot_cache: dict[str, object] = {"expires_at": 0.0, "value": None}
+
 
 def _setting(key: str, fallback: object = None) -> object:
     row = one("SELECT value_json FROM app_settings WHERE key = ?", (key,))
@@ -49,6 +54,38 @@ def _storage_targets() -> dict[str, dict[str, object]]:
         "work": {"label": "data/work", "path": settings.work_dir, "mode": "clean"},
         "outputs": {"label": "data/outputs", "path": settings.output_dir, "mode": "open"},
     }
+
+
+def _build_offline_snapshot() -> dict[str, object]:
+    return {
+        "events": rows("SELECT * FROM events ORDER BY start_date DESC"),
+        "teams": rows("SELECT * FROM teams ORDER BY team_number LIMIT 500"),
+        "matches": rows(
+            "SELECT m.*, (SELECT COUNT(*) > 0 FROM match_videos mv WHERE mv.match_key = m.match_key) as has_video FROM matches m ORDER BY m.event_key, m.comp_level, m.match_number"
+        ),
+        "match_alliances": rows("SELECT * FROM match_alliances ORDER BY match_key, alliance, station"),
+        "calibrations": rows("SELECT * FROM calibrations ORDER BY created_at DESC"),
+        "jobs": rows("SELECT * FROM inference_jobs ORDER BY started_at DESC LIMIT 200"),
+        "watch_bots": rows("SELECT * FROM watch_bots ORDER BY name"),
+    }
+
+
+def _get_offline_snapshot() -> dict[str, object]:
+    now = time.monotonic()
+    cached_value = _offline_snapshot_cache["value"]
+    if cached_value is not None and now < float(_offline_snapshot_cache["expires_at"]):
+        return cached_value
+
+    with _offline_snapshot_lock:
+        now = time.monotonic()
+        cached_value = _offline_snapshot_cache["value"]
+        if cached_value is not None and now < float(_offline_snapshot_cache["expires_at"]):
+            return cached_value
+
+        snapshot = _build_offline_snapshot()
+        _offline_snapshot_cache["value"] = snapshot
+        _offline_snapshot_cache["expires_at"] = now + _OFFLINE_SNAPSHOT_TTL_SECONDS
+        return snapshot
 
 
 @app.on_event("startup")
@@ -578,17 +615,7 @@ def list_watch_bots() -> list[dict]:
 
 @app.get("/api/offline/snapshot")
 def offline_snapshot() -> dict[str, object]:
-    return {
-        "events": rows("SELECT * FROM events ORDER BY start_date DESC"),
-        "teams": rows("SELECT * FROM teams ORDER BY team_number LIMIT 500"),
-        "matches": rows(
-            "SELECT m.*, (SELECT COUNT(*) > 0 FROM match_videos mv WHERE mv.match_key = m.match_key) as has_video FROM matches m ORDER BY m.event_key, m.comp_level, m.match_number"
-        ),
-        "match_alliances": rows("SELECT * FROM match_alliances ORDER BY match_key, alliance, station"),
-        "calibrations": rows("SELECT * FROM calibrations ORDER BY created_at DESC"),
-        "jobs": rows("SELECT * FROM inference_jobs ORDER BY started_at DESC LIMIT 200"),
-        "watch_bots": rows("SELECT * FROM watch_bots ORDER BY name"),
-    }
+    return _get_offline_snapshot()
 
 
 # ─── Local inference hook ─────────────────────────────────────

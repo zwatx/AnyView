@@ -5523,9 +5523,17 @@ function useBackendSnapshot() {
 
   React.useEffect(() => {
     let cancelled = false;
+    let inFlight = false;
+    let controller = null;
+
     const load = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      controller?.abort();
+      controller = new AbortController();
+
       try {
-        const res = await fetch("/api/offline/snapshot");
+        const res = await fetch("/api/offline/snapshot", { signal: controller.signal });
         if (!res.ok) throw new Error(`snapshot ${res.status}`);
         const snapshot = await res.json();
         if (cancelled) return;
@@ -5542,19 +5550,22 @@ function useBackendSnapshot() {
           },
         });
       } catch (error) {
-        if (!cancelled) {
-          setState({
-            loading: false,
-            loaded: false,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
+        if (cancelled || error?.name === "AbortError") return;
+        setState({
+          loading: false,
+          loaded: false,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      } finally {
+        inFlight = false;
       }
     };
+
     load();
     const interval = window.setInterval(load, 2000);
     return () => {
       cancelled = true;
+      controller?.abort();
       window.clearInterval(interval);
     };
   }, []);
