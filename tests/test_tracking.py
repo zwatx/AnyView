@@ -141,6 +141,32 @@ def test_nearby_same_alliance_tracks_do_not_cross_ids_on_overlap_split():
     assert by_id[left_id].detection.field_x < by_id[right_id].detection.field_x
 
 
+def test_active_track_cannot_teleport_across_close_neighbor():
+    tracker = HybridRobotTracker(fps=20, max_field_speed_per_second=0.65)
+
+    tracker.update(0, [
+        det("red", 0.38, 0.50),
+        det("red", 0.48, 0.50),
+    ])
+    first = tracker.update(1, [
+        det("red", 0.40, 0.50),
+        det("red", 0.50, 0.50),
+    ])
+    ids = ids_by_position(first)
+    left_id = ids[(0.4, 0.5)]
+    right_id = ids[(0.5, 0.5)]
+
+    tracks = tracker.update(2, [
+        det("red", 0.49, 0.50),
+        det("red", 0.51, 0.50),
+    ])
+
+    by_id = {track.track_id: track for track in tracks}
+    assert by_id[right_id].detection.field_x == 0.51
+    assert tracker.tracks[left_id].detection.field_x == 0.40
+    assert tracker.tracks[left_id].state == "coasting"
+
+
 def test_two_lost_robots_reacquire_by_nearest_anchor_not_loss_order():
     tracker = HybridRobotTracker(fps=1, long_lost_seconds=30, reacquire_seconds=4)
 

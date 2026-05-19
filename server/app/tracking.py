@@ -85,7 +85,8 @@ class HybridRobotTracker:
         active_field_gate: float = 0.12,
         reacquire_field_gate: float = 0.2,
         long_lost_anchor_gate: float = 0.16,
-        max_field_speed_per_second: float = 1.25,
+        max_field_speed_per_second: float = 0.65,
+        active_field_jitter: float = 0.035,
         no_cross_field_gate: float = 0.18,
         assignment_margin: float = 0.35,
     ) -> None:
@@ -100,6 +101,7 @@ class HybridRobotTracker:
         self.reacquire_field_gate = reacquire_field_gate
         self.long_lost_anchor_gate = long_lost_anchor_gate
         self.max_field_speed_per_second = max_field_speed_per_second
+        self.active_field_jitter = active_field_jitter
         self.no_cross_field_gate = no_cross_field_gate
         self.assignment_margin = assignment_margin
         self._red_ids: list[int] = [3, 2, 1]
@@ -149,6 +151,11 @@ class HybridRobotTracker:
             max(0.0, min(1.0, track.detection.field_y + track.field_vy * dt)),
         )
 
+    def _active_motion_gate(self, missing: int) -> float:
+        dt = max(1 / self.fps, missing / self.fps)
+        speed_gate = self.active_field_jitter + self.max_field_speed_per_second * dt
+        return min(self.active_field_gate, speed_gate)
+
     def _candidate_score(self, track: Track, det: Detection, frame_index: int) -> tuple[float, str] | None:
         alliance = _alliance(det.label)
         if alliance == "red" and track.track_id > 3:
@@ -169,7 +176,7 @@ class HybridRobotTracker:
             field_dist = ((pred_x - det.field_x) ** 2 + (pred_y - det.field_y) ** 2) ** 0.5
             implied_speed = field_dist / max(1 / self.fps, missing / self.fps)
             if state in {"active", "coasting"}:
-                gate = self.active_field_gate + min(0.08, missing / self.fps * 0.04)
+                gate = self._active_motion_gate(missing)
                 if field_dist > gate or implied_speed > self.max_field_speed_per_second:
                     return None
             elif state == "lost":
@@ -278,7 +285,7 @@ class HybridRobotTracker:
                         second_best_score = total
             if best_pairs:
                 break
-        if second_best_score > float("-inf") and best_score - second_best_score < self.assignment_margin:
+        if len(best_pairs) > 1 and second_best_score > float("-inf") and best_score - second_best_score < self.assignment_margin:
             ambiguous_dets = {di for _, di, _ in best_pairs}
             for di in ambiguous_dets:
                 self.tentative_detections.append(TentativeDetection(dets[di], "ambiguous_overlap_assignment"))
