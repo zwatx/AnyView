@@ -86,6 +86,8 @@ class HybridRobotTracker:
         reacquire_field_gate: float = 0.2,
         long_lost_anchor_gate: float = 0.16,
         max_field_speed_per_second: float = 1.25,
+        no_cross_field_gate: float = 0.18,
+        assignment_margin: float = 0.35,
     ) -> None:
         self.high_confidence = high_confidence
         self.low_confidence = low_confidence
@@ -98,6 +100,8 @@ class HybridRobotTracker:
         self.reacquire_field_gate = reacquire_field_gate
         self.long_lost_anchor_gate = long_lost_anchor_gate
         self.max_field_speed_per_second = max_field_speed_per_second
+        self.no_cross_field_gate = no_cross_field_gate
+        self.assignment_margin = assignment_margin
         self._red_ids: list[int] = [3, 2, 1]
         self._blue_ids: list[int] = [6, 5, 4]
         self.tracks: dict[int, Track] = {}
@@ -217,8 +221,39 @@ class HybridRobotTracker:
 
         best_score = float("-inf")
         best_pairs: list[tuple[int, int, str]] = []
+        second_best_score = float("-inf")
         track_indices = range(len(track_ids))
         det_indices = range(len(dets))
+
+        def crosses_nearby_tracks(pairs: list[tuple[int, int, str]]) -> bool:
+            for i, (track_a_id, det_a_idx, _) in enumerate(pairs):
+                track_a = self.tracks[track_a_id]
+                det_a = dets[det_a_idx]
+                if track_a.detection.field_x is None or track_a.detection.field_y is None:
+                    continue
+                if det_a.field_x is None or det_a.field_y is None:
+                    continue
+                for track_b_id, det_b_idx, _ in pairs[i + 1:]:
+                    track_b = self.tracks[track_b_id]
+                    det_b = dets[det_b_idx]
+                    if track_b.detection.field_x is None or track_b.detection.field_y is None:
+                        continue
+                    if det_b.field_x is None or det_b.field_y is None:
+                        continue
+                    prev_dx = track_a.detection.field_x - track_b.detection.field_x
+                    prev_dy = track_a.detection.field_y - track_b.detection.field_y
+                    prev_dist = (prev_dx ** 2 + prev_dy ** 2) ** 0.5
+                    if prev_dist > self.no_cross_field_gate:
+                        continue
+                    next_dx = det_a.field_x - det_b.field_x
+                    next_dy = det_a.field_y - det_b.field_y
+                    if abs(prev_dx) >= abs(prev_dy):
+                        if prev_dx * next_dx < 0:
+                            return True
+                    elif prev_dy * next_dy < 0:
+                        return True
+            return False
+
         for size in range(min(len(track_ids), len(dets)), 0, -1):
             for chosen_tracks in combinations(track_indices, size):
                 for chosen_dets in permutations(det_indices, size):
@@ -233,11 +268,26 @@ class HybridRobotTracker:
                         score, state = candidate
                         total += score
                         pairs.append((track_ids[ti], di, state))
-                    if valid and total > best_score:
+                    if not valid or crosses_nearby_tracks(pairs):
+                        continue
+                    if total > best_score:
+                        second_best_score = best_score
                         best_score = total
                         best_pairs = pairs
+                    elif total > second_best_score:
+                        second_best_score = total
             if best_pairs:
                 break
+        if second_best_score > float("-inf") and best_score - second_best_score < self.assignment_margin:
+            ambiguous_dets = {di for _, di, _ in best_pairs}
+            for di in ambiguous_dets:
+                self.tentative_detections.append(TentativeDetection(dets[di], "ambiguous_overlap_assignment"))
+            self.events.append({
+                "event_type": "blocked_overlap_swap",
+                "frame_index": frame_index,
+                "reason": "ambiguous_overlap_assignment",
+            })
+            return [], set()
         return best_pairs, {di for _, di, _ in best_pairs}
 
     def _mark_unmatched_tracks(self, frame_index: int, unmatched_track_ids: set[int]) -> None:
