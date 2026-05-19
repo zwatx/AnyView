@@ -54,6 +54,7 @@ const ICONS = {
   flag:      <path d="M3.5 14V2.5h7l-1 3 1 3H3.5"/>,
   eye:       <g><path d="M1.5 8s2.5-5 6.5-5 6.5 5 6.5 5-2.5 5-6.5 5-6.5-5-6.5-5Z"/><circle cx="8" cy="8" r="2"/></g>,
   eyeoff:    <path d="M2 2l12 12M3 5.5c-.8.9-1.5 2.5-1.5 2.5s2.5 5 6.5 5c1.4 0 2.6-.5 3.6-1.2M6 3.6A6.5 6.5 0 0 1 8 3.5c4 0 6.5 5 6.5 5s-.6 1.2-1.7 2.4M6.4 6.4a2 2 0 0 0 2.6 2.6"/>,
+  zone:      <g><rect x="2" y="3" width="12" height="10" rx="1" strokeDasharray="2 2"/><path d="M2 2l12 12" opacity="0.5"/></g>,
   cmd:       <g><rect x="2" y="2" width="5" height="5" rx="1.5"/><rect x="9" y="2" width="5" height="5" rx="1.5"/><rect x="2" y="9" width="5" height="5" rx="1.5"/><rect x="9" y="9" width="5" height="5" rx="1.5"/></g>,
   spinner:   <path d="M8 1.5a6.5 6.5 0 1 1-6.5 6.5" />,
   arrow_r:   <path d="M3 8h10M9 4l4 4-4 4"/>,
@@ -865,8 +866,10 @@ function buildDetections() {
   const detsByMatch = {};
   for (const m of MATCHES) {
     if (!m.played || !m.tracked) continue;
-    const teams = [...m.red.map((n,i)=>({n,alliance:"red",station:i+1})),
-                   ...m.blue.map((n,i)=>({n,alliance:"blue",station:i+1}))];
+    const teams = [
+      ...m.red.map((n,i)=>({n,alliance:"red",station:i+1, robot_id:i+1})),
+      ...m.blue.map((n,i)=>({n,alliance:"blue",station:i+1, robot_id:i+4})),
+    ];
     detsByMatch[m.id] = teams.map((t,idx) => {
       // build a quirky path with both auto and teleop segments
       const path = [];
@@ -883,7 +886,7 @@ function buildDetections() {
         y = Math.max(0.06, Math.min(0.94, y));
         path.push({ t: s, x, y, phase, conf: 0.65 + 0.30*Math.abs(Math.sin(s*0.3+idx)) });
       }
-      return { team: t.n, alliance: t.alliance, station: t.station, path };
+      return { robot_id: t.robot_id, team: t.n, alliance: t.alliance, station: t.station, path };
     });
   }
   return detsByMatch;
@@ -1083,13 +1086,14 @@ function Avatar({ num, alliance }) {
 }
 
 function CrumbBar({ crumbs }) {
+  const items = crumbs.filter((c) => c && c.label != null && c.label !== "");
   return (
     <div className="crumbs">
-      {crumbs.map((c, i) => (
+      {items.map((c, i) => (
         <React.Fragment key={i}>
-          <span className={`crumb ${i === crumbs.length - 1 ? "now" : ""}`}
+          <span className={`crumb ${i === items.length - 1 ? "now" : ""}`}
                 onClick={c.onClick}>{c.label}</span>
-          {i < crumbs.length - 1 && <span className="sep"><Icon name="chevr" size={10}/></span>}
+          {i < items.length - 1 && <span className="sep"><Icon name="chevr" size={10}/></span>}
         </React.Fragment>
       ))}
     </div>
@@ -1924,7 +1928,7 @@ function MatchDetailView({ id, navigate }) {
   const blueRobots = robots.filter(r => r.alliance === "blue");
   const hasTopDown = hasTopDownForMatch(m);
   const avgCoverage = robots.length
-    ? Math.round(robots.reduce((sum, r) => sum + (0.35 + (r.team % 17) / 40), 0) / robots.length * 100)
+    ? Math.round(robots.reduce((sum, r) => sum + (0.35 + (r.robot_id % 17) / 40), 0) / robots.length * 100)
     : 0;
 
   return (
@@ -1941,7 +1945,7 @@ function MatchDetailView({ id, navigate }) {
         </div>
         <div className="tail">
           {m.tracked && <>
-            <button className="btn" onClick={()=>navigate({view:"player", id: m.id})}>
+            <button className="btn" onClick={()=>navigate({view:"player", id: m.id, from: { view: "match", id: m.id }})}>
               <Icon name="play" size={12}/> Open in player
             </button>
             <button className="btn" disabled={!hasTopDown} onClick={()=>hasTopDown && navigate({view:"tracking", id: m.id})}>
@@ -2022,7 +2026,7 @@ function MatchDetailView({ id, navigate }) {
                 {robots.map(r => {
                   const last = r.path[r.path.length-1];
                   const trail = r.path.slice(-30);
-                  return <RobotPip key={r.team} {...last} team={r.team} alliance={r.alliance} trail={trail}/>;
+                  return <RobotPip key={r.robot_id} {...last} team={`#${r.robot_id}`} alliance={r.alliance} trail={trail}/>;
                 })}
               </FieldSchematic>
             </div>
@@ -2100,14 +2104,14 @@ function MatchDetailView({ id, navigate }) {
                 <thead><tr><th>Team</th><th>Frames</th><th>Avg conf.</th><th>Field coverage</th></tr></thead>
                 <tbody>
                   {robots.map(r => (
-                    <tr key={r.team}>
+                    <tr key={r.robot_id}>
                       <td><TeamChip num={r.team} alliance={r.alliance}/></td>
                       <td className="mono">{r.path.length * 24}</td>
-                      <td className="mono">{(0.78 + (r.team%9)/100).toFixed(2)}</td>
+                      <td className="mono">{(0.78 + (r.robot_id%9)/100).toFixed(2)}</td>
                       <td>
                         <div className="cellbar">
-                          <Meter value={0.35 + (r.team%17)/40} width={50}/>
-                          <span className="v">{Math.round((0.35 + (r.team%17)/40)*100)}%</span>
+                          <Meter value={0.35 + (r.robot_id%17)/40} width={50}/>
+                          <span className="v">{Math.round((0.35 + (r.robot_id%17)/40)*100)}%</span>
                         </div>
                       </td>
                     </tr>
@@ -2941,7 +2945,7 @@ function JobDetailView({ id, navigate }) {
           {j.status === "processing" && <button className="btn"><Icon name="pause_sm" size={12}/> Pause</button>}
           {j.status === "queued"     && <button className="btn" disabled={!!actionBusy} onClick={() => runJobAction("cancel")}><Icon name="x" size={12}/> {actionBusy === "cancel" ? "Canceling..." : "Cancel"}</button>}
           {j.status === "queued"     && <button className="btn primary" disabled={!!actionBusy} onClick={() => runJobAction("retry")}><Icon name="reload" size={12}/> {actionBusy === "retry" ? "Starting..." : "Run now"}</button>}
-          {j.status === "complete"   && <button className="btn" onClick={()=>navigate({view:"player", id: j.id})}><Icon name="play" size={12}/> Open player</button>}
+          {j.status === "complete"   && <button className="btn" onClick={()=>navigate({view:"player", id: j.id, from: { view: "job", id: j.id }})}><Icon name="play" size={12}/> Open player</button>}
           {j.status === "failed"     && <button className="btn" disabled={!!actionBusy} onClick={() => runJobAction("retry")}><Icon name="reload" size={12}/> {actionBusy === "retry" ? "Retrying..." : "Retry"}</button>}
           <button className="btn"><Icon name="download" size={12}/> MP4</button>
           <button className="btn" disabled={!!actionBusy} onClick={deleteJob}><Icon name="trash" size={12}/> {actionBusy === "delete" ? "Deleting..." : "Delete"}</button>
@@ -3219,12 +3223,265 @@ function findFrameAtTime(frames, videoTs) {
   return frames[lo];
 }
 
-function PlayerView({ id, navigate }) {
+function findFrameRangeAtTime(frames, videoTs) {
+  if (!frames || frames.length === 0) return { prev: null, next: null, alpha: 0 };
+  let lo = 0, hi = frames.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (frames[mid].video_ts <= videoTs) lo = mid; else hi = mid - 1;
+  }
+  const prev = frames[lo];
+  const next = frames[Math.min(frames.length - 1, lo + 1)] || prev;
+  const span = Math.max(1e-6, (next?.video_ts ?? prev.video_ts) - prev.video_ts);
+  const alpha = next === prev ? 0 : Math.min(1, Math.max(0, (videoTs - prev.video_ts) / span));
+  return { prev, next, alpha };
+}
+
+function detCenter(det) {
+  const [x1, y1, x2, y2] = det.bbox;
+  return { cx: (x1 + x2) / 2, cy: (y1 + y2) / 2 };
+}
+
+function bboxIou(a, b) {
+  const ix1 = Math.max(a[0], b[0]);
+  const iy1 = Math.max(a[1], b[1]);
+  const ix2 = Math.min(a[2], b[2]);
+  const iy2 = Math.min(a[3], b[3]);
+  const iw = Math.max(0, ix2 - ix1);
+  const ih = Math.max(0, iy2 - iy1);
+  const inter = iw * ih;
+  const areaA = Math.max(0, a[2] - a[0]) * Math.max(0, a[3] - a[1]);
+  const areaB = Math.max(0, b[2] - b[0]) * Math.max(0, b[3] - b[1]);
+  const union = areaA + areaB - inter;
+  return union ? inter / union : 0;
+}
+
+function bboxArea(box) {
+  return Math.max(0, box[2] - box[0]) * Math.max(0, box[3] - box[1]);
+}
+
+function bboxIntersectionArea(a, b) {
+  const ix1 = Math.max(a[0], b[0]);
+  const iy1 = Math.max(a[1], b[1]);
+  const ix2 = Math.min(a[2], b[2]);
+  const iy2 = Math.min(a[3], b[3]);
+  return Math.max(0, ix2 - ix1) * Math.max(0, iy2 - iy1);
+}
+
+function suppressOverlappingDetections(dets) {
+  if (!dets?.length) return [];
+  const kept = [];
+  const sorted = [...dets].sort((a, b) => b.confidence - a.confidence);
+
+  for (const det of sorted) {
+    const detArea = bboxArea(det.bbox);
+    const overlapsKept = kept.some((other) => {
+      const intersection = bboxIntersectionArea(det.bbox, other.bbox);
+      const smallerArea = Math.max(1, Math.min(detArea, bboxArea(other.bbox)));
+      const containedRatio = intersection / smallerArea;
+      return bboxIou(det.bbox, other.bbox) >= 0.45 || containedRatio >= 0.72;
+    });
+    if (!overlapsKept) kept.push(det);
+  }
+
+  return kept.sort((a, b) => {
+    const ac = detCenter(a);
+    const bc = detCenter(b);
+    return ac.cx - bc.cx || ac.cy - bc.cy;
+  });
+}
+
+function smoothStep(t) {
+  return t * t * (3 - 2 * t);
+}
+
+function lerp(a, b, t) {
+  return a + (b - a) * t;
+}
+
+function lerpBox(a, b, t) {
+  return [
+    lerp(a[0], b[0], t),
+    lerp(a[1], b[1], t),
+    lerp(a[2], b[2], t),
+    lerp(a[3], b[3], t),
+  ];
+}
+
+function offsetBox(box, vx, vy, dt, vw, vh) {
+  const w = box[2] - box[0];
+  const h = box[3] - box[1];
+  const x1 = Math.min(Math.max(0, box[0] + vx * dt), Math.max(0, vw - w));
+  const y1 = Math.min(Math.max(0, box[1] + vy * dt), Math.max(0, vh - h));
+  return [x1, y1, x1 + w, y1 + h];
+}
+
+function buildMotionTrackedFrames(frames, vw = 1280, vh = 720) {
+  if (!frames?.length) return [];
+  const tracks = new Map();
+  const maxCoastSeconds = 0.5;
+  const smoothAlpha = 0.62;
+  let nextTrackId = 1;
+
+  return frames.map((frame) => {
+    const dets = frame.detections || [];
+    const frameTime = frame.video_ts ?? 0;
+    const activeTracks = [...tracks.values()].filter(track => frameTime - track.lastSeen <= maxCoastSeconds);
+    const assignments = [];
+    const usedDetIdx = new Set();
+    const usedTrackIds = new Set();
+
+    for (let detIdx = 0; detIdx < dets.length; detIdx += 1) {
+      const det = dets[detIdx];
+      const dc = detCenter(det);
+      let best = null;
+      let bestScore = -Infinity;
+      for (const track of activeTracks) {
+        if (usedTrackIds.has(track.id) || track.label !== det.label) continue;
+        const dt = Math.max(0, frameTime - track.lastFrameTime);
+        const predicted = offsetBox(track.bbox, track.vx, track.vy, dt, vw, vh);
+        const pc = detCenter({ bbox: predicted });
+        const dist = Math.hypot(dc.cx - pc.cx, dc.cy - pc.cy);
+        const diag = Math.hypot(predicted[2] - predicted[0], predicted[3] - predicted[1]);
+        const gate = Math.max(90, diag * 1.15);
+        const iou = bboxIou(predicted, det.bbox);
+        if (dist > gate && iou < 0.08) continue;
+        const score = iou * 1000 - dist;
+        if (score > bestScore) {
+          bestScore = score;
+          best = { track, predicted };
+        }
+      }
+      if (best) assignments.push({ detIdx, ...best, score: bestScore });
+    }
+
+    assignments
+      .sort((a, b) => b.score - a.score)
+      .forEach(({ detIdx, track, predicted }) => {
+        if (usedDetIdx.has(detIdx) || usedTrackIds.has(track.id)) return;
+        const det = dets[detIdx];
+        const dt = Math.max(1e-3, frameTime - track.lastFrameTime);
+        const blendedBox = lerpBox(predicted, det.bbox, smoothAlpha);
+        const prevCenter = detCenter({ bbox: track.bbox });
+        const nextCenter = detCenter({ bbox: blendedBox });
+        track.vx = lerp(track.vx, (nextCenter.cx - prevCenter.cx) / dt, 0.45);
+        track.vy = lerp(track.vy, (nextCenter.cy - prevCenter.cy) / dt, 0.45);
+        track.bbox = blendedBox;
+        track.confidence = det.confidence;
+        track.lastFrameTime = frameTime;
+        track.lastSeen = frameTime;
+        usedDetIdx.add(detIdx);
+        usedTrackIds.add(track.id);
+      });
+
+    dets.forEach((det, detIdx) => {
+      if (usedDetIdx.has(detIdx)) return;
+      const id = nextTrackId++;
+      tracks.set(id, {
+        id,
+        label: det.label,
+        bbox: det.bbox,
+        confidence: det.confidence,
+        vx: 0,
+        vy: 0,
+        lastFrameTime: frameTime,
+        lastSeen: frameTime,
+      });
+    });
+
+    const detections = suppressOverlappingDetections([...tracks.values()]
+      .filter(track => frameTime - track.lastSeen <= maxCoastSeconds)
+      .map(track => {
+        const missingFor = Math.max(0, frameTime - track.lastSeen);
+        const predicted = missingFor > 0
+          ? offsetBox(track.bbox, track.vx, track.vy, missingFor, vw, vh)
+          : track.bbox;
+        return {
+          bbox: predicted,
+          confidence: Math.max(0, track.confidence * (1 - missingFor / (maxCoastSeconds * 1.25))),
+          label: track.label,
+          _trackId: track.id,
+          _predicted: missingFor > 0,
+        };
+      }));
+
+    for (const [trackId, track] of tracks) {
+      if (frameTime - track.lastSeen > maxCoastSeconds) tracks.delete(trackId);
+    }
+
+    return { ...frame, detections };
+  });
+}
+
+function interpolateDetections(prevDets, nextDets, alpha) {
+  if (!prevDets?.length) return nextDets || [];
+  if (!nextDets?.length) return prevDets || [];
+  const t = smoothStep(alpha);
+  const prevUsed = new Set();
+  const nextUsed = new Set();
+  const blended = [];
+
+  const prevSorted = prevDets
+    .map((det, idx) => ({ det, idx, ...detCenter(det) }))
+    .sort((a, b) => a.cx - b.cx || a.cy - b.cy);
+  const nextSorted = nextDets
+    .map((det, idx) => ({ det, idx, ...detCenter(det) }))
+    .sort((a, b) => a.cx - b.cx || a.cy - b.cy);
+
+  for (const p of prevSorted) {
+    let best = null;
+    let bestScore = Infinity;
+    for (const n of nextSorted) {
+      if (nextUsed.has(n.idx)) continue;
+      if (p.det._trackId && n.det._trackId && p.det._trackId !== n.det._trackId) continue;
+      if (p.det.label !== n.det.label) continue;
+      const dx = p.cx - n.cx;
+      const dy = p.cy - n.cy;
+      const score = dx * dx + dy * dy;
+      if (score < bestScore) {
+        bestScore = score;
+        best = n;
+      }
+    }
+    if (best) {
+      prevUsed.add(p.idx);
+      nextUsed.add(best.idx);
+      const [px1, py1, px2, py2] = p.det.bbox;
+      const [nx1, ny1, nx2, ny2] = best.det.bbox;
+      blended.push({
+        ...p.det,
+        _predicted: p.det._predicted && best.det._predicted,
+        bbox: [
+          lerp(px1, nx1, t),
+          lerp(py1, ny1, t),
+          lerp(px2, nx2, t),
+          lerp(py2, ny2, t),
+        ],
+        confidence: lerp(p.det.confidence, best.det.confidence, t),
+      });
+    }
+  }
+
+  for (const p of prevSorted) {
+    if (!prevUsed.has(p.idx)) blended.push(p.det);
+  }
+  for (const n of nextSorted) {
+    if (!nextUsed.has(n.idx)) blended.push(n.det);
+  }
+
+  return blended;
+}
+
+function PlayerView({ id, route, navigate }) {
   const job = JOBS.find(x => x.id === id);
   const m = (job ? MATCHES.find(x => x.id === job.match || x.key === job.match) : getMatch(id)) || MATCHES.find(x => x.tracked);
   const hasTopDown = job ? hasJobCalibration(job) : hasTopDownForMatch(m);
   const videoSrc = job?.status === "complete" ? `/api/jobs/${encodeURIComponent(job.id)}/source-video` : null;
   const { data: detData, loading: detLoading } = useDetections(job?.status === "complete" ? job.id : null);
+  const trackedFrames = React.useMemo(
+    () => detData ? buildMotionTrackedFrames(detData.frames, detData.video_width, detData.video_height) : [],
+    [detData],
+  );
 
   const videoRef = React.useRef(null);
   const [videoTime, setVideoTime] = React.useState(0);
@@ -3236,28 +3493,110 @@ function PlayerView({ id, navigate }) {
   const [ignoredDets, setIgnoredDets] = React.useState(new Set());
   const [selectedDet, setSelectedDet] = React.useState(null);
 
+  const zoneStorageKey = job ? `ignoreZones_${job.id}` : null;
+  const [ignoreZones, setIgnoreZones] = React.useState(() => {
+    if (!zoneStorageKey) return [];
+    try { return JSON.parse(localStorage.getItem(zoneStorageKey)) || []; }
+    catch { return []; }
+  });
+  const [drawingZone, setDrawingZone] = React.useState(false);
+  const [zoneDraft, setZoneDraft] = React.useState(null);
+  const stageRef = React.useRef(null);
+
+  React.useEffect(() => {
+    if (zoneStorageKey) localStorage.setItem(zoneStorageKey, JSON.stringify(ignoreZones));
+  }, [ignoreZones, zoneStorageKey]);
+
+  const addIgnoreZone = (zone) => setIgnoreZones(prev => [...prev, zone]);
+  const removeIgnoreZone = (idx) => setIgnoreZones(prev => prev.filter((_, i) => i !== idx));
+
+  const svgCoordsFromPointer = (e) => {
+    const svg = stageRef.current?.querySelector("svg.zone-overlay");
+    if (!svg) return null;
+    const pt = svg.createSVGPoint();
+    pt.x = e.clientX;
+    pt.y = e.clientY;
+    const ctm = svg.getScreenCTM().inverse();
+    const svgPt = pt.matrixTransform(ctm);
+    return { x: svgPt.x, y: svgPt.y };
+  };
+
+  const onZonePointerDown = (e) => {
+    if (!drawingZone) return;
+    const pt = svgCoordsFromPointer(e);
+    if (!pt) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setZoneDraft({ x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y });
+  };
+  const onZonePointerMove = (e) => {
+    if (!zoneDraft) return;
+    const pt = svgCoordsFromPointer(e);
+    if (!pt) return;
+    e.preventDefault();
+    setZoneDraft(prev => ({ ...prev, x2: pt.x, y2: pt.y }));
+  };
+  const onZonePointerUp = (e) => {
+    if (!zoneDraft) return;
+    e.preventDefault();
+    const z = normalizeZone(zoneDraft);
+    if ((z.x2 - z.x1) > 10 && (z.y2 - z.y1) > 10) {
+      addIgnoreZone(z);
+    }
+    setZoneDraft(null);
+    setDrawingZone(false);
+  };
+
   React.useEffect(() => {
     const v = videoRef.current;
     if (!v) return;
-    const onTime = () => setVideoTime(v.currentTime);
+    let rafId = 0;
+    const syncTime = () => {
+      setVideoTime(v.currentTime);
+      if (!v.paused && !v.ended) {
+        rafId = requestAnimationFrame(syncTime);
+      }
+    };
     const onPlay = () => setPlaying(true);
-    const onPause = () => setPlaying(false);
-    v.addEventListener("timeupdate", onTime);
+    const onPause = () => {
+      setPlaying(false);
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+      setVideoTime(v.currentTime);
+    };
+    v.addEventListener("timeupdate", syncTime);
     v.addEventListener("play", onPlay);
     v.addEventListener("pause", onPause);
+    if (!v.paused) {
+      rafId = requestAnimationFrame(syncTime);
+    }
     return () => {
-      v.removeEventListener("timeupdate", onTime);
+      cancelAnimationFrame(rafId);
+      v.removeEventListener("timeupdate", syncTime);
       v.removeEventListener("play", onPlay);
       v.removeEventListener("pause", onPause);
     };
   }, [videoSrc]);
 
-  const currentFrame = detData ? findFrameAtTime(detData.frames, videoTime) : null;
-  const currentDets = currentFrame?.detections || [];
-  const visibleDets = currentDets.filter(d => d.confidence >= conf && !ignoredDets.has(detKey(d)));
+  const { prev: currentFrame, next: nextFrame, alpha: frameAlpha } = trackedFrames.length
+    ? findFrameRangeAtTime(trackedFrames, videoTime)
+    : { prev: null, next: null, alpha: 0 };
+  const currentDets = interpolateDetections(currentFrame?.detections || [], nextFrame?.detections || [], frameAlpha);
+  const detInZone = (det) => {
+    const [bx1, by1, bx2, by2] = det.bbox;
+    const cx = (bx1 + bx2) / 2, cy = (by1 + by2) / 2;
+    return ignoreZones.some(z => cx >= z.x1 && cx <= z.x2 && cy >= z.y1 && cy <= z.y2);
+  };
+  const inFrameDets = currentDets.filter(d => !detInZone(d));
+  const visibleDets = currentDets.filter(d => d.confidence >= conf && !ignoredDets.has(detKey(d)) && !detInZone(d));
   const vw = detData?.video_width || 1280;
   const vh = detData?.video_height || 720;
   const ev = getEvent(m?.event_id);
+  const from = route?.from;
+  const fromJob = from?.view === "job" ? JOBS.find(x => x.id === from.id) : null;
+  const fromMatch = from?.view === "match" ? MATCHES.find(x => x.id === from.id || x.key === from.id) : null;
+  const crumbMatch = fromMatch || (fromJob ? MATCHES.find(x => x.id === fromJob.match || x.key === fromJob.match) : m);
+  const crumbEvent = getEvent(crumbMatch?.event_id);
 
   const toggleIgnore = (det) => {
     const key = detKey(det);
@@ -3272,11 +3611,21 @@ function PlayerView({ id, navigate }) {
     <>
       <div className="view-head">
         <div>
+          {from?.view === "job" ? (
+            <CrumbBar crumbs={[
+              { label: "Jobs", onClick: ()=>navigate({view:"jobs"}) },
+              { label: fromJob?.id || from.id, onClick: ()=>fromJob && navigate({view:"job", id: fromJob.id}) },
+              { label: crumbEvent?.code, onClick: ()=>crumbEvent && navigate({view:"event", id: crumbEvent.id}) },
+              { label: crumbMatch?.label, onClick: ()=>crumbMatch && navigate({view:"match", id: crumbMatch.id}) },
+              { label: "Player" },
+            ]}/>
+          ) : (
           <CrumbBar crumbs={[
             { label: ev?.code, onClick: ()=>navigate({view:"event", id: ev?.id}) },
             { label: m?.label, onClick: ()=>navigate({view:"match", id: m?.id}) },
             { label: "Player" },
           ]}/>
+          )}
           <h1 style={{ marginTop: 4 }}>{m?.label || job?.id} · detection player</h1>
         </div>
         <div className="tail">
@@ -3293,9 +3642,10 @@ function PlayerView({ id, navigate }) {
       <div className="view-body" style={{ padding: 0, display: "grid", gridTemplateColumns: "1fr 320px", gap: 0, minHeight: 0 }}>
         {/* Stage */}
         <div style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10, minHeight: 0 }}>
-          <div style={{
+          <div ref={stageRef} style={{
             position: "relative", background: "#000", borderRadius: 8, overflow: "hidden",
-            border: "1px solid var(--border)", flex: 1, minHeight: 360,
+            border: drawingZone ? "1px solid var(--red)" : "1px solid var(--border)", flex: 1, minHeight: 360,
+            cursor: drawingZone ? "crosshair" : "default",
           }}>
             {videoSrc ? (
               <video
@@ -3305,7 +3655,7 @@ function PlayerView({ id, navigate }) {
                 controls
                 preload="metadata"
                 muted
-                style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "contain", background: "#000" }}
+                style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "contain", background: "#000", pointerEvents: drawingZone ? "none" : "auto" }}
               />
             ) : (
               <div className="inference-empty" style={{ position: "absolute", inset: 0, borderRadius: 0 }}>
@@ -3327,9 +3677,10 @@ function PlayerView({ id, navigate }) {
                     ? (det.label === "red" ? "rgba(255,70,70,0.9)" : det.label === "blue" ? "rgba(50,130,255,0.9)" : "rgba(255,180,40,0.9)")
                     : "rgba(42,181,255,0.9)";
                   return (
-                    <g key={`${det.label}-${i}`} style={{ pointerEvents: "all", cursor: "pointer" }}>
+                    <g key={det._trackId || `${det.label}-${i}`} style={{ pointerEvents: "all", cursor: "pointer" }}>
                       <rect x={x1} y={y1} width={x2-x1} height={y2-y1}
-                            fill="none" stroke={color} strokeWidth={isSelected ? 3 : 2}/>
+                            fill="none" stroke={color} strokeWidth={isSelected ? 3 : 2}
+                            strokeOpacity={det._predicted ? 0.62 : 1}/>
                       {(overlays.labels || overlays.conf) && (
                         <>
                           <rect x={x1} y={Math.max(0, y1 - 22)} width={overlays.conf ? 110 : 50} height="22"
@@ -3349,14 +3700,41 @@ function PlayerView({ id, navigate }) {
                 })}
               </svg>
             )}
+            {/* Ignore zones overlay + drawing surface */}
+            <svg className="zone-overlay" viewBox={`0 0 ${vw} ${vh}`} preserveAspectRatio="xMidYMid meet"
+                 onPointerDown={onZonePointerDown} onPointerMove={onZonePointerMove} onPointerUp={onZonePointerUp}
+                 style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: drawingZone ? "all" : "none" }}>
+              {ignoreZones.map((z, i) => (
+                <rect key={i} x={z.x1} y={z.y1} width={z.x2 - z.x1} height={z.y2 - z.y1}
+                      fill="rgba(255,50,50,0.15)" stroke="rgba(255,50,50,0.6)" strokeWidth="2" strokeDasharray="6 3"/>
+              ))}
+              {zoneDraft && (() => {
+                const z = normalizeZone(zoneDraft);
+                return <rect x={z.x1} y={z.y1} width={z.x2 - z.x1} height={z.y2 - z.y1}
+                             fill="rgba(255,50,50,0.2)" stroke="rgba(255,50,50,0.8)" strokeWidth="2" strokeDasharray="4 2"/>;
+              })()}
+            </svg>
+            {drawingZone && (
+              <div style={{ position: "absolute", top: 8, left: 8, background: "rgba(0,0,0,0.75)", color: "#fff", padding: "4px 10px", borderRadius: 6, fontSize: 11, fontWeight: 500 }}>
+                Click and drag to draw ignore zone
+              </div>
+            )}
           </div>
 
           {/* Timestamp */}
           <div className="row" style={{ gap: 8, fontSize: 12, color: "var(--text-3)" }}>
             <span className="mono">t = {fmtTime(videoTime)}</span>
             <span className="grow"/>
+            <button
+              className={`btn sm ${drawingZone ? "primary" : "ghost"}`}
+              onClick={() => { setDrawingZone(d => !d); setZoneDraft(null); }}
+              title={drawingZone ? "Cancel drawing" : "Draw ignore zone"}
+              style={{ padding: "2px 8px", fontSize: 11 }}
+            >
+              <Icon name="zone" size={10}/> {drawingZone ? "Cancel" : "Ignore zone"}
+            </button>
             <span className="mono">{currentDets.length} detections in frame</span>
-            {ignoredDets.size > 0 && <span className="muted">({ignoredDets.size} ignored)</span>}
+            {(ignoredDets.size > 0 || ignoreZones.length > 0) && <span className="muted">({ignoredDets.size + ignoreZones.length} filters)</span>}
           </div>
         </div>
 
@@ -3391,14 +3769,69 @@ function PlayerView({ id, navigate }) {
             </div>
           </div>
 
+          {/* Ignore zones */}
+          <div className="panel" style={{ margin: 12, marginBottom: 0 }}>
+            <div className="hd">
+              Ignore zones
+              <span className="tail">
+                <button className={`btn sm ${drawingZone ? "primary" : "ghost"}`}
+                        onClick={() => { setDrawingZone(d => !d); setZoneDraft(null); }}
+                        style={{ padding: "2px 6px" }}>
+                  <Icon name={drawingZone ? "x" : "plus"} size={10}/>
+                </button>
+              </span>
+            </div>
+            <div style={{ padding: ignoreZones.length ? 0 : 10 }}>
+              {ignoreZones.length === 0 ? (
+                <div className="muted" style={{ fontSize: 11 }}>
+                  No ignore zones. Click + to draw a region on the video to ignore all detections within it.
+                </div>
+              ) : (
+                <table className="tbl" style={{ fontSize: 11 }}>
+                  <tbody>
+                    {ignoreZones.map((z, i) => (
+                      <tr key={i}>
+                        <td>
+                          <span style={{ display: "inline-block", width: 6, height: 14, borderRadius: 1.5, background: "var(--red)" }}/>
+                        </td>
+                        <td>
+                          <span className="mono">Zone {i + 1}</span>
+                          <div className="muted mono" style={{ fontSize: 9.5 }}>
+                            {Math.round(z.x1)},{Math.round(z.y1)} &rarr; {Math.round(z.x2)},{Math.round(z.y2)}
+                          </div>
+                        </td>
+                        <td className="mono muted" style={{ fontSize: 10 }}>
+                          {Math.round(z.x2 - z.x1)}&times;{Math.round(z.y2 - z.y1)}
+                        </td>
+                        <td>
+                          <button className="btn sm ghost" onClick={() => removeIgnoreZone(i)} title="Remove zone" style={{ padding: "2px 5px" }}>
+                            <Icon name="trash" size={10}/>
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+            {ignoreZones.length > 0 && (
+              <div style={{ padding: "6px 10px", borderTop: "1px solid var(--border)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span className="muted" style={{ fontSize: 10.5 }}>
+                  {currentDets.filter(d => detInZone(d)).length} detections hidden in current frame
+                </span>
+                <button className="btn sm ghost" onClick={() => setIgnoreZones([])} style={{ fontSize: 10.5 }}>Clear all</button>
+              </div>
+            )}
+          </div>
+
           {/* In-frame detections list */}
           <div className="panel" style={{ margin: 12, marginBottom: 0, flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
             <div className="hd">
               In frame
-              <span className="tail mono muted">{visibleDets.length}/{currentDets.length}</span>
+              <span className="tail mono muted">{inFrameDets.length}/{currentDets.length}</span>
             </div>
             <div style={{ overflow: "auto" }}>
-              {currentDets.length === 0 ? (
+              {inFrameDets.length === 0 ? (
                 <div className="muted" style={{ padding: 12, fontSize: 12 }}>{detLoading ? "Loading..." : "No detections at this timestamp."}</div>
               ) : (
               <table className="tbl" style={{ fontSize: 12 }}>
@@ -3409,7 +3842,7 @@ function PlayerView({ id, navigate }) {
                   <th style={{ width: 35 }}/>
                 </tr></thead>
                 <tbody>
-                  {currentDets.map((det, i) => {
+                  {inFrameDets.map((det, i) => {
                     const key = detKey(det);
                     const isIgnored = ignoredDets.has(key);
                     const belowConf = det.confidence < conf;
@@ -3470,7 +3903,17 @@ function PlayerView({ id, navigate }) {
 }
 
 function detKey(det) {
+  if (det._trackId) return `${det.label}_track_${det._trackId}`;
   return `${det.label}_${det.bbox.map(v => Math.round(v)).join("_")}`;
+}
+
+function normalizeZone(z) {
+  return {
+    x1: Math.min(z.x1, z.x2),
+    y1: Math.min(z.y1, z.y2),
+    x2: Math.max(z.x1, z.x2),
+    y2: Math.max(z.y1, z.y2),
+  };
 }
 
 function OverlayRow({ color, label, k, overlays, setOverlays }) {
@@ -3844,7 +4287,7 @@ function TrackingView({ id, navigate }) {
           <h1 style={{ marginTop: 4 }}>{m?.label} · top-down tracker</h1>
         </div>
         <div className="tail">
-          <button className="btn" onClick={()=>navigate({view:"player", id: m?.id})}>
+          <button className="btn" onClick={()=>navigate({view:"player", id: m?.id, from: { view: "match", id: m?.id }})}>
             <Icon name="play" size={12}/> Video player
           </button>
           <button className="btn" onClick={()=>navigate({view:"heatmap", match: m?.id})}>
@@ -5210,7 +5653,7 @@ function renderView(route, navigate, homeVariant, setHomeVariant) {
     case "team":         return <TeamDetailView id={route.id} navigate={navigate}/>;
     case "jobs":         return <JobsView navigate={navigate} route={route}/>;
     case "job":          return <JobDetailView id={route.id} navigate={navigate}/>;
-    case "player":       return <PlayerView id={route.id} navigate={navigate}/>;
+    case "player":       return <PlayerView id={route.id} route={route} navigate={navigate}/>;
     case "tracking":     return <TrackingView id={route.id} navigate={navigate}/>;
     case "calibrations": return <CalibrationsView navigate={navigate}/>;
     case "calibration":  return <CalibrationEditorView id={route.id} navigate={navigate}/>;

@@ -93,7 +93,7 @@ def run_video_inference(
         _append_job_log(conn, job_id, "info", f"Opened source video {source.name}")
         _append_job_log(conn, job_id, "info", f"Loading model {model.name}")
 
-    adapter = OnnxModelAdapter(model, labels=["robot", "red", "blue"])
+    adapter = OnnxModelAdapter(model, labels=["red", "blue"])
     cap = cv2.VideoCapture(str(source))
     if not cap.isOpened():
         raise RuntimeError(f"could not open video: {source}")

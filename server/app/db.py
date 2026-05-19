@@ -362,5 +362,5 @@ def init_db() -> None:
               (model_id, name, runtime_type, artifact_path, labels_json, default_confidence, active, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            ("onnx-local", "Local ONNX", "onnxruntime", str(settings.model_path), '["robot","red","blue"]', 0.5, 1, now),
+            ("onnx-local", "Local ONNX", "onnxruntime", str(settings.model_path), '["red","blue"]', 0.5, 1, now),
         )
