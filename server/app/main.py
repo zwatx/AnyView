@@ -10,7 +10,7 @@ from uuid import uuid4
 import cv2
 import numpy as np
 from fastapi import BackgroundTasks, FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from .config import settings
@@ -69,6 +69,23 @@ def _compute_homography(image_points: list[list[float]], field_points: list[list
     }
 
 
+def _normalize_section_of_interest(section: dict | None) -> dict[str, float] | None:
+    if not section:
+        return None
+    try:
+        x1 = float(section.get("x1", 0))
+        y1 = float(section.get("y1", 0))
+        x2 = float(section.get("x2", 1))
+        y2 = float(section.get("y2", 1))
+    except (TypeError, ValueError, AttributeError):
+        raise HTTPException(status_code=400, detail="section_of_interest must contain numeric x1, y1, x2, y2")
+    x1, x2 = sorted((max(0.0, min(1.0, x1)), max(0.0, min(1.0, x2))))
+    y1, y2 = sorted((max(0.0, min(1.0, y1)), max(0.0, min(1.0, y2))))
+    if x2 - x1 < 0.01 or y2 - y1 < 0.01:
+        raise HTTPException(status_code=400, detail="section_of_interest is too small")
+    return {"x1": x1, "y1": y1, "x2": x2, "y2": y2}
+
+
 def _setting(key: str, fallback: object = None) -> object:
     row = one("SELECT value_json FROM app_settings WHERE key = ?", (key,))
     return loads(row["value_json"], fallback) if row else fallback
@@ -80,6 +97,7 @@ def _default_inference_settings() -> dict[str, object]:
         "iou_threshold": 0.55,
         "max_width": 960,
         "max_fps": 20,
+        "tracker": "frc-anchor-hybrid",
     }
 
 
@@ -130,6 +148,12 @@ def _get_offline_snapshot() -> dict[str, object]:
         _offline_snapshot_cache["value"] = snapshot
         _offline_snapshot_cache["expires_at"] = now + _OFFLINE_SNAPSHOT_TTL_SECONDS
         return snapshot
+
+
+def _invalidate_offline_snapshot() -> None:
+    with _offline_snapshot_lock:
+        _offline_snapshot_cache["value"] = None
+        _offline_snapshot_cache["expires_at"] = 0.0
 
 
 @app.on_event("startup")
@@ -240,12 +264,16 @@ def tba_test(payload: TbaTestIn) -> dict[str, object]:
 
 @app.post("/api/tba/sync")
 def tba_sync(payload: TbaSyncIn) -> dict[str, object]:
-    return sync_tba_events(payload.year)
+    result = sync_tba_events(payload.year, payload.include_details, payload.detail_limit)
+    _invalidate_offline_snapshot()
+    return result
 
 
 @app.post("/api/tba/events/{event_key}/sync")
 def tba_event_sync(event_key: str) -> dict[str, object]:
-    return sync_tba_event_detail(event_key)
+    result = sync_tba_event_detail(event_key)
+    _invalidate_offline_snapshot()
+    return result
 
 
 # ─── Events / Matches / Teams ────────────────────────────────
@@ -356,6 +384,7 @@ def _run_queued_video_job(job_id: str, payload: JobRequestIn) -> None:
             max_fps=float(payload.params["max_fps"]) if payload.params.get("max_fps") not in (None, "") else None,
             max_width=int(payload.params["max_width"]) if payload.params.get("max_width") not in (None, "") else None,
             max_frames=max_frames,
+            tracker=str(payload.params.get("tracker", "custom")),
         )
     except Exception as exc:
         with tx() as conn:
@@ -443,6 +472,7 @@ def create_job(payload: JobRequestIn) -> dict[str, object]:
         _start_local_video_job(job_id, payload)
     else:
         _queue_remote_job_request(job_id, payload, now)
+    _invalidate_offline_snapshot()
     return {"ok": True, "job_id": job_id}
 
 
@@ -472,6 +502,7 @@ def retry_job(job_id: str) -> dict[str, object]:
     )
     if upload_path:
         _start_local_video_job(job_id, payload)
+    _invalidate_offline_snapshot()
     return {"ok": True, "job_id": job_id}
 
 
@@ -487,6 +518,7 @@ def cancel_job(job_id: str) -> dict[str, object]:
             "UPDATE inference_jobs SET status = 'cancelled', updated_at = ? WHERE job_id = ?",
             (utcnow(), job_id),
         )
+    _invalidate_offline_snapshot()
     return {"ok": True, "job_id": job_id}
 
 
@@ -507,6 +539,7 @@ def delete_job(job_id: str) -> dict[str, object]:
         conn.execute("DELETE FROM inference_jobs WHERE job_id = ?", (job_id,))
         conn.execute("DELETE FROM job_requests WHERE request_id = ?", (job_id,))
         conn.execute("DELETE FROM local_outbox WHERE entity_table = 'job_requests' AND entity_id = ?", (job_id,))
+    _invalidate_offline_snapshot()
     return {"ok": True, "job_id": job_id}
 
 
@@ -648,6 +681,7 @@ def list_calibrations() -> list[dict]:
     for c in cal_list:
         c["image_points"] = loads(c.get("image_points_json", "[]"), [])
         c["field_points"] = loads(c.get("field_points_json", "[]"), [])
+        c["section_of_interest"] = loads(c.get("section_of_interest_json"), None)
         c["homography"] = loads(c.get("homography_json"), None)
     return cal_list
 
@@ -659,6 +693,7 @@ def get_calibration(calibration_id: str) -> dict:
         raise HTTPException(status_code=404, detail="calibration not found")
     calibration["image_points"] = loads(calibration.get("image_points_json", "[]"), [])
     calibration["field_points"] = loads(calibration.get("field_points_json", "[]"), [])
+    calibration["section_of_interest"] = loads(calibration.get("section_of_interest_json"), None)
     calibration["homography"] = loads(calibration.get("homography_json"), None)
     return calibration
 
@@ -668,6 +703,7 @@ def create_calibration(payload: CalibrationIn) -> dict[str, object]:
     cal_id = payload.calibration_id or f"cal_{uuid4().hex[:12]}"
     now = utcnow()
     solve = _compute_homography(payload.image_points, payload.field_points)
+    section_of_interest = _normalize_section_of_interest(payload.section_of_interest)
     metadata = {
         "matrix": solve["homography"],
         "image_to_field": True,
@@ -682,13 +718,14 @@ def create_calibration(payload: CalibrationIn) -> dict[str, object]:
             """
             INSERT INTO calibrations
               (calibration_id, event_key, camera_label, image_points_json, field_points_json,
-               homography_json, rms_error, verified, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               section_of_interest_json, homography_json, rms_error, verified, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(calibration_id) DO UPDATE SET
               event_key=excluded.event_key,
               camera_label=excluded.camera_label,
               image_points_json=excluded.image_points_json,
               field_points_json=excluded.field_points_json,
+              section_of_interest_json=excluded.section_of_interest_json,
               homography_json=excluded.homography_json,
               rms_error=excluded.rms_error,
               verified=excluded.verified,
@@ -700,6 +737,7 @@ def create_calibration(payload: CalibrationIn) -> dict[str, object]:
                 payload.camera_label,
                 dumps(payload.image_points),
                 dumps(payload.field_points),
+                dumps(section_of_interest) if section_of_interest else None,
                 dumps(metadata) if metadata else None,
                 solve["rms_error"],
                 1 if solve["homography"] is not None else 0,
@@ -707,7 +745,24 @@ def create_calibration(payload: CalibrationIn) -> dict[str, object]:
                 now,
             ),
         )
+    _invalidate_offline_snapshot()
     return {"ok": True, "calibration_id": cal_id, **solve}
+
+
+@app.delete("/api/calibrations/{calibration_id}")
+def delete_calibration(calibration_id: str) -> dict[str, object]:
+    calibration = one("SELECT * FROM calibrations WHERE calibration_id = ?", (calibration_id,))
+    if not calibration:
+        raise HTTPException(status_code=404, detail="calibration not found")
+    with tx() as conn:
+        conn.execute("DELETE FROM calibrations WHERE calibration_id = ?", (calibration_id,))
+        conn.execute(
+            "UPDATE job_requests SET calibration_id = NULL, updated_at = ? WHERE calibration_id = ?",
+            (utcnow(), calibration_id),
+        )
+        conn.execute("DELETE FROM local_outbox WHERE entity_table = 'calibrations' AND entity_id = ?", (calibration_id,))
+    _invalidate_offline_snapshot()
+    return {"ok": True, "calibration_id": calibration_id}
 
 
 # ─── Watch bots ───────────────────────────────────────────────
@@ -735,6 +790,7 @@ def create_watch_bot(payload: WatchBotIn) -> dict[str, object]:
                 now,
             ),
         )
+    _invalidate_offline_snapshot()
     return {"ok": True, "watch_bot_id": watch_bot_id}
 
 
@@ -749,8 +805,14 @@ def list_watch_bots() -> list[dict]:
 # ─── Offline snapshot ─────────────────────────────────────────
 
 @app.get("/api/offline/snapshot")
-def offline_snapshot() -> dict[str, object]:
-    return _get_offline_snapshot()
+def offline_snapshot() -> JSONResponse:
+    return JSONResponse(
+        _get_offline_snapshot(),
+        headers={
+            "Cache-Control": "no-store, max-age=0",
+            "Pragma": "no-cache",
+        },
+    )
 
 
 # ─── Local inference hook ─────────────────────────────────────
@@ -770,5 +832,6 @@ def direct_video_inference(payload: LocalVideoInferenceIn) -> dict[str, object]:
         max_fps=payload.max_fps,
         max_width=payload.max_width,
         max_frames=payload.max_frames,
+        tracker=payload.tracker,
     )
     return result

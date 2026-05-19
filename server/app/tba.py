@@ -66,7 +66,7 @@ def test_tba_connection(auth_key: str | None = None) -> dict[str, object]:
         return {"ok": False, "message": str(exc)}
 
 
-def sync_tba_events(year: int = 2026) -> dict[str, object]:
+def sync_tba_events(year: int = 2026, include_details: bool = True, detail_limit: int = 20) -> dict[str, object]:
     tba = get_tba_settings()
     auth_key = tba.get("auth_key")
     if not auth_key:
@@ -94,7 +94,36 @@ def sync_tba_events(year: int = 2026) -> dict[str, object]:
                         "unknown", 1, now,
                     ),
                 )
-        result = {"ok": True, "events": len(events_data), "year": year, "synced_at": now}
+        detail_results = []
+        if include_details:
+            # The yearly event list only contains event metadata. Hydrate recent
+            # or missing event details so the app has teams and matches to render.
+            candidates = rows(
+                """
+                SELECT e.event_key, e.start_date
+                FROM events e
+                WHERE e.event_key LIKE ?
+                  AND (
+                    NOT EXISTS (SELECT 1 FROM matches m WHERE m.event_key = e.event_key)
+                    OR NOT EXISTS (SELECT 1 FROM event_teams et WHERE et.event_key = e.event_key)
+                  )
+                ORDER BY COALESCE(e.start_date, '') DESC
+                LIMIT ?
+                """,
+                (f"{year}%", max(1, min(int(detail_limit or 20), 100))),
+            )
+            for event in candidates:
+                detail = sync_tba_event_detail(event["event_key"])
+                detail_results.append(detail)
+        result = {
+            "ok": True,
+            "events": len(events_data),
+            "year": year,
+            "details_synced": sum(1 for item in detail_results if item.get("ok")),
+            "teams": sum(int(item.get("teams") or 0) for item in detail_results if item.get("ok")),
+            "matches": sum(int(item.get("matches") or 0) for item in detail_results if item.get("ok")),
+            "synced_at": now,
+        }
         set_setting("tba.last_sync", result)
         return result
     except Exception as exc:

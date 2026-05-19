@@ -1,0 +1,157 @@
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from server.app.model_adapter import Detection
+from server.app.tracking import HybridRobotTracker
+
+
+def det(label: str, x: float, y: float, conf: float = 0.9) -> Detection:
+    px = x * 1000
+    py = y * 1000
+    return Detection(
+        bbox=(px - 20, py - 20, px + 20, py + 20),
+        confidence=conf,
+        class_id=0 if label == "red" else 1,
+        label=label,
+        field_x=x,
+        field_y=y,
+    )
+
+
+def ids_by_position(tracks):
+    return {(round(t.detection.field_x, 2), round(t.detection.field_y, 2)): t.track_id for t in tracks}
+
+
+def test_long_lost_robot_reacquires_near_anchor_with_same_id():
+    tracker = HybridRobotTracker(fps=1, long_lost_seconds=30, reacquire_seconds=4)
+
+    first = tracker.update(0, [det("red", 0.1, 0.1)])
+    track_id = first[0].track_id
+
+    tracker.update(10, [])
+    assert tracker.tracks[track_id].state == "lost_anchor"
+
+    reacquired = tracker.update(20, [det("red", 0.13, 0.12)])
+
+    assert reacquired[0].track_id == track_id
+    assert tracker.tracks[track_id].state == "active"
+    assert tracker.tracks[track_id].reacquired_count == 1
+
+
+def test_long_lost_robot_does_not_jump_to_far_detection_when_slots_are_full():
+    tracker = HybridRobotTracker(fps=1, long_lost_seconds=30, reacquire_seconds=4)
+
+    initial = tracker.update(0, [
+        det("red", 0.1, 0.1),
+        det("red", 0.45, 0.45),
+        det("red", 0.8, 0.8),
+    ])
+    start_ids = ids_by_position(initial)
+    lost_id = start_ids[(0.1, 0.1)]
+
+    tracker.update(10, [
+        det("red", 0.45, 0.45),
+        det("red", 0.8, 0.8),
+        det("red", 0.75, 0.15),
+    ])
+
+    assert tracker.tracks[lost_id].state == "lost_anchor"
+    assert tracker.tracks[lost_id].detection.field_x == 0.1
+    assert tracker.tentative_detections
+    assert tracker.tentative_detections[0].reason in {
+        "no_safe_slot_available",
+        "blocked_long_jump_or_ambiguous",
+        "reserved_lost_anchor_blocks_new_id",
+    }
+
+
+def test_lost_anchor_blocks_far_new_id_even_when_alliance_slots_are_open():
+    tracker = HybridRobotTracker(fps=1, long_lost_seconds=30, reacquire_seconds=4)
+
+    first = tracker.update(0, [det("red", 0.1, 0.1)])
+    lost_id = first[0].track_id
+
+    tracker.update(10, [])
+    assert tracker.tracks[lost_id].state == "lost_anchor"
+
+    tracks = tracker.update(20, [det("red", 0.8, 0.8)])
+
+    assert tracks == []
+    assert tracker.tracks[lost_id].state == "lost_anchor"
+    assert tracker.tracks[lost_id].detection.field_x == 0.1
+    assert tracker.tentative_detections
+    assert tracker.tentative_detections[0].reason == "reserved_lost_anchor_blocks_new_id"
+
+
+def test_occluded_top_red_does_not_steal_lower_red_reacquisition():
+    tracker = HybridRobotTracker(fps=20, long_lost_seconds=30, reacquire_seconds=4)
+
+    tracker.update(108, [
+        det("red", 0.2347, 0.552, 0.75),
+        det("red", 0.4396, 0.1916, 0.69),
+    ])
+    tracker.update(109, [
+        det("red", 0.2347, 0.552, 0.75),
+        det("red", 0.3529, 0.7349, 0.77),
+        det("red", 0.2177, 1.0, 0.55),
+    ])
+    tracker.update(110, [
+        det("red", 0.2352, 0.5554, 0.75),
+        det("red", 0.3545, 0.7321, 0.75),
+        det("red", 0.2177, 1.0, 0.58),
+    ])
+    tracks = tracker.update(114, [
+        det("red", 0.2351, 0.552, 0.76),
+        det("red", 0.3694, 0.734, 0.83),
+        det("red", 0.2174, 1.0, 0.63),
+    ])
+
+    by_id = {track.track_id: track for track in tracks}
+    top_track = tracker.tracks[2]
+
+    assert top_track.state == "lost"
+    assert round(top_track.detection.field_y, 3) == 0.192
+    assert all(round(track.detection.field_y or 0, 3) != 0.734 for track in by_id.values())
+    assert any(
+        item.reason == "reserved_lost_anchor_blocks_new_id"
+        and round(item.detection.field_y or 0, 3) == 0.734
+        for item in tracker.tentative_detections
+    )
+
+
+def test_two_lost_robots_reacquire_by_nearest_anchor_not_loss_order():
+    tracker = HybridRobotTracker(fps=1, long_lost_seconds=30, reacquire_seconds=4)
+
+    initial = tracker.update(0, [
+        det("blue", 0.2, 0.2),
+        det("blue", 0.8, 0.8),
+    ])
+    start_ids = ids_by_position(initial)
+    near_high_id = start_ids[(0.8, 0.8)]
+
+    tracker.update(10, [])
+    reacquired = tracker.update(20, [det("blue", 0.78, 0.79)])
+
+    assert reacquired[0].track_id == near_high_id
+
+
+def test_missing_calibration_falls_back_to_raw_box_association_for_short_gaps():
+    tracker = HybridRobotTracker(fps=10, coast_seconds=0.2, reacquire_seconds=4)
+
+    first_det = Detection(bbox=(100, 100, 150, 150), confidence=0.9, class_id=0, label="red")
+    first = tracker.update(0, [first_det])
+    track_id = first[0].track_id
+
+    next_det = Detection(bbox=(106, 102, 156, 152), confidence=0.9, class_id=0, label="red")
+    second = tracker.update(1, [next_det])
+
+    assert second[0].track_id == track_id
+
+
+if __name__ == "__main__":
+    for name, value in sorted(globals().items()):
+        if name.startswith("test_") and callable(value):
+            value()
+            print(f"ok {name}")

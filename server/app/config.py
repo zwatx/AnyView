@@ -20,7 +20,7 @@ class Settings:
     db_path: Path = data_dir / "app.sqlite3"
     model_path: Path = base_dir / "server" / "best.onnx"
     roboflow_workspace: str = os.getenv("ROBOFLOW_WORKSPACE", "zawatx")
-    roboflow_model_id: str = os.getenv("ROBOFLOW_MODEL_ID", "vigil-dataset-26s5n/2")
+    roboflow_model_id: str = os.getenv("ROBOFLOW_MODEL_ID", "vigil-dataset-26s5n/7")
     tba_base_url: str = "https://www.thebluealliance.com/api/v3"
 
 

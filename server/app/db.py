@@ -183,6 +183,7 @@ CREATE TABLE IF NOT EXISTS calibrations (
   camera_label TEXT NOT NULL,
   image_points_json TEXT NOT NULL DEFAULT '[]',
   field_points_json TEXT NOT NULL DEFAULT '[]',
+  section_of_interest_json TEXT,
   homography_json TEXT,
   rms_error REAL,
   verified INTEGER NOT NULL DEFAULT 0,
@@ -338,9 +339,12 @@ CREATE TABLE IF NOT EXISTS local_outbox (
 
 
 def _migrate(conn) -> None:
-    cols = {row["name"] for row in conn.execute("PRAGMA table_info(tracks)").fetchall()}
-    if "ignored" not in cols:
+    track_cols = {row["name"] for row in conn.execute("PRAGMA table_info(tracks)").fetchall()}
+    if "ignored" not in track_cols:
         conn.execute("ALTER TABLE tracks ADD COLUMN ignored INTEGER NOT NULL DEFAULT 0")
+    calibration_cols = {row["name"] for row in conn.execute("PRAGMA table_info(calibrations)").fetchall()}
+    if "section_of_interest_json" not in calibration_cols:
+        conn.execute("ALTER TABLE calibrations ADD COLUMN section_of_interest_json TEXT")
 
 
 def init_db() -> None:
