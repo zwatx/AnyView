@@ -833,8 +833,9 @@ function autoSeedForMatch(m) {
   return "red";
 }
 
-function rebuiltPhaseAt(t, m) {
-  const clamped = Math.min(REBUILT_TIMING.total, Math.max(0, t));
+function rebuiltPhaseAt(t, m, visibleTotal = REBUILT_TIMING.total) {
+  const total = Number.isFinite(visibleTotal) && visibleTotal > 0 ? visibleTotal : REBUILT_TIMING.total;
+  const clamped = Math.min(total, Math.max(0, t));
   const segment = REBUILT_CUMULATIVE.find(seg => clamped < seg.end) || REBUILT_CUMULATIVE[REBUILT_CUMULATIVE.length - 1];
   const seed = autoSeedForMatch(m);
   let redActive = false;
@@ -851,13 +852,21 @@ function rebuiltPhaseAt(t, m) {
   return {
     ...segment,
     elapsed: clamped,
-    remaining: Math.max(0, segment.end - clamped),
-    matchRemaining: Math.max(0, REBUILT_TIMING.total - clamped),
+    remaining: Math.max(0, Math.min(segment.end, total) - clamped),
+    matchRemaining: Math.max(0, total - clamped),
     redActive,
     blueActive,
     seed,
     nextActive,
   };
+}
+
+function clippedTimingSegments(total = REBUILT_TIMING.total) {
+  const visibleTotal = Number.isFinite(total) && total > 0 ? total : REBUILT_TIMING.total;
+  return REBUILT_CUMULATIVE
+    .filter(seg => seg.start < visibleTotal)
+    .map(seg => ({ ...seg, visibleDuration: Math.max(0, Math.min(seg.end, visibleTotal) - seg.start) }))
+    .filter(seg => seg.visibleDuration > 0);
 }
 
 // Detections for the active match — used by player + tracking views
@@ -958,6 +967,45 @@ function isHistoricalJob(job) {
   return job.status === "complete" || job.status === "failed" || job.status === "cancelled";
 }
 
+function clamp01(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return 0;
+  return Math.max(0, Math.min(1, number));
+}
+
+function normalizeJobProgress(job) {
+  const params = job.params || {};
+  const progress = clamp01(job.progress);
+  const sourceFps = Number(params.source_fps || params.fps || 0);
+  const effectiveFps = Number(params.effective_fps || params.max_fps || sourceFps || 0);
+  const totalFrames = Number(params.total_frames || params.frames_total || 0);
+  const framesProcessed = Number(params.frames_processed || 0);
+  const durationIn = Number(
+    job.duration_in
+    || params.duration_seconds
+    || (sourceFps > 0 && totalFrames > 0 ? totalFrames / sourceFps : 0)
+  );
+  const durationDone = Number(
+    job.duration_done
+    || (sourceFps > 0 && framesProcessed > 0 ? framesProcessed / sourceFps : 0)
+    || (durationIn > 0 ? durationIn * progress : 0)
+  );
+  return {
+    progress,
+    duration_in: durationIn,
+    duration_done: durationDone,
+    fps: Number(job.fps || effectiveFps || 0),
+    frames_processed: framesProcessed || (totalFrames > 0 ? Math.round(totalFrames * progress) : 0),
+  };
+}
+
+function formatJobSeconds(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number <= 0) return "0s";
+  if (number < 10) return `${number.toFixed(1)}s`;
+  return `${Math.round(number)}s`;
+}
+
 function hasJobCalibration(job) {
   const value = String(job?.calibration || job?.calibration_id || job?.params?.calibration_id || "").trim().toLowerCase();
   return !!value && !["none", "remote", "null", "undefined", "no top-down", "unpaired"].includes(value);
@@ -966,6 +1014,17 @@ function hasJobCalibration(job) {
 function hasTopDownForMatch(match) {
   if (!match) return false;
   return !!match.calibrated || JOBS.some(job => job.status === "complete" && (job.match === match.id || job.match === match.key) && hasJobCalibration(job));
+}
+
+function getTrackingTarget(id) {
+  const job = JOBS.find(j => j.id === id);
+  const match = job
+    ? MATCHES.find(x => x.id === job.match || x.key === job.match)
+    : getMatch(id);
+  const trackingJob = job && job.status === "complete" && hasJobCalibration(job)
+    ? job
+    : JOBS.find(j => j.status === "complete" && hasJobCalibration(j) && (j.match === match?.id || j.match === match?.key));
+  return { job, match, trackingJob };
 }
 
 function TeamChip({ num, alliance, muted }) {
@@ -1207,6 +1266,13 @@ function fcoord(x, y) {
   };
 }
 
+function fieldNormFromSvg(x, y) {
+  return {
+    x: Math.min(1, Math.max(0, (x - FIELD_BOUNDS.x0) / (FIELD_BOUNDS.x1 - FIELD_BOUNDS.x0))),
+    y: Math.min(1, Math.max(0, (y - FIELD_BOUNDS.y0) / (FIELD_BOUNDS.y1 - FIELD_BOUNDS.y0))),
+  };
+}
+
 // Robot pip rendered as an SVG group, positioned by normalized coords.
 // `size` is the pip size in image-space units (the SVG viewBox).
 function RobotPip({ x, y, team, alliance, heading = 0, trail = [], faded = false, size = 110, showLabel = true }) {
@@ -1341,7 +1407,7 @@ function HomeView({ navigate, variant, onVariantChange }) {
 
 function HomeSplit({ live, upcoming, recentJobs, recentMatches, navigate }) {
   return (
-    <div style={{ display: "grid", gridTemplateColumns: "1.6fr 1fr", gap: 12 }}>
+    <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.6fr) minmax(0, 1fr)", gap: 12 }}>
       <div className="col" style={{ gap: 12 }}>
         {/* Live event */}
         {live && (
@@ -1388,7 +1454,7 @@ function HomeSplit({ live, upcoming, recentJobs, recentMatches, navigate }) {
         {/* Upcoming events */}
         <div className="panel">
           <div className="hd">Upcoming events <span className="tail muted">next 30 days</span></div>
-          <table className="tbl">
+          <table className="tbl home-jobs-table">
             <thead><tr>
               <th style={{ width: 80 }}>Code</th><th>Event</th><th>Dates</th>
               <th>Venue</th><th style={{ width: 90 }}>Teams</th><th style={{ width: 110 }}>Status</th><th style={{ width: 40 }}/>
@@ -1425,7 +1491,7 @@ function HomeSplit({ live, upcoming, recentJobs, recentMatches, navigate }) {
                   <td>
                     <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
                       <Icon name={j.source === "youtube" ? "link" : "upload"} size={12}/>
-                      <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{j.filename}</span>
+                      <span className="truncate" style={{ flex: 1 }} title={j.filename}>{j.filename}</span>
                     </div>
                     <div className="muted mono" style={{ fontSize: 10.5, marginTop: 1 }}>{j.match.toUpperCase()} · {j.id}</div>
                   </td>
@@ -1446,7 +1512,7 @@ function HomeSplit({ live, upcoming, recentJobs, recentMatches, navigate }) {
           <div className="hd">Recently tracked
             <span className="tail muted">last 6 matches</span>
           </div>
-          <table className="tbl">
+          <table className="tbl jobs-table">
             <thead><tr><th>Match</th><th>Event</th><th style={{ width: 90 }}>Score</th></tr></thead>
             <tbody>
               {recentMatches.map(m => {
@@ -2436,9 +2502,9 @@ function JobsTable({ items, baseItems, navigate, statusFilter, setStatusFilter }
               <tr key={j.id} onClick={()=>navigate({view:"job", id:j.id})}>
                 <td><span className="mono">{j.id}</span></td>
                 <td>
-                  <div className="row" style={{ gap: 6 }}>
+                  <div className="job-source-cell">
                     <Icon name={j.source === "youtube" ? "link" : "upload"} size={12}/>
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", maxWidth: 280 }}>{j.filename}</span>
+                    <span className="truncate job-source-path" title={j.filename}>{j.filename}</span>
                   </div>
                 </td>
                 <td><span className="mono">{j.match}</span></td>
@@ -2451,7 +2517,7 @@ function JobsTable({ items, baseItems, navigate, statusFilter, setStatusFilter }
                     <Meter value={j.progress} tone={j.status==="failed"?"err":j.status==="complete"?"ok":""}/>
                     <span className="pct">{Math.round(j.progress*100)}%</span>
                     <span className="time">
-                      {j.status==="processing" ? `${j.duration_done}s / ${j.duration_in}s` : "—"}
+                      {j.status==="processing" ? `${formatJobSeconds(j.duration_done)} / ${formatJobSeconds(j.duration_in)}` : "—"}
                     </span>
                   </div>
                 </td>
@@ -2481,7 +2547,7 @@ function NewJobForm({ navigate, route }) {
   const [autoPair, setAutoPair] = React.useState(true);
   const [writeAnnotated, setWriteAnnotated] = React.useState(true);
   const [saveRaw, setSaveRaw] = React.useState(false);
-  const [modelId, setModelId] = React.useState("yolo11m");
+  const [modelId, setModelId] = React.useState("roboflow-local");
   const [conf, setConf] = React.useState(0.5);
   const [iou, setIou] = React.useState(0.55);
   const [maxFps, setMaxFps] = React.useState(20);
@@ -2499,7 +2565,7 @@ function NewJobForm({ navigate, route }) {
       .then((res) => res.ok ? res.json() : Promise.reject(new Error(`settings ${res.status}`)))
       .then((data) => {
         if (cancelled) return;
-        const defaults = data.inference_defaults || {};
+        const defaults = data.inference || data.inference_defaults || {};
         if (typeof defaults.confidence === "number") setConf(defaults.confidence);
         if (typeof defaults.iou_threshold === "number") setIou(defaults.iou_threshold);
         if (typeof defaults.max_fps === "number") setMaxFps(defaults.max_fps);
@@ -2566,8 +2632,40 @@ function NewJobForm({ navigate, route }) {
         }),
       });
       if (!res.ok) throw new Error(`Queue failed (${res.status})`);
-      await res.json();
-      navigate({ view: "jobs" });
+      const queued = await res.json();
+      const jobId = queued?.job_id;
+      if (!jobId) throw new Error("Queue succeeded but did not return a job id.");
+      if (!JOBS.some((job) => job.id === jobId)) {
+        JOBS.unshift({
+          id: jobId,
+          filename: source === "upload" ? uploadName : sourceUrl.trim(),
+          source: source === "watch" ? "stream" : source,
+          event: eventId || null,
+          match: matchId || "unpaired",
+          calibration: calMode === "existing" ? calId || "none" : "none",
+          calibration_id: calMode === "existing" ? calId || null : null,
+          model: modelId,
+          status: "queued",
+          progress: 0,
+          started: new Date().toISOString(),
+          duration_in: 0,
+          duration_done: 0,
+          fps: 0,
+          error: null,
+          params: {
+            confidence: conf,
+            iou_threshold: iou,
+            max_fps: maxFps,
+            max_width: maxW,
+            detect_match_bounds: detect,
+            auto_pair_schedule: autoPair,
+            write_annotated_mp4: writeAnnotated,
+            save_raw_detections_json: saveRaw,
+            calibration_mode: calMode,
+          },
+        });
+      }
+      navigate({ view: "job", id: jobId });
     } catch (err) {
       setQueueState({ busy: false, error: err instanceof Error ? err.message : "Could not queue job." });
     }
@@ -2740,9 +2838,10 @@ function NewJobForm({ navigate, route }) {
             <label className="field">
               <span className="l">Model</span>
               <select className="input" value={modelId} onChange={e=>setModelId(e.target.value)}>
+                <option value="roboflow-local">Roboflow vigil-dataset-26s5n/2 (local video pipeline)</option>
                 <option value="yolo11m">YOLO11m (local ONNX)</option>
               </select>
-              <span className="help">Uses the local model configured by <code>MODEL_PATH</code></span>
+              <span className="help">Runs locally with Roboflow InferencePipeline using <code>ROBOFLOW_API_KEY</code></span>
             </label>
             <label className="field">
               <span className="l">Default confidence threshold</span>
@@ -2808,6 +2907,10 @@ function JobDetailView({ id, navigate }) {
   const workingWidth = Number(inferenceParams.max_width || inferenceParams.working_width || 0);
   const fpsCap = Number(inferenceParams.max_fps || inferenceParams.effective_fps || 0);
   const confidenceThreshold = Number(inferenceParams.confidence ?? 0.5);
+  const matchTrackTeams = m ? [
+    ...m.red.map((num, idx) => ({ num, key: `frc${num}`, label: `R${idx + 1} · ${num}`, alliance: "red" })),
+    ...m.blue.map((num, idx) => ({ num, key: `frc${num}`, label: `B${idx + 1} · ${num}`, alliance: "blue" })),
+  ] : [];
   const [actionBusy, setActionBusy] = React.useState(null);
   const [runLog, setRunLog] = React.useState([]);
   const [logState, setLogState] = React.useState("loading");
@@ -2877,6 +2980,31 @@ function JobDetailView({ id, navigate }) {
     }
   };
 
+  const assignTrackTeam = async (trackId, teamKey) => {
+    const shortId = trackId.replace(`${j.id}_`, "");
+    try {
+      const body = teamKey ? { team_key: teamKey } : { team_key: null };
+      const res = await fetch(`/api/jobs/${encodeURIComponent(j.id)}/tracks/${encodeURIComponent(shortId)}/assignment`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) throw new Error(`assignment failed (${res.status})`);
+      const data = await res.json();
+      setTracks(prev => prev.map(t => {
+        if (t.track_id === trackId) {
+          return { ...t, team_key: data.team_key || null, alliance: data.alliance || t.alliance, station: data.station ?? t.station };
+        }
+        if (teamKey && t.team_key === teamKey) return { ...t, team_key: null };
+        return t;
+      }));
+      const teamNum = teamKey ? teamKey.replace(/^frc/, "") : null;
+      toast.success(teamNum ? `Track #${shortId} assigned to ${teamNum}` : `Track #${shortId} unassigned`);
+    } catch (error) {
+      toast.error("Could not assign team", { description: error.message });
+    }
+  };
+
   const copyRunLog = async () => {
     const text = runLog.map((l) => `${formatLogTime(l.created_at)} ${String(l.level || "info").toUpperCase()} ${l.message}`).join("\n");
     try {
@@ -2914,8 +3042,10 @@ function JobDetailView({ id, navigate }) {
         const detail = await res.text();
         throw new Error(detail || `delete failed (${res.status})`);
       }
+      JOBS = JOBS.filter((job) => job.id !== j.id);
+      window.JOBS = JOBS;
+      toast.success("Job deleted", { description: j.id });
       navigate({ view: "jobs" });
-      window.location.reload();
     } catch (error) {
       setActionBusy(null);
       toast.error("Could not delete job", {
@@ -2946,6 +3076,7 @@ function JobDetailView({ id, navigate }) {
           {j.status === "queued"     && <button className="btn" disabled={!!actionBusy} onClick={() => runJobAction("cancel")}><Icon name="x" size={12}/> {actionBusy === "cancel" ? "Canceling..." : "Cancel"}</button>}
           {j.status === "queued"     && <button className="btn primary" disabled={!!actionBusy} onClick={() => runJobAction("retry")}><Icon name="reload" size={12}/> {actionBusy === "retry" ? "Starting..." : "Run now"}</button>}
           {j.status === "complete"   && <button className="btn" onClick={()=>navigate({view:"player", id: j.id, from: { view: "job", id: j.id }})}><Icon name="play" size={12}/> Open player</button>}
+          {j.status === "complete" && hasTopDown && <button className="btn" onClick={()=>navigate({view:"tracking", id: j.id})}><Icon name="topdown" size={12}/> Top-down</button>}
           {j.status === "failed"     && <button className="btn" disabled={!!actionBusy} onClick={() => runJobAction("retry")}><Icon name="reload" size={12}/> {actionBusy === "retry" ? "Retrying..." : "Retry"}</button>}
           <button className="btn"><Icon name="download" size={12}/> MP4</button>
           <button className="btn" disabled={!!actionBusy} onClick={deleteJob}><Icon name="trash" size={12}/> {actionBusy === "delete" ? "Deleting..." : "Delete"}</button>
@@ -2954,12 +3085,12 @@ function JobDetailView({ id, navigate }) {
 
       <div className="stat-strip" style={{ borderBottom: "1px solid var(--border)" }}>
         <div className="stat"><div className="l">Progress</div><div className="v">{Math.round(j.progress*100)}%</div>
-          <div className="d">{j.duration_done}s / {j.duration_in}s</div>
+          <div className="d">{formatJobSeconds(j.duration_done)} / {formatJobSeconds(j.duration_in)}</div>
         </div>
         <div className="stat"><div className="l">Throughput</div><div className="v">{j.fps.toFixed(1)}<span style={{fontSize:12, color:"var(--text-3)"}}> fps</span></div></div>
-        <div className="stat"><div className="l">ETA</div><div className="v" style={{fontSize: 16}}>{j.status==="processing" ? `${Math.round((j.duration_in - j.duration_done)/(j.fps/20))}s` : "—"}</div></div>
+        <div className="stat"><div className="l">ETA</div><div className="v" style={{fontSize: 16}}>{j.status==="processing" && j.duration_in > j.duration_done && j.fps > 0 ? formatJobSeconds((j.duration_in - j.duration_done)/(j.fps/20)) : "—"}</div></div>
         <div className="stat"><div className="l">Detections / frame</div><div className="v">5.9</div><div className="d">avg, all classes</div></div>
-        <div className="stat"><div className="l">Frames processed</div><div className="v">{Math.round(j.duration_done * j.fps).toLocaleString()}</div></div>
+        <div className="stat"><div className="l">Frames processed</div><div className="v">{Number(j.frames_processed || Math.round(j.duration_done * j.fps) || 0).toLocaleString()}</div></div>
         <div className="stat"><div className="l">Memory</div><div className="v">1.4<span style={{fontSize:12, color:"var(--text-3)"}}> GB</span></div></div>
       </div>
 
@@ -3004,7 +3135,7 @@ function JobDetailView({ id, navigate }) {
                 <div className="row" style={{ gap: 8 }}>
                   <span className="muted" style={{ fontSize: 11 }}>OVERALL</span>
                   <span className="grow"/>
-                  <span className="mono" style={{ fontSize: 11 }}>{j.duration_done}s / {j.duration_in}s</span>
+                  <span className="mono" style={{ fontSize: 11 }}>{formatJobSeconds(j.duration_done)} / {formatJobSeconds(j.duration_in)}</span>
                 </div>
                 <div style={{ height: 6, background: "var(--panel-2)", borderRadius: 3, overflow: "hidden", marginTop: 4 }}>
                   <div style={{ height: "100%", width: `${j.progress*100}%`, background: j.status==="failed"?"var(--err)":"var(--accent)" }}/>
@@ -3047,6 +3178,7 @@ function JobDetailView({ id, navigate }) {
                     <thead><tr>
                       <th style={{ width: 40 }}>ID</th>
                       <th style={{ width: 60 }}>Alliance</th>
+                      <th style={{ width: 105 }}>Team</th>
                       <th style={{ width: 60 }}>Frames</th>
                       <th style={{ width: 50 }}>Lost</th>
                       <th style={{ width: 50 }}>Reacq.</th>
@@ -3075,6 +3207,19 @@ function JobDetailView({ id, navigate }) {
                                 <span style={{ display: "inline-block", width: 6, height: 14, borderRadius: 1.5, background: allianceColor }}/>
                                 <span>{track.alliance || "—"}</span>
                               </span>
+                            </td>
+                            <td>
+                              <select
+                                className="input"
+                                value={track.team_key || ""}
+                                onChange={(e) => assignTrackTeam(track.track_id, e.target.value)}
+                                style={{ height: 24, fontSize: 11, padding: "2px 6px" }}
+                              >
+                                <option value="">Unassigned</option>
+                                {matchTrackTeams.map(team => (
+                                  <option key={team.key} value={team.key}>{team.label}</option>
+                                ))}
+                              </select>
                             </td>
                             <td className="mono">{frameSpan.toLocaleString()}</td>
                             <td className="mono muted">{track.lost_count || 0}</td>
@@ -3316,37 +3461,68 @@ function offsetBox(box, vx, vy, dt, vw, vh) {
   return [x1, y1, x1 + w, y1 + h];
 }
 
-function buildMotionTrackedFrames(frames, vw = 1280, vh = 720) {
+function detectionInZones(det, zones = []) {
+  if (!zones.length) return false;
+  const [bx1, by1, bx2, by2] = det.bbox;
+  const cx = (bx1 + bx2) / 2, cy = (by1 + by2) / 2;
+  return zones.some(z => cx >= z.x1 && cx <= z.x2 && cy >= z.y1 && cy <= z.y2);
+}
+
+function buildMotionTrackedFrames(frames, vw = 1280, vh = 720, ignoreZones = []) {
   if (!frames?.length) return [];
   const tracks = new Map();
-  const maxCoastSeconds = 0.5;
-  const smoothAlpha = 0.62;
-  let nextTrackId = 1;
+  const visibleCoastSeconds = 0.06;
+  const reacquireSeconds = 0.24;
+  const smoothAlpha = 0.7;
+
+  const allianceOf = (label) => {
+    const value = String(label || "").toLowerCase();
+    if (value.includes("red")) return "red";
+    if (value.includes("blue")) return "blue";
+    return "";
+  };
+
+  const validRobotIdForLabel = (id, label) => {
+    const alliance = allianceOf(label);
+    if (alliance === "red") return id >= 1 && id <= 3;
+    if (alliance === "blue") return id >= 4 && id <= 6;
+    return false;
+  };
+
+  const nextRobotIdForLabel = (label) => {
+    const alliance = allianceOf(label);
+    const ids = alliance === "blue" ? [4, 5, 6] : alliance === "red" ? [1, 2, 3] : [];
+    return ids.find(id => !tracks.has(id)) || null;
+  };
 
   return frames.map((frame) => {
-    const dets = frame.detections || [];
+    const dets = (frame.detections || []).filter(det => !detectionInZones(det, ignoreZones));
     const frameTime = frame.video_ts ?? 0;
-    const activeTracks = [...tracks.values()].filter(track => frameTime - track.lastSeen <= maxCoastSeconds);
+    const activeTracks = [...tracks.values()].filter(track => frameTime - track.lastSeen <= reacquireSeconds);
     const assignments = [];
     const usedDetIdx = new Set();
     const usedTrackIds = new Set();
 
     for (let detIdx = 0; detIdx < dets.length; detIdx += 1) {
       const det = dets[detIdx];
+      const persistedId = Number(det.robot_id || 0);
       const dc = detCenter(det);
       let best = null;
       let bestScore = -Infinity;
       for (const track of activeTracks) {
-        if (usedTrackIds.has(track.id) || track.label !== det.label) continue;
+        if (usedTrackIds.has(track.id) || allianceOf(track.label) !== allianceOf(det.label)) continue;
+        if (persistedId && track.id !== persistedId) continue;
         const dt = Math.max(0, frameTime - track.lastFrameTime);
         const predicted = offsetBox(track.bbox, track.vx, track.vy, dt, vw, vh);
         const pc = detCenter({ bbox: predicted });
         const dist = Math.hypot(dc.cx - pc.cx, dc.cy - pc.cy);
         const diag = Math.hypot(predicted[2] - predicted[0], predicted[3] - predicted[1]);
-        const gate = Math.max(90, diag * 1.15);
+        const missingFor = Math.max(0, frameTime - track.lastSeen);
+        const gate = Math.max(45, diag * (0.75 + missingFor * 0.08));
         const iou = bboxIou(predicted, det.bbox);
-        if (dist > gate && iou < 0.08) continue;
-        const score = iou * 1000 - dist;
+        if (missingFor > 0.001 && iou < 0.32) continue;
+        if (dist > gate && iou < 0.22) continue;
+        const score = iou * 1000 - dist - missingFor * 260 + (persistedId ? 5000 : 0);
         if (score > bestScore) {
           bestScore = score;
           best = { track, predicted };
@@ -3367,6 +3543,8 @@ function buildMotionTrackedFrames(frames, vw = 1280, vh = 720) {
         track.vx = lerp(track.vx, (nextCenter.cx - prevCenter.cx) / dt, 0.45);
         track.vy = lerp(track.vy, (nextCenter.cy - prevCenter.cy) / dt, 0.45);
         track.bbox = blendedBox;
+        track.field_x = det.field_x ?? track.field_x;
+        track.field_y = det.field_y ?? track.field_y;
         track.confidence = det.confidence;
         track.lastFrameTime = frameTime;
         track.lastSeen = frameTime;
@@ -3376,12 +3554,18 @@ function buildMotionTrackedFrames(frames, vw = 1280, vh = 720) {
 
     dets.forEach((det, detIdx) => {
       if (usedDetIdx.has(detIdx)) return;
-      const id = nextTrackId++;
+      const persistedId = Number(det.robot_id || 0);
+      const id = validRobotIdForLabel(persistedId, det.label)
+        ? persistedId
+        : nextRobotIdForLabel(det.label);
+      if (!id) return;
       tracks.set(id, {
         id,
         label: det.label,
         bbox: det.bbox,
         confidence: det.confidence,
+        field_x: det.field_x,
+        field_y: det.field_y,
         vx: 0,
         vy: 0,
         lastFrameTime: frameTime,
@@ -3390,7 +3574,7 @@ function buildMotionTrackedFrames(frames, vw = 1280, vh = 720) {
     });
 
     const detections = suppressOverlappingDetections([...tracks.values()]
-      .filter(track => frameTime - track.lastSeen <= maxCoastSeconds)
+      .filter(track => frameTime - track.lastSeen <= visibleCoastSeconds)
       .map(track => {
         const missingFor = Math.max(0, frameTime - track.lastSeen);
         const predicted = missingFor > 0
@@ -3398,15 +3582,18 @@ function buildMotionTrackedFrames(frames, vw = 1280, vh = 720) {
           : track.bbox;
         return {
           bbox: predicted,
-          confidence: Math.max(0, track.confidence * (1 - missingFor / (maxCoastSeconds * 1.25))),
+          confidence: Math.max(0, track.confidence * (1 - missingFor / (visibleCoastSeconds * 1.25))),
           label: track.label,
+          robot_id: track.id,
           _trackId: track.id,
           _predicted: missingFor > 0,
+          field_x: track.field_x,
+          field_y: track.field_y,
         };
       }));
 
     for (const [trackId, track] of tracks) {
-      if (frameTime - track.lastSeen > maxCoastSeconds) tracks.delete(trackId);
+      if (frameTime - track.lastSeen > reacquireSeconds) tracks.delete(trackId);
     }
 
     return { ...frame, detections };
@@ -3434,7 +3621,9 @@ function interpolateDetections(prevDets, nextDets, alpha) {
     for (const n of nextSorted) {
       if (nextUsed.has(n.idx)) continue;
       if (p.det._trackId && n.det._trackId && p.det._trackId !== n.det._trackId) continue;
-      if (p.det.label !== n.det.label) continue;
+      const prevAlliance = String(p.det.label || "").toLowerCase().includes("red") ? "red" : String(p.det.label || "").toLowerCase().includes("blue") ? "blue" : p.det.label;
+      const nextAlliance = String(n.det.label || "").toLowerCase().includes("red") ? "red" : String(n.det.label || "").toLowerCase().includes("blue") ? "blue" : n.det.label;
+      if (prevAlliance !== nextAlliance) continue;
       const dx = p.cx - n.cx;
       const dy = p.cy - n.cy;
       const score = dx * dx + dy * dy;
@@ -3458,6 +3647,8 @@ function interpolateDetections(prevDets, nextDets, alpha) {
           lerp(py2, ny2, t),
         ],
         confidence: lerp(p.det.confidence, best.det.confidence, t),
+        field_x: p.det.field_x != null && best.det.field_x != null ? lerp(p.det.field_x, best.det.field_x, t) : p.det.field_x ?? best.det.field_x,
+        field_y: p.det.field_y != null && best.det.field_y != null ? lerp(p.det.field_y, best.det.field_y, t) : p.det.field_y ?? best.det.field_y,
       });
     }
   }
@@ -3478,13 +3669,10 @@ function PlayerView({ id, route, navigate }) {
   const hasTopDown = job ? hasJobCalibration(job) : hasTopDownForMatch(m);
   const videoSrc = job?.status === "complete" ? `/api/jobs/${encodeURIComponent(job.id)}/source-video` : null;
   const { data: detData, loading: detLoading } = useDetections(job?.status === "complete" ? job.id : null);
-  const trackedFrames = React.useMemo(
-    () => detData ? buildMotionTrackedFrames(detData.frames, detData.video_width, detData.video_height) : [],
-    [detData],
-  );
 
   const videoRef = React.useRef(null);
   const [videoTime, setVideoTime] = React.useState(0);
+  const [videoDuration, setVideoDuration] = React.useState(REBUILT_TIMING.total);
   const [playing, setPlaying] = React.useState(false);
   const [conf, setConf] = React.useState(0.3);
   const [overlays, setOverlays] = React.useState({
@@ -3502,6 +3690,37 @@ function PlayerView({ id, route, navigate }) {
   const [drawingZone, setDrawingZone] = React.useState(false);
   const [zoneDraft, setZoneDraft] = React.useState(null);
   const stageRef = React.useRef(null);
+  const vw = detData?.video_width || 1280;
+  const vh = detData?.video_height || 720;
+  const trackedFrames = React.useMemo(
+    () => detData ? buildMotionTrackedFrames(detData.frames, vw, vh, ignoreZones) : [],
+    [detData, vw, vh, ignoreZones],
+  );
+
+  const seekVideoTime = React.useCallback((nextTime) => {
+    const value = typeof nextTime === "function" ? nextTime(videoRef.current?.currentTime ?? videoTime) : nextTime;
+    const maxTime = Number.isFinite(videoDuration) && videoDuration > 0 ? videoDuration : REBUILT_TIMING.total;
+    const clamped = Math.min(maxTime, Math.max(0, value));
+    setVideoTime(clamped);
+    if (videoRef.current && Number.isFinite(clamped)) {
+      videoRef.current.currentTime = clamped;
+    }
+  }, [videoDuration, videoTime]);
+
+  const setVideoPlaying = React.useCallback((nextPlaying) => {
+    setPlaying((current) => {
+      const value = typeof nextPlaying === "function" ? nextPlaying(current) : nextPlaying;
+      const v = videoRef.current;
+      if (v) {
+        if (value) {
+          v.play().catch(() => setPlaying(false));
+        } else {
+          v.pause();
+        }
+      }
+      return value;
+    });
+  }, []);
 
   React.useEffect(() => {
     if (zoneStorageKey) localStorage.setItem(zoneStorageKey, JSON.stringify(ignoreZones));
@@ -3564,9 +3783,16 @@ function PlayerView({ id, route, navigate }) {
       rafId = 0;
       setVideoTime(v.currentTime);
     };
+    const onLoadedMetadata = () => {
+      if (Number.isFinite(v.duration) && v.duration > 0) {
+        setVideoDuration(v.duration);
+      }
+    };
     v.addEventListener("timeupdate", syncTime);
     v.addEventListener("play", onPlay);
     v.addEventListener("pause", onPause);
+    v.addEventListener("loadedmetadata", onLoadedMetadata);
+    onLoadedMetadata();
     if (!v.paused) {
       rafId = requestAnimationFrame(syncTime);
     }
@@ -3575,6 +3801,7 @@ function PlayerView({ id, route, navigate }) {
       v.removeEventListener("timeupdate", syncTime);
       v.removeEventListener("play", onPlay);
       v.removeEventListener("pause", onPause);
+      v.removeEventListener("loadedmetadata", onLoadedMetadata);
     };
   }, [videoSrc]);
 
@@ -3582,15 +3809,11 @@ function PlayerView({ id, route, navigate }) {
     ? findFrameRangeAtTime(trackedFrames, videoTime)
     : { prev: null, next: null, alpha: 0 };
   const currentDets = interpolateDetections(currentFrame?.detections || [], nextFrame?.detections || [], frameAlpha);
-  const detInZone = (det) => {
-    const [bx1, by1, bx2, by2] = det.bbox;
-    const cx = (bx1 + bx2) / 2, cy = (by1 + by2) / 2;
-    return ignoreZones.some(z => cx >= z.x1 && cx <= z.x2 && cy >= z.y1 && cy <= z.y2);
-  };
-  const inFrameDets = currentDets.filter(d => !detInZone(d));
-  const visibleDets = currentDets.filter(d => d.confidence >= conf && !ignoredDets.has(detKey(d)) && !detInZone(d));
-  const vw = detData?.video_width || 1280;
-  const vh = detData?.video_height || 720;
+  const rawFrame = detData?.frames?.length ? findFrameAtTime(detData.frames, videoTime) : null;
+  const zoneIgnoredDets = (rawFrame?.detections || []).filter(d => detectionInZones(d, ignoreZones));
+  const inFrameDets = currentDets;
+  const activeDets = inFrameDets.filter(d => !ignoredDets.has(detKey(d)));
+  const visibleDets = activeDets.filter(d => d.confidence >= conf);
   const ev = getEvent(m?.event_id);
   const from = route?.from;
   const fromJob = from?.view === "job" ? JOBS.find(x => x.id === from.id) : null;
@@ -3630,7 +3853,7 @@ function PlayerView({ id, route, navigate }) {
         </div>
         <div className="tail">
           {detData && <span className="muted" style={{ fontSize: 12 }}>{detData.total_detections.toLocaleString()} detections across {detData.frames_processed} frames</span>}
-          <button className="btn" disabled={!hasTopDown} onClick={()=>hasTopDown && navigate({view:"tracking", id: m?.id})}>
+          <button className="btn" disabled={!hasTopDown} onClick={()=>hasTopDown && navigate({view:"tracking", id: job?.id || m?.id})}>
             <Icon name="topdown" size={12}/> Top-down only
           </button>
           <button className="btn" onClick={()=>navigate({view:"heatmap", match: m?.id})}>
@@ -3652,9 +3875,10 @@ function PlayerView({ id, route, navigate }) {
                 ref={videoRef}
                 key={videoSrc}
                 src={videoSrc}
-                controls
                 preload="metadata"
                 muted
+                playsInline
+                onClick={() => setVideoPlaying(p => !p)}
                 style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "contain", background: "#000", pointerEvents: drawingZone ? "none" : "auto" }}
               />
             ) : (
@@ -3667,7 +3891,7 @@ function PlayerView({ id, route, navigate }) {
               </div>
             )}
             {/* SVG overlay for bounding boxes */}
-            {overlays.boxes && currentDets.length > 0 && (
+            {overlays.boxes && activeDets.length > 0 && (
               <svg viewBox={`0 0 ${vw} ${vh}`} preserveAspectRatio="xMidYMid meet"
                    style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" }}>
                 {visibleDets.map((det, i) => {
@@ -3687,7 +3911,7 @@ function PlayerView({ id, route, navigate }) {
                                 fill={color} rx="2"/>
                           {overlays.labels && (
                             <text x={x1 + 4} y={Math.max(0, y1 - 22) + 15}
-                                  fontFamily="Geist Mono, monospace" fontSize="13" fontWeight="600" fill="white">{det.label}</text>
+                                  fontFamily="Geist Mono, monospace" fontSize="13" fontWeight="600" fill="white">{det.robot_id ? `#${det.robot_id}` : det.label}</text>
                           )}
                           {overlays.conf && (
                             <text x={x1 + (overlays.labels ? 50 : 4)} y={Math.max(0, y1 - 22) + 15}
@@ -3719,6 +3943,23 @@ function PlayerView({ id, route, navigate }) {
                 Click and drag to draw ignore zone
               </div>
             )}
+            {hasTopDown && projectedDetsToRobots(visibleDets).length > 0 && (
+              <div style={{
+                position: "absolute", right: 12, bottom: 12, width: 240,
+                background: "oklch(0 0 0 / 0.72)", borderRadius: 8, padding: 8, border: "1px solid oklch(1 0 0 / 0.12)",
+              }}>
+                <div className="row" style={{ marginBottom: 4, color: "white", fontSize: 11 }}>
+                  <Icon name="topdown" size={11}/> <span>Top-down</span>
+                  <span className="grow"/>
+                  <span className="mono" style={{ opacity: 0.7 }}>{job?.calibration || "calibrated"}</span>
+                </div>
+                <FieldSchematic showLabels={false}>
+                  {projectedDetsToRobots(visibleDets).map((r, idx) => (
+                    <RobotPip key={`${r.team}-${idx}`} x={r.x} y={r.y} team={r.team} alliance={r.alliance} size={110} showLabel={false}/>
+                  ))}
+                </FieldSchematic>
+              </div>
+            )}
           </div>
 
           {/* Timestamp */}
@@ -3733,9 +3974,20 @@ function PlayerView({ id, route, navigate }) {
             >
               <Icon name="zone" size={10}/> {drawingZone ? "Cancel" : "Ignore zone"}
             </button>
-            <span className="mono">{currentDets.length} detections in frame</span>
+            <span className="mono">{activeDets.length} detections in frame</span>
             {(ignoredDets.size > 0 || ignoreZones.length > 0) && <span className="muted">({ignoredDets.size + ignoreZones.length} filters)</span>}
           </div>
+
+          <PhaseTimeline
+            t={videoTime}
+            setT={seekVideoTime}
+            m={m}
+            playing={playing}
+            setPlaying={setVideoPlaying}
+            duration={videoDuration}
+            step={5}
+            variant="player"
+          />
         </div>
 
         {/* Side panel */}
@@ -3752,7 +4004,7 @@ function PlayerView({ id, route, navigate }) {
                 </div>
                 <input type="range" min="0" max="1" step="0.01" value={conf} onChange={e=>setConf(+e.target.value)}/>
                 <div className="row" style={{ fontSize: 10.5, color: "var(--text-4)" }}>
-                  <span>0.00</span><span className="grow"/><span>{visibleDets.length} of {currentDets.length} visible</span><span className="grow"/><span>1.00</span>
+                  <span>0.00</span><span className="grow"/><span>{visibleDets.length} of {activeDets.length} visible</span><span className="grow"/><span>1.00</span>
                 </div>
               </label>
             </div>
@@ -3817,7 +4069,7 @@ function PlayerView({ id, route, navigate }) {
             {ignoreZones.length > 0 && (
               <div style={{ padding: "6px 10px", borderTop: "1px solid var(--border)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                 <span className="muted" style={{ fontSize: 10.5 }}>
-                  {currentDets.filter(d => detInZone(d)).length} detections hidden in current frame
+                  {zoneIgnoredDets.length} detections hidden in current frame
                 </span>
                 <button className="btn sm ghost" onClick={() => setIgnoreZones([])} style={{ fontSize: 10.5 }}>Clear all</button>
               </div>
@@ -3828,7 +4080,7 @@ function PlayerView({ id, route, navigate }) {
           <div className="panel" style={{ margin: 12, marginBottom: 0, flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
             <div className="hd">
               In frame
-              <span className="tail mono muted">{inFrameDets.length}/{currentDets.length}</span>
+              <span className="tail mono muted">{activeDets.length}/{activeDets.length + zoneIgnoredDets.length}</span>
             </div>
             <div style={{ overflow: "auto" }}>
               {inFrameDets.length === 0 ? (
@@ -3856,7 +4108,8 @@ function PlayerView({ id, route, navigate }) {
                           display: "inline-block", width: 6, height: 14, borderRadius: 1.5, background: color,
                         }}/></td>
                         <td>
-                          <span style={{ fontWeight: 500 }}>{det.label}</span>
+                          <span style={{ fontWeight: 500 }}>{det.robot_id ? `#${det.robot_id}` : det.label}</span>
+                          {det.robot_id && <span className="muted" style={{ marginLeft: 6 }}>{det.label}</span>}
                           <div className="muted mono" style={{ fontSize: 10 }}>
                             {det.bbox.map(v => Math.round(v)).join(", ")}
                           </div>
@@ -3916,6 +4169,41 @@ function normalizeZone(z) {
   };
 }
 
+function projectedDetsToRobots(dets) {
+  return (dets || [])
+    .filter(det => det.field_x != null && det.field_y != null)
+    .map((det, i) => ({
+      team: det.robot_id ? `#${det.robot_id}` : String(i + 1),
+      alliance: det.label === "blue" ? "blue" : det.label === "red" ? "red" : "",
+      x: Number(det.field_x),
+      y: Number(det.field_y),
+      confidence: det.confidence,
+    }));
+}
+
+function buildTopDownRobotsFromFrames(frames, t, trailSeconds = 6) {
+  if (!frames?.length) return [];
+  const lastTs = frames[frames.length - 1]?.video_ts ?? t;
+  const effectiveT = Math.min(Math.max(0, t), lastTs);
+  const byRobot = new Map();
+  for (const frame of frames) {
+    if ((frame.video_ts ?? 0) > effectiveT) break;
+    if ((frame.video_ts ?? 0) < effectiveT - trailSeconds) continue;
+    for (const det of frame.detections || []) {
+      if (det.field_x == null || det.field_y == null) continue;
+      const key = det.robot_id || det.track_id || `${det.label}-${Math.round(det.field_x * 100)}-${Math.round(det.field_y * 100)}`;
+      const robot = byRobot.get(key) || {
+        team: det.robot_id ? `#${det.robot_id}` : String(key),
+        alliance: det.label === "blue" ? "blue" : det.label === "red" ? "red" : "",
+        path: [],
+      };
+      robot.path.push({ x: Number(det.field_x), y: Number(det.field_y), conf: det.confidence, video_ts: frame.video_ts ?? 0 });
+      byRobot.set(key, robot);
+    }
+  }
+  return [...byRobot.values()].filter(robot => robot.path.length > 0);
+}
+
 function OverlayRow({ color, label, k, overlays, setOverlays }) {
   const on = overlays[k];
   return (
@@ -3944,9 +4232,10 @@ function Toggle({ on }) {
   );
 }
 
-function PhaseTimeline({ t, setT, m, playing, setPlaying, step = 5 }) {
-  const total = REBUILT_TIMING.total;
-  const phase = rebuiltPhaseAt(t, m);
+function PhaseTimeline({ t, setT, m, playing, setPlaying, duration = REBUILT_TIMING.total, step = 5, variant = "default" }) {
+  const total = Number.isFinite(duration) && duration > 0 ? duration : REBUILT_TIMING.total;
+  const segments = React.useMemo(() => clippedTimingSegments(total), [total]);
+  const phase = rebuiltPhaseAt(t, m, total);
   const railRef = React.useRef(null);
   const [scrubbing, setScrubbing] = React.useState(false);
   const seekFromClient = (clientX) => {
@@ -3976,7 +4265,7 @@ function PhaseTimeline({ t, setT, m, playing, setPlaying, step = 5 }) {
   const redState = phase.redActive ? "active" : phase.id === "switch" ? "set" : "inactive";
   const blueState = phase.blueActive ? "active" : phase.id === "switch" ? "set" : "inactive";
   return (
-    <div className="match-time-system">
+    <div className={`match-time-system ${variant === "player" ? "player-time-system" : ""}`}>
       <div className="match-time-top">
         <div className={`alliance-status red ${phase.redActive ? "is-active" : ""}`}>
           <span className={`live-dot ${phase.redActive ? "on" : ""}`}/>
@@ -4012,11 +4301,11 @@ function PhaseTimeline({ t, setT, m, playing, setPlaying, step = 5 }) {
         aria-valuemax={total}
         aria-valuenow={Math.round(t)}
       >
-        {REBUILT_CUMULATIVE.map(seg => (
+        {segments.map(seg => (
           <div
             key={seg.id}
             className={`phase-seg ${seg.id} ${phase.id === seg.id ? "current" : ""}`}
-            style={{ width: `${(seg.duration/total)*100}%` }}
+            style={{ width: `${(seg.visibleDuration/total)*100}%` }}
           >
             <span>{seg.label}</span>
           </div>
@@ -4255,16 +4544,32 @@ function ZoneShareTable() {
 // src/view-tracking.jsx — Top-down field tracker (large)
 
 function TrackingView({ id, navigate }) {
-  const m = getMatch(id) || MATCHES.find(x => x.tracked);
-  const hasTopDown = hasTopDownForMatch(m);
-  const dets = DETECTIONS[m?.id] || [];
+  const target = getTrackingTarget(id);
+  const trackingJob = target.trackingJob;
+  const sourceJob = target.job || trackingJob;
+  const m = target.match || MATCHES.find(x => x.id === sourceJob?.match || x.key === sourceJob?.match) || MATCHES.find(x => x.tracked);
+  const hasTopDown = !!trackingJob || hasTopDownForMatch(m);
+  const { data: trackingDetData, loading: trackingLoading } = useDetections(trackingJob?.id);
   const [t, setT] = React.useState(72);
   const [playing, setPlaying] = React.useState(false);
   const [trailLen, setTrailLen] = React.useState(30);
   const [showTrails, setShowTrails] = React.useState(true);
   const [showLabels, setShowLabels] = React.useState(true);
   const [showZones, setShowZones] = React.useState(true);
-  const [selectedTeams, setSelectedTeams] = React.useState(new Set(dets.map(r=>r.team)));
+  const dets = React.useMemo(() => {
+    const projected = buildTopDownRobotsFromFrames(trackingDetData?.frames, t, Math.max(1, trailLen / 5));
+    return projected.length ? projected : (DETECTIONS[m?.id] || []);
+  }, [trackingDetData, t, trailLen, m?.id]);
+  const [selectedTeams, setSelectedTeams] = React.useState(new Set());
+
+  React.useEffect(() => {
+    setSelectedTeams(new Set(dets.map(r => r.team)));
+  }, [trackingJob?.id, dets.length]);
+
+  React.useEffect(() => {
+    const lastTs = trackingDetData?.frames?.at(-1)?.video_ts;
+    if (Number.isFinite(lastTs) && t > lastTs) setT(lastTs);
+  }, [trackingDetData, t]);
 
   React.useEffect(() => {
     if (!playing) return;
@@ -4274,20 +4579,21 @@ function TrackingView({ id, navigate }) {
 
   const frame = Math.floor(t);
   const ev = getEvent(m?.event_id);
+  const title = m?.label || sourceJob?.id || "Job";
 
   return (
     <>
       <div className="view-head">
         <div>
           <CrumbBar crumbs={[
-            { label: ev?.code, onClick: ()=>navigate({view:"event", id: ev?.id}) },
-            { label: m?.label, onClick: ()=>navigate({view:"match", id: m?.id}) },
+            sourceJob ? { label: "Jobs", onClick: ()=>navigate({view:"jobs"}) } : { label: ev?.code, onClick: ()=>navigate({view:"event", id: ev?.id}) },
+            sourceJob ? { label: sourceJob.id, onClick: ()=>navigate({view:"job", id: sourceJob.id}) } : { label: m?.label, onClick: ()=>navigate({view:"match", id: m?.id}) },
             { label: "Top-down" },
           ]}/>
-          <h1 style={{ marginTop: 4 }}>{m?.label} · top-down tracker</h1>
+          <h1 style={{ marginTop: 4 }}>{title} · top-down tracker</h1>
         </div>
         <div className="tail">
-          <button className="btn" onClick={()=>navigate({view:"player", id: m?.id, from: { view: "match", id: m?.id }})}>
+          <button className="btn" onClick={()=>navigate({view:"player", id: sourceJob?.id || m?.id, from: sourceJob ? { view: "job", id: sourceJob.id } : { view: "match", id: m?.id }})}>
             <Icon name="play" size={12}/> Video player
           </button>
           <button className="btn" onClick={()=>navigate({view:"heatmap", match: m?.id})}>
@@ -4306,12 +4612,12 @@ function TrackingView({ id, navigate }) {
         {/* left rail */}
         <div className="track-side">
           <div className="panel" style={{ margin: 10, marginBottom: 0 }}>
-            <div className="hd">Robots <span className="tail mono muted">{dets.length}</span></div>
+            <div className="hd">Robots <span className="tail mono muted">{trackingLoading ? "..." : dets.length}</span></div>
             <table className="tbl">
               <tbody>
                 {dets.map(r => {
                   const on = selectedTeams.has(r.team);
-                  const cur = r.path[Math.min(r.path.length-1, frame)];
+                  const cur = r.path[r.path.length - 1];
                   return (
                     <tr key={r.team} onClick={() => {
                       const n = new Set(selectedTeams);
@@ -4362,9 +4668,9 @@ function TrackingView({ id, navigate }) {
           <div className="track-stage topdown-stage">
             <FieldSchematic showLabels={showZones}>
               {dets.filter(r=>selectedTeams.has(r.team)).map(r => {
-                const cur = r.path[Math.min(r.path.length-1, frame)];
-                const start = Math.max(0, frame - trailLen);
-                const trail = showTrails ? r.path.slice(start, frame+1) : [];
+                const cur = r.path[r.path.length - 1];
+                const start = Math.max(0, r.path.length - trailLen);
+                const trail = showTrails ? r.path.slice(start) : [];
                 return (
                   <RobotPip key={r.team}
                     x={cur.x} y={cur.y} team={r.team} alliance={r.alliance}
@@ -4708,32 +5014,186 @@ function CalibrationsView({ navigate }) {
 }
 
 // ─── Calibration editor ──────────────────────────────────────
+function solveLinearSystem(a, b) {
+  const n = b.length;
+  const m = a.map((row, i) => [...row, b[i]]);
+  for (let col = 0; col < n; col += 1) {
+    let pivot = col;
+    for (let r = col + 1; r < n; r += 1) {
+      if (Math.abs(m[r][col]) > Math.abs(m[pivot][col])) pivot = r;
+    }
+    if (Math.abs(m[pivot][col]) < 1e-12) return null;
+    [m[col], m[pivot]] = [m[pivot], m[col]];
+    const div = m[col][col];
+    for (let c = col; c <= n; c += 1) m[col][c] /= div;
+    for (let r = 0; r < n; r += 1) {
+      if (r === col) continue;
+      const factor = m[r][col];
+      for (let c = col; c <= n; c += 1) m[r][c] -= factor * m[col][c];
+    }
+  }
+  return m.map(row => row[n]);
+}
+
+function computeHomography(points) {
+  if (points.length < 4) return { matrix: null, rms: null, errors: [] };
+  const ata = Array.from({ length: 8 }, () => Array(8).fill(0));
+  const atb = Array(8).fill(0);
+  for (const p of points) {
+    const x = p.img.x;
+    const y = p.img.y;
+    const u = p.field.x;
+    const v = p.field.y;
+    const rows = [
+      { a: [x, y, 1, 0, 0, 0, -u * x, -u * y], b: u },
+      { a: [0, 0, 0, x, y, 1, -v * x, -v * y], b: v },
+    ];
+    for (const row of rows) {
+      for (let i = 0; i < 8; i += 1) {
+        atb[i] += row.a[i] * row.b;
+        for (let j = 0; j < 8; j += 1) ata[i][j] += row.a[i] * row.a[j];
+      }
+    }
+  }
+  const h = solveLinearSystem(ata, atb);
+  if (!h) return { matrix: null, rms: null, errors: [] };
+  const matrix = [[h[0], h[1], h[2]], [h[3], h[4], h[5]], [h[6], h[7], 1]];
+  const projected = points.map((p) => projectPoint(matrix, p.img));
+  const errors = projected.map((q, i) => Math.hypot(q.x - points[i].field.x, q.y - points[i].field.y));
+  const rms = Math.sqrt(errors.reduce((sum, e) => sum + e * e, 0) / errors.length);
+  return { matrix, rms, errors, projected };
+}
+
+function projectPoint(h, p) {
+  const z = h[2][0] * p.x + h[2][1] * p.y + h[2][2];
+  return {
+    x: (h[0][0] * p.x + h[0][1] * p.y + h[0][2]) / z,
+    y: (h[1][0] * p.x + h[1][1] * p.y + h[1][2]) / z,
+  };
+}
+
+function normalizeBackendCalibration(cal) {
+  if (!cal) return null;
+  const imagePoints = cal.image_points || cal.raw_image_points || [];
+  const fieldPoints = cal.field_points || cal.raw_field_points || [];
+  return {
+    id: cal.calibration_id || cal.id,
+    venue: cal.event_key || cal.venue || "Unassigned event",
+    camera: cal.camera_label || cal.camera || "default",
+    event_id: cal.event_key || cal.event_id || "",
+    points: imagePoints.length,
+    raw_image_points: imagePoints,
+    raw_field_points: fieldPoints,
+    homography: cal.homography,
+    rms: cal.rms_error ?? cal.rms ?? null,
+    created: cal.created_at || cal.created || "local",
+    snapshot: "backend",
+    verified: !!cal.verified,
+    used_by: cal.used_by || 0,
+    draft: imagePoints.length < 4,
+  };
+}
+
 function CalibrationEditorView({ id, navigate }) {
   const isNew = id === "new";
-  const cal = isNew ? null : CALIBRATIONS.find(c => c.id === id);
-  // Demo paired points (image-space + field-space normalized)
+  const [loadedCal, setLoadedCal] = React.useState(() => isNew ? null : CALIBRATIONS.find(c => c.id === id) || null);
+  const cal = loadedCal;
   const [points, setPoints] = React.useState(() => {
     if (isNew) return [];
-    return [
-      { img: { x: 0.18, y: 0.62 }, field: { x: 0.0, y: 0.20 }, label: "Red wall · low" },
-      { img: { x: 0.30, y: 0.28 }, field: { x: 0.0, y: 0.80 }, label: "Red wall · high" },
-      { img: { x: 0.70, y: 0.28 }, field: { x: 1.0, y: 0.80 }, label: "Blue wall · high" },
-      { img: { x: 0.82, y: 0.62 }, field: { x: 1.0, y: 0.20 }, label: "Blue wall · low" },
-      { img: { x: 0.36, y: 0.50 }, field: { x: 0.35, y: 0.50 }, label: "Red auto line" },
-      { img: { x: 0.64, y: 0.50 }, field: { x: 0.65, y: 0.50 }, label: "Blue auto line" },
-      { img: { x: 0.50, y: 0.35 }, field: { x: 0.50, y: 0.74 }, label: "Center · far" },
-      { img: { x: 0.50, y: 0.66 }, field: { x: 0.50, y: 0.26 }, label: "Center · near" },
-      { img: { x: 0.28, y: 0.78 }, field: { x: 0.18, y: 0.12 }, label: "Red climb · near" },
-      { img: { x: 0.72, y: 0.78 }, field: { x: 0.82, y: 0.12 }, label: "Blue climb · near" },
-      { img: { x: 0.42, y: 0.20 }, field: { x: 0.40, y: 0.92 }, label: "Red station · far" },
-      { img: { x: 0.58, y: 0.20 }, field: { x: 0.60, y: 0.92 }, label: "Blue station · far" },
-    ];
+    const initial = CALIBRATIONS.find(c => c.id === id);
+    return (initial?.raw_image_points || []).map((img, i) => ({
+      img: { x: img[0], y: img[1] },
+      field: { x: initial.raw_field_points?.[i]?.[0] ?? 0.5, y: initial.raw_field_points?.[i]?.[1] ?? 0.5 },
+      label: `Point ${i + 1}`,
+    }));
   });
   const [activeIdx, setActiveIdx] = React.useState(0);
   const [mode, setMode] = React.useState("pick"); // pick | preview
-  const [snapshot, setSnapshot] = React.useState({ match: "qm4", t: 2.0 });
+  const [cameraLabel, setCameraLabel] = React.useState(cal?.camera || "default");
+  const [eventKey, setEventKey] = React.useState(cal?.event_id || EVENTS[0]?.id || "");
+  const [videoSrc, setVideoSrc] = React.useState("");
+  const [videoPath, setVideoPath] = React.useState("");
+  const [videoTime, setVideoTime] = React.useState(0);
+  const [pending, setPending] = React.useState({ img: null, field: null });
+  const [saving, setSaving] = React.useState(false);
+  const solve = React.useMemo(() => computeHomography(points), [points]);
+  const rms = solve.rms;
 
-  const rms = isNew ? null : (cal?.rms ?? 1.06);
+  React.useEffect(() => {
+    if (isNew) return;
+    let cancelled = false;
+    fetch(`/api/calibrations/${encodeURIComponent(id)}`)
+      .then(res => res.ok ? res.json() : Promise.reject(res.status))
+      .then((data) => {
+        if (cancelled) return;
+        const nextCal = normalizeBackendCalibration(data);
+        setLoadedCal(nextCal);
+        setCameraLabel(nextCal.camera || "default");
+        setEventKey(nextCal.event_id || "");
+        setPoints((nextCal.raw_image_points || []).map((img, i) => ({
+          img: { x: img[0], y: img[1] },
+          field: { x: nextCal.raw_field_points?.[i]?.[0] ?? 0.5, y: nextCal.raw_field_points?.[i]?.[1] ?? 0.5 },
+          label: `Point ${i + 1}`,
+        })));
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [id, isNew]);
+
+  function addOrUpdatePoint(nextPending = pending) {
+    if (!nextPending.img || !nextPending.field) return;
+    const point = { img: nextPending.img, field: nextPending.field, label: `Point ${points.length + 1}` };
+    setPoints(prev => [...prev, point]);
+    setActiveIdx(points.length);
+    setPending({ img: null, field: null });
+  }
+
+  async function handleVideoFile(file) {
+    if (!file) return;
+    setVideoSrc(URL.createObjectURL(file));
+    const form = new FormData();
+    form.append("file", file);
+    try {
+      const res = await fetch("/api/uploads", { method: "POST", body: form });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || data.message || `upload ${res.status}`);
+      setVideoPath(data.path);
+      toast.success("Video ready for calibration", { description: data.filename });
+    } catch (error) {
+      toast.error("Could not upload calibration video", { description: String(error.message || error) });
+    }
+  }
+
+  async function saveCalibration() {
+    if (points.length < 4 || !solve.matrix) {
+      toast.error("Need at least four usable point pairs");
+      return;
+    }
+    setSaving(true);
+    try {
+      const res = await fetch("/api/calibrations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          calibration_id: isNew ? undefined : id,
+          event_key: eventKey || null,
+          camera_label: cameraLabel || "default",
+          image_points: points.map(p => [p.img.x, p.img.y]),
+          field_points: points.map(p => [p.field.x, p.field.y]),
+          source_video_path: videoPath || null,
+          source_video_time: videoTime || 0,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || data.message || `save ${res.status}`);
+      toast.success("Calibration saved", { description: `${data.calibration_id} · RMS ${Number(data.rms_error ?? 0).toFixed(4)}` });
+      navigate({ view: "calibration", id: data.calibration_id });
+    } catch (error) {
+      toast.error("Could not save calibration", { description: String(error.message || error) });
+    } finally {
+      setSaving(false);
+    }
+  }
 
   return (
     <>
@@ -4751,19 +5211,23 @@ function CalibrationEditorView({ id, navigate }) {
         <div className="tail">
           <Segmented value={mode} onChange={setMode} items={[
             { id: "pick", label: "Pick points" },
-            { id: "preview", label: "Preview overlay" },
+            { id: "preview", label: "Residuals" },
           ]}/>
           <button className="btn"><Icon name="trash" size={12}/> Discard</button>
-          <button className="btn primary"><Icon name="check" size={12}/> Save calibration</button>
+          <button className="btn primary" onClick={saveCalibration} disabled={saving || points.length < 4 || !solve.matrix}>
+            <Icon name="check" size={12}/> {saving ? "Saving..." : "Save calibration"}
+          </button>
         </div>
       </div>
 
       {/* Toolbar */}
       <div className="filterbar">
         <span className="row" style={{ gap: 6 }}>
-          <span className="muted" style={{ fontSize: 11 }}>SNAPSHOT</span>
-          <span className="kbd mono">qm4 · t=2.0s</span>
-          <button className="btn sm ghost"><Icon name="edit" size={11}/> Change frame</button>
+          <span className="muted" style={{ fontSize: 11 }}>VIDEO</span>
+          <label className="btn sm ghost">
+            <Icon name="upload" size={11}/> Choose file
+            <input type="file" accept="video/*" hidden onChange={(e)=>handleVideoFile(e.target.files?.[0])}/>
+          </label>
         </span>
         <span style={{ width: 1, height: 16, background: "var(--border)" }}/>
         <span className="row" style={{ gap: 6 }}>
@@ -4774,19 +5238,32 @@ function CalibrationEditorView({ id, navigate }) {
         <span style={{ width: 1, height: 16, background: "var(--border)" }}/>
         <span className="row" style={{ gap: 6 }}>
           <span className="muted" style={{ fontSize: 11 }}>RMS</span>
-          <span className="mono" style={{ color: rms < 1 ? "var(--ok)" : rms < 2 ? "var(--warn)" : "var(--err)" }}>
-            {rms ? `${rms.toFixed(2)} px` : "—"}
+          <span className="mono" style={{ color: rms == null ? "var(--text-3)" : rms < 0.01 ? "var(--ok)" : rms < 0.03 ? "var(--warn)" : "var(--err)" }}>
+            {rms != null ? `${(rms * 100).toFixed(2)}% field` : "—"}
           </span>
         </span>
         <span style={{ width: 1, height: 16, background: "var(--border)" }}/>
         <span className="row" style={{ gap: 6 }}>
           <span className="muted" style={{ fontSize: 11 }}>HOMOGRAPHY</span>
-          {points.length >= 4 ? <Pill kind="ok">valid</Pill> : <Pill kind="warn">needs ≥ 4 points</Pill>}
+          {solve.matrix ? <Pill kind="ok">valid</Pill> : <Pill kind="warn">needs at least 4 points</Pill>}
         </span>
         <span className="grow"/>
         <span className="muted" style={{ fontSize: 11 }}>
-          Click matching points on the snapshot and the field, then add. <span className="kbd">Shift</span>+click to delete.
+          Click one point on the video and the matching point on the field. Shift-click an existing point to delete it.
         </span>
+      </div>
+
+      <div className="filterbar" style={{ borderTop: 0 }}>
+        <select className="input" value={eventKey} onChange={(e)=>setEventKey(e.target.value)} style={{ width: 220 }}>
+          <option value="">Unassigned event</option>
+          {EVENTS.map(ev => <option key={ev.id} value={ev.id}>{ev.code || ev.id} · {ev.name}</option>)}
+        </select>
+        <input className="input" value={cameraLabel} onChange={(e)=>setCameraLabel(e.target.value)} placeholder="Camera label" style={{ width: 240 }}/>
+        <span className="grow"/>
+        <span className="muted mono">pending: video {pending.img ? "set" : "empty"} · field {pending.field ? "set" : "empty"}</span>
+        <button className="btn sm" disabled={!pending.img || !pending.field} onClick={()=>addOrUpdatePoint()}>
+          <Icon name="plus" size={11}/> Add pair
+        </button>
       </div>
 
       <div className="view-body">
@@ -4795,11 +5272,24 @@ function CalibrationEditorView({ id, navigate }) {
           <div className="cal-pane">
             <div className="hd">
               <Icon name="play" size={12}/>
-              <span>Snapshot from job_8d8b</span>
-              <span className="tail muted mono">{snapshot.match} · {fmtTime(snapshot.t)}</span>
+              <span>Video frame</span>
+              <span className="tail muted mono">t = {fmtTime(videoTime)}</span>
             </div>
             <div className="cal-canvas">
-              <SnapshotCanvas points={points} activeIdx={activeIdx} onPick={setActiveIdx}/>
+              <SnapshotCanvas
+                src={videoSrc}
+                points={points}
+                pending={pending.img}
+                activeIdx={activeIdx}
+                onPick={(img) => {
+                  const next = { ...pending, img };
+                  setPending(next);
+                  addOrUpdatePoint(next);
+                }}
+                onSelect={setActiveIdx}
+                onDelete={(idx)=>setPoints(prev => prev.filter((_, i) => i !== idx))}
+                onTime={setVideoTime}
+              />
             </div>
           </div>
 
@@ -4811,34 +5301,20 @@ function CalibrationEditorView({ id, navigate }) {
               <span className="tail muted mono">2026 field schematic</span>
             </div>
             <div className="cal-canvas" style={{ background: "var(--bg)" }}>
-              <FieldSchematic showLabels={true}>
-                {points.map((p, i) => {
-                  const c = fcoord(p.field.x, p.field.y);
-                  return (
-                    <g key={i} onClick={()=>setActiveIdx(i)}>
-                      <circle cx={c.cx} cy={c.cy} r={80}
-                              fill="oklch(0.5 0 0 / 0.2)"
-                              stroke={i===activeIdx?"var(--accent)":"var(--warn)"}
-                              strokeWidth={i===activeIdx?14:9}/>
-                      <text x={c.cx} y={c.cy+22} textAnchor="middle"
-                            fontFamily="Geist Mono" fontSize="62" fontWeight="600" fill="white">{i+1}</text>
-                    </g>
-                  );
-                })}
-                {/* show reprojection lines for preview */}
-                {mode === "preview" && (
-                  <g>
-                    {points.map((p, i) => {
-                      const c = fcoord(p.field.x, p.field.y);
-                      const off = (i % 3 - 1) * 28;
-                      return (
-                        <circle key={"rp"+i} cx={c.cx+off} cy={c.cy+off} r={24}
-                                fill="var(--ok)" fillOpacity="0.7"/>
-                      );
-                    })}
-                  </g>
-                )}
-              </FieldSchematic>
+              <FieldPickSurface
+                points={points}
+                pending={pending.field}
+                activeIdx={activeIdx}
+                projected={solve.projected || []}
+                preview={mode === "preview"}
+                onPick={(field) => {
+                  const next = { ...pending, field };
+                  setPending(next);
+                  addOrUpdatePoint(next);
+                }}
+                onSelect={setActiveIdx}
+                onDelete={(idx)=>setPoints(prev => prev.filter((_, i) => i !== idx))}
+              />
             </div>
           </div>
         </div>
@@ -4864,19 +5340,19 @@ function CalibrationEditorView({ id, navigate }) {
               </tr></thead>
               <tbody>
                 {points.map((p, i) => {
-                  const err = (Math.sin(i*1.3)*0.5 + 1.0).toFixed(2);
+                  const err = solve.errors[i];
                   return (
                     <tr key={i} className={i===activeIdx?"selected":""} onClick={()=>setActiveIdx(i)}>
                       <td className="mono">{i+1}</td>
                       <td>{p.label}</td>
-                      <td className="mono muted">{Math.round(p.img.x*1280)}, {Math.round(p.img.y*720)}</td>
+                      <td className="mono muted">{p.img.x.toFixed(4)}, {p.img.y.toFixed(4)}</td>
                       <td className="mono muted">{p.field.x.toFixed(2)}, {p.field.y.toFixed(2)}</td>
                       <td>
-                        <span className="mono" style={{ color: +err < 1 ? "var(--ok)" : +err < 2 ? "var(--warn)" : "var(--err)" }}>
-                          {err} px
+                        <span className="mono" style={{ color: err == null ? "var(--text-3)" : err < 0.01 ? "var(--ok)" : err < 0.03 ? "var(--warn)" : "var(--err)" }}>
+                          {err != null ? `${(err * 100).toFixed(2)}%` : "—"}
                         </span>
                       </td>
-                      <td><button className="icon-btn"><Icon name="trash" size={11}/></button></td>
+                      <td><button className="icon-btn" onClick={(e)=>{ e.stopPropagation(); setPoints(prev => prev.filter((_, idx) => idx !== i)); }}><Icon name="trash" size={11}/></button></td>
                     </tr>
                   );
                 })}
@@ -4889,11 +5365,24 @@ function CalibrationEditorView({ id, navigate }) {
   );
 }
 
-function SnapshotCanvas({ points, activeIdx, onPick }) {
+function svgPointFromEvent(svg, event) {
+  const pt = svg.createSVGPoint();
+  pt.x = event.clientX;
+  pt.y = event.clientY;
+  return pt.matrixTransform(svg.getScreenCTM().inverse());
+}
+
+function SnapshotCanvas({ src, points, pending, activeIdx, onPick, onSelect, onDelete, onTime }) {
+  const videoRef = React.useRef(null);
   return (
     <div style={{ position: "absolute", inset: 0 }}>
       <svg viewBox="0 0 1280 720" preserveAspectRatio="xMidYMid meet"
-           style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }}>
+           onClick={(e)=>{
+             if (e.target.closest("[data-point]")) return;
+             const p = svgPointFromEvent(e.currentTarget, e);
+             onPick({ x: Math.min(1, Math.max(0, p.x / 1280)), y: Math.min(1, Math.max(0, p.y / 720)) });
+           }}
+           style={{ position: "absolute", inset: 0, width: "100%", height: "100%", cursor: "crosshair" }}>
         <defs>
           <radialGradient id="vig2" cx="50%" cy="50%" r="60%">
             <stop offset="0%" stopColor="oklch(0.30 0.04 95)" stopOpacity="1"/>
@@ -4901,18 +5390,27 @@ function SnapshotCanvas({ points, activeIdx, onPick }) {
           </radialGradient>
         </defs>
         <rect width="1280" height="720" fill="url(#vig2)"/>
-        {/* faux field perspective */}
-        <polygon points="100,560 1180,560 980,220 300,220" fill="oklch(0.30 0.04 95)" stroke="oklch(0.78 0.04 95)" strokeOpacity="0.5" strokeWidth="2"/>
-        <polygon points="100,560 320,560 380,220 300,220" fill="var(--red)"  opacity="0.13"/>
-        <polygon points="1180,560 960,560 900,220 980,220" fill="var(--blue)" opacity="0.13"/>
-        <polygon points="640,300 720,330 720,470 640,500 560,470 560,330" fill="oklch(0.34 0.04 95)" stroke="oklch(0.78 0.04 95)" strokeOpacity="0.5"/>
-        <line x1="640" y1="220" x2="640" y2="560" stroke="oklch(0.78 0.04 95)" strokeOpacity="0.4" strokeDasharray="6 6"/>
-        <line x1="380" y1="220" x2="320" y2="560" stroke="var(--red)"  strokeOpacity="0.55" strokeWidth="1.5"/>
-        <line x1="900" y1="220" x2="960" y2="560" stroke="var(--blue)" strokeOpacity="0.55" strokeWidth="1.5"/>
+        {src ? (
+          <foreignObject x="0" y="0" width="1280" height="720">
+            <video
+              ref={videoRef}
+              src={src}
+              controls
+              onTimeUpdate={(e)=>onTime(e.currentTarget.currentTime)}
+              style={{ width: "100%", height: "100%", objectFit: "contain", background: "#000" }}
+            />
+          </foreignObject>
+        ) : (
+          <g>
+            <rect x="0" y="0" width="1280" height="720" fill="oklch(0.12 0.01 240)"/>
+            <text x="640" y="348" textAnchor="middle" fontFamily="Geist, system-ui" fontSize="24" fill="white" opacity="0.86">Choose a video to calibrate</text>
+            <text x="640" y="384" textAnchor="middle" fontFamily="Geist Mono, monospace" fontSize="14" fill="white" opacity="0.48">saved point pairs still load without the source video</text>
+          </g>
+        )}
 
         {/* points */}
         {points.map((p, i) => (
-          <g key={i} onClick={()=>onPick(i)}>
+          <g key={i} data-point="true" onClick={(e)=>{ e.stopPropagation(); e.shiftKey ? onDelete(i) : onSelect(i); }}>
             <line x1={p.img.x*1280-10} y1={p.img.y*720} x2={p.img.x*1280+10} y2={p.img.y*720} stroke="var(--accent)" strokeWidth="1" opacity="0.6"/>
             <line x1={p.img.x*1280} y1={p.img.y*720-10} x2={p.img.x*1280} y2={p.img.y*720+10} stroke="var(--accent)" strokeWidth="1" opacity="0.6"/>
             <circle cx={p.img.x*1280} cy={p.img.y*720} r={i===activeIdx?14:12}
@@ -4924,6 +5422,13 @@ function SnapshotCanvas({ points, activeIdx, onPick }) {
           </g>
         ))}
 
+        {pending && (
+          <g>
+            <circle cx={pending.x*1280} cy={pending.y*720} r="13" fill="none" stroke="var(--ok)" strokeWidth="2" strokeDasharray="4 4"/>
+            <text x={pending.x*1280} y={pending.y*720-18} textAnchor="middle" fontFamily="Geist Mono" fontSize="11" fill="white">next</text>
+          </g>
+        )}
+
         {/* corner crosshairs at edges (visual cue) */}
         <g stroke="var(--accent)" strokeWidth="1" opacity="0.4">
           <path d="M40 40 h20 M40 40 v20"/>
@@ -4934,9 +5439,50 @@ function SnapshotCanvas({ points, activeIdx, onPick }) {
       </svg>
       {/* hud */}
       <div style={{ position: "absolute", top: 10, left: 10, background: "rgba(0,0,0,0.55)", padding: "4px 8px", borderRadius: 4, fontFamily: "Geist Mono", fontSize: 11, color: "white" }}>
-        1280 × 720 · t = 0:02.0
+        normalized image space
       </div>
     </div>
+  );
+}
+
+function FieldPickSurface({ points, pending, activeIdx, projected, preview, onPick, onSelect, onDelete }) {
+  return (
+    <FieldSchematic showLabels={true}>
+      <rect
+        x={FIELD_BOUNDS.x0}
+        y={FIELD_BOUNDS.y0}
+        width={FIELD_BOUNDS.x1 - FIELD_BOUNDS.x0}
+        height={FIELD_BOUNDS.y1 - FIELD_BOUNDS.y0}
+        fill="transparent"
+        style={{ cursor: "crosshair" }}
+        onClick={(e) => {
+          const p = svgPointFromEvent(e.currentTarget.ownerSVGElement, e);
+          onPick(fieldNormFromSvg(p.x, p.y));
+        }}
+      />
+      {points.map((p, i) => {
+        const c = fcoord(p.field.x, p.field.y);
+        const proj = projected[i] ? fcoord(projected[i].x, projected[i].y) : null;
+        return (
+          <g key={i}>
+            {preview && proj && <line x1={c.cx} y1={c.cy} x2={proj.cx} y2={proj.cy} stroke="var(--warn)" strokeWidth="8" strokeOpacity="0.6"/>}
+            {preview && proj && <circle cx={proj.cx} cy={proj.cy} r={38} fill="var(--ok)" fillOpacity="0.7"/>}
+            <g onClick={(e)=>{ e.stopPropagation(); e.shiftKey ? onDelete(i) : onSelect(i); }} style={{ cursor: "pointer" }}>
+              <circle cx={c.cx} cy={c.cy} r={80}
+                      fill="oklch(0.5 0 0 / 0.2)"
+                      stroke={i===activeIdx?"var(--accent)":"var(--warn)"}
+                      strokeWidth={i===activeIdx?14:9}/>
+              <text x={c.cx} y={c.cy+22} textAnchor="middle"
+                    fontFamily="Geist Mono" fontSize="62" fontWeight="600" fill="white">{i+1}</text>
+            </g>
+          </g>
+        );
+      })}
+      {pending && (() => {
+        const c = fcoord(pending.x, pending.y);
+        return <circle cx={c.cx} cy={c.cy} r={70} fill="none" stroke="var(--ok)" strokeWidth="10" strokeDasharray="22 16"/>;
+      })()}
+    </FieldSchematic>
   );
 }
 
@@ -4970,22 +5516,37 @@ function SettingsView() {
     lastSync: null,
   });
 
+  const normalizeStorageRows = (storage) => {
+    if (Array.isArray(storage)) return storage;
+    return Object.entries(storage || {}).map(([key, row]) => ({ key, ...row }));
+  };
+
+  const applySettings = (data) => {
+    setTbaState((prev) => ({
+      ...prev,
+      configured: !!(data.tba?.tba_key_configured || data.tba?.auth_key),
+      lastTest: data.tba?.last_test || null,
+      lastSync: data.tba?.last_sync || null,
+    }));
+    setTbaOptions((prev) => ({ ...prev, ...(data.tba?.options || {}) }));
+    setInferenceDefaults((prev) => ({ ...prev, ...(data.inference || data.inference_defaults || {}) }));
+    setStorageRows(normalizeStorageRows(data.storage));
+    setModelInfo((prev) => ({ ...prev, ...(data.model || {}) }));
+  };
+
+  const reloadSettings = async () => {
+    const res = await fetch("/api/settings");
+    if (!res.ok) throw new Error(`settings ${res.status}`);
+    const data = await res.json();
+    applySettings(data);
+    return data;
+  };
+
   React.useEffect(() => {
     let cancelled = false;
-    fetch("/api/settings")
-      .then((res) => res.ok ? res.json() : Promise.reject(new Error(`settings ${res.status}`)))
+    reloadSettings()
       .then((data) => {
         if (cancelled) return;
-        setTbaState((prev) => ({
-          ...prev,
-          configured: !!data.tba?.tba_key_configured,
-          lastTest: data.tba?.last_test || null,
-          lastSync: data.tba?.last_sync || null,
-        }));
-        setTbaOptions((prev) => ({ ...prev, ...(data.tba?.options || {}) }));
-        setInferenceDefaults((prev) => ({ ...prev, ...(data.inference_defaults || {}) }));
-        setStorageRows(data.storage || []);
-        setModelInfo((prev) => ({ ...prev, ...(data.model || {}) }));
       })
       .catch((error) => toast.error("Could not load settings", { description: String(error.message || error) }));
     return () => {
@@ -5067,13 +5628,10 @@ function SettingsView() {
       const res = await fetch("/api/settings", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ tba: tbaOptions, inference_defaults: inferenceDefaults }),
+        body: JSON.stringify({ tba: tbaOptions, inference: inferenceDefaults }),
       });
       if (!res.ok) throw new Error(`settings ${res.status}`);
-      const data = await res.json();
-      setTbaOptions((prev) => ({ ...prev, ...(data.tba?.options || {}) }));
-      setInferenceDefaults((prev) => ({ ...prev, ...(data.inference_defaults || {}) }));
-      setStorageRows(data.storage || []);
+      await reloadSettings();
       toast.success("Settings saved");
     } catch (error) {
       toast.error("Could not save settings", { description: String(error.message || error) });
@@ -5087,8 +5645,7 @@ function SettingsView() {
       const action = row.mode === "open" ? "open" : "clean";
       const res = await fetch(`/api/storage/${row.key}/${action}`, { method: "POST" });
       if (!res.ok) throw new Error(`${action} ${res.status}`);
-      const data = await res.json();
-      if (data.storage) setStorageRows(data.storage);
+      await reloadSettings();
       toast.success(row.mode === "open" ? "Opened folder" : "Storage cleaned", { description: row.label });
     } catch (error) {
       toast.error("Storage action failed", { description: String(error.message || error) });
@@ -5171,13 +5728,14 @@ function SettingsView() {
             <div className="hd">Model</div>
             <div style={{ padding: 14, display: "grid", gap: 12 }}>
               <label className="field">
-                <span className="l">MODEL_PATH</span>
-                <input className="input" value={modelInfo.model_path} readOnly/>
+                <span className="l">Roboflow model</span>
+                <input className="input" value={`${modelInfo.roboflow_workspace || "zawatx"}/${modelInfo.roboflow_model_id || "vigil-dataset-26s5n/2"}`} readOnly/>
               </label>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
                 <label className="field">
                   <span className="l">Default model</span>
                   <select className="input">
+                    <option>roboflow-local</option>
                     <option>yolo11m</option>
                   </select>
                 </label>
@@ -5190,8 +5748,8 @@ function SettingsView() {
                 </label>
               </div>
               <div className="row" style={{ gap: 14 }}>
-                <Pill kind={modelInfo.model_exists ? "ok" : "gray"}>{modelInfo.model_exists ? "model found" : "model missing"}</Pill>
-                <span className="muted mono">{modelInfo.model_path}</span>
+                <Pill kind="ok">local video pipeline</Pill>
+                <span className="muted mono">{modelInfo.roboflow_workspace || "zawatx"}/{modelInfo.roboflow_model_id || "vigil-dataset-26s5n/2"}</span>
               </div>
             </div>
           </div>
@@ -5362,6 +5920,7 @@ function applyBackendSnapshot(snapshot) {
   const events = snapshot.events || [];
   const teams = snapshot.teams || [];
   const matches = snapshot.matches || [];
+  const matchAlliances = snapshot.match_alliances || [];
   const jobs = snapshot.jobs || [];
   const calibrations = snapshot.calibrations || [];
   const watchBots = snapshot.watch_bots || [];
@@ -5406,6 +5965,13 @@ function applyBackendSnapshot(snapshot) {
   }));
 
   const levelOrder = { qm: 10, ef: 20, qf: 30, sf: 40, f: 50 };
+  const alliancesByMatch = {};
+  for (const row of matchAlliances) {
+    const key = row.match_key;
+    if (!key) continue;
+    if (!alliancesByMatch[key]) alliancesByMatch[key] = [];
+    alliancesByMatch[key].push(row);
+  }
   const formatUnixTime = (value) => {
     if (!value) return "—";
     const n = Number(value);
@@ -5432,11 +5998,12 @@ function applyBackendSnapshot(snapshot) {
       || Number(a.match_number || 0) - Number(b.match_number || 0)
     ))
     .map((match) => {
-    const red = (match.alliances || [])
+    const alliances = match.alliances || alliancesByMatch[match.match_key] || [];
+    const red = alliances
       .filter((row) => row.alliance === "red")
       .sort((a, b) => a.station - b.station)
       .map((row) => Number(String(row.team_key).replace(/^frc/, "")));
-    const blue = (match.alliances || [])
+    const blue = alliances
       .filter((row) => row.alliance === "blue")
       .sort((a, b) => a.station - b.station)
       .map((row) => Number(String(row.team_key).replace(/^frc/, "")));
@@ -5468,6 +6035,7 @@ function applyBackendSnapshot(snapshot) {
     const source = job.source_type || job.source || "remote";
     const params = job.params || {};
     const calibrationId = job.calibration_id || params.calibration_id || null;
+    const progressStats = normalizeJobProgress({ ...job, params });
     return {
       id,
       filename: job.source_ref || job.source_url || job.upload_path || id,
@@ -5478,29 +6046,18 @@ function applyBackendSnapshot(snapshot) {
       calibration_id: calibrationId,
       model: job.model_id || "yolo11m",
       status: normalizeJobStatus(job.status),
-      progress: Number(job.progress || 0),
+      progress: progressStats.progress,
       started: job.started_at || job.created_at || null,
-      duration_in: 0,
-      duration_done: 0,
-      fps: 0,
+      duration_in: progressStats.duration_in,
+      duration_done: progressStats.duration_done,
+      fps: progressStats.fps,
+      frames_processed: progressStats.frames_processed,
       error: job.error,
       params,
     };
   });
 
-  CALIBRATIONS = calibrations.map((cal) => ({
-    id: cal.calibration_id,
-    venue: cal.event_key || "Unassigned event",
-    camera: cal.camera_label,
-    event_id: cal.event_key,
-    points: cal.image_points?.length || 0,
-    rms: cal.rms_error,
-    created: cal.created_at || "local",
-    snapshot: "backend",
-    verified: !!cal.verified,
-    used_by: 0,
-    draft: false,
-  }));
+  CALIBRATIONS = calibrations.map(normalizeBackendCalibration).filter(Boolean);
 
   WATCHBOTS = watchBots.map((bot) => ({
     id: bot.watch_bot_id,
