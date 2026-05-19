@@ -11,6 +11,8 @@ lerna-debug.log*
 
 node_modules
 .venv
+.venv*/
+.env
 dist
 dist-ssr
 data
