@@ -445,12 +445,39 @@ body {
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   vertical-align: middle;
 }
+.home-jobs-table,
+.jobs-table {
+  table-layout: fixed;
+  width: 100%;
+}
+.home-jobs-table th:nth-child(1) { width: auto; }
+.home-jobs-table th:nth-child(2) { width: 110px; }
+.home-jobs-table th:nth-child(3) { width: 110px; }
+.jobs-table th:nth-child(1) { width: 80px; }
+.jobs-table th:nth-child(3) { width: 80px; }
+.jobs-table th:nth-child(4) { width: 110px; }
+.jobs-table th:nth-child(5) { width: 170px; }
+.jobs-table th:nth-child(6) { width: 80px; }
+.jobs-table th:nth-child(7) { width: 120px; }
+.jobs-table th:nth-child(8) { width: 120px; }
+.jobs-table th:nth-child(9) { width: 40px; }
 .tbl tbody tr { cursor: pointer; }
 .tbl tbody tr:hover td { background: var(--hover); }
 .tbl tbody tr.selected td { background: var(--selected); }
 .tbl tbody tr.selected td:first-child { box-shadow: 2px 0 0 var(--accent) inset; }
 .tbl .num, .tbl .tnum { font-family: "Geist Mono", monospace; }
 .tbl .muted { color: var(--text-3); }
+.job-source-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  width: 100%;
+}
+.job-source-path {
+  flex: 1;
+  min-width: 0;
+}
 .home-wide-table {
   table-layout: fixed;
   font-size: 12px;
@@ -785,6 +812,7 @@ input[type="range"]::-moz-range-thumb { width: 12px; height: 12px; background: v
 .row { display: flex; align-items: center; gap: var(--gap); }
 .col { display: flex; flex-direction: column; gap: var(--gap); }
 .spacer { flex: 1; }
+.truncate { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .muted { color: var(--text-3); }
 .faint { color: var(--text-4); }
 .right { margin-left: auto; }
@@ -825,6 +853,24 @@ input[type="range"]::-moz-range-thumb { width: 12px; height: 12px; background: v
     inset 0 -1px 0 oklch(0 0 0 / 0.22);
   cursor: default;
   user-select: none;
+}
+.match-time-system.player-time-system {
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.player-time-system .match-time-top,
+.player-time-system .match-subline {
+  display: none;
+}
+.player-time-system .match-controls {
+  background: transparent;
+  border-color: var(--border);
+  box-shadow: none;
 }
 .match-time-top {
   display: grid;
