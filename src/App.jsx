@@ -5419,12 +5419,14 @@ function StrategyTeamCard({ entry, team, candidates, selection, loading, onSelec
         onChange={value => onTransform(entry.id, value)}
         items={STRATEGY_TRANSFORMS.map(t => ({ id: t.id, label: t.short }))}
       />
-      <div className="strategy-card-foot">
-        <span className="muted truncate">{selectedCandidate?.detail || "Select one 20s path"}</span>
-        {selection?.candidateId && (
-          <button className="btn sm ghost" onClick={() => onClear(entry.id)}><Icon name="x" size={10}/> Clear</button>
-        )}
-      </div>
+      {(selectedCandidate?.detail || selection?.candidateId) && (
+        <div className="strategy-card-foot">
+          <span className="muted truncate">{selectedCandidate?.detail || "Auto path selected"}</span>
+          {selection?.candidateId && (
+            <button className="btn sm ghost" onClick={() => onClear(entry.id)}><Icon name="x" size={10}/> Clear</button>
+          )}
+        </div>
+      )}
     </div>
   );
 }
