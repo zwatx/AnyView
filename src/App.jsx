@@ -2061,6 +2061,9 @@ function MatchDetailView({ id, navigate }) {
             </button>
             <button className="btn"><Icon name="download" size={12}/> Annotated MP4</button>
           </>}
+          <button className="btn primary" onClick={()=>navigate({view:"strategy", id: m.id})}>
+            <Icon name="flag" size={12}/> Strategy
+          </button>
           {!m.tracked && m.played && (
             <button className="btn primary" onClick={()=>navigate({view:"jobs", new: true, match: m.id})}>
               <Icon name="plus" size={12}/> Run tracking
@@ -3577,6 +3580,33 @@ function normalizeProjectedFieldPoint(det, edgeMargin = 0.003) {
   };
 }
 
+function isEdgeProjectedFieldPoint(det, edgeMargin = 0.003) {
+  const x = Number(det?.field_x);
+  const y = Number(det?.field_y);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return true;
+  return x <= edgeMargin || x >= 1 - edgeMargin || y <= edgeMargin || y >= 1 - edgeMargin;
+}
+
+function rebuildProjectedFieldFrames(frames, calibration, vw = 1280, vh = 720) {
+  const homography = calibration?.homography || calibration?.matrix || calibration;
+  if (!frames?.length || !homography) return frames || [];
+  return frames.map(frame => ({
+    ...frame,
+    detections: (frame.detections || []).map(det => {
+      if (!det?.bbox || !isEdgeProjectedFieldPoint(det)) return det;
+      const projected = projectBoxAnchorToField(det, homography, vw, vh);
+      if (!projected) return det;
+      return {
+        ...det,
+        field_x: projected.field_x,
+        field_y: projected.field_y,
+        _strategyReprojected: true,
+        _fieldAnchor: projected.anchor,
+      };
+    }),
+  }));
+}
+
 function fieldDistance(a, b) {
   if (a?.field_x == null || a?.field_y == null || b?.field_x == null || b?.field_y == null) return Infinity;
   return Math.hypot(Number(a.field_x) - Number(b.field_x), Number(a.field_y) - Number(b.field_y));
@@ -3951,9 +3981,13 @@ function PlayerView({ id, route, navigate }) {
   const vw = detData?.video_width || 1280;
   const vh = detData?.video_height || 720;
   const sectionOfInterest = calibrationDetails?.section_of_interest || null;
+  const projectedFrames = React.useMemo(
+    () => detData ? rebuildProjectedFieldFrames(detData.frames, calibrationDetails, vw, vh) : [],
+    [detData, calibrationDetails, vw, vh],
+  );
   const trackedFrames = React.useMemo(
-    () => detData ? buildMotionTrackedFrames(detData.frames, vw, vh, [], sectionOfInterest) : [],
-    [detData, vw, vh, sectionOfInterest],
+    () => projectedFrames.length ? buildMotionTrackedFrames(projectedFrames, vw, vh, [], sectionOfInterest) : [],
+    [projectedFrames, vw, vh, sectionOfInterest],
   );
   const trackAssignments = React.useMemo(() => {
     const byId = new Map();
@@ -4854,11 +4888,15 @@ function TrackingView({ id, navigate }) {
     try { return JSON.parse(localStorage.getItem(zoneStorageKey)) || []; }
     catch { return []; }
   });
+  const projectedFrames = React.useMemo(
+    () => trackingDetData ? rebuildProjectedFieldFrames(trackingDetData.frames, calibrationDetails, vw, vh) : [],
+    [trackingDetData, calibrationDetails, vw, vh]
+  );
   const persistentFrames = React.useMemo(
-    () => trackingDetData
-      ? buildMotionTrackedFrames(trackingDetData.frames, vw, vh, ignoreZones, sectionOfInterest)
+    () => projectedFrames.length
+      ? buildMotionTrackedFrames(projectedFrames, vw, vh, ignoreZones, sectionOfInterest)
       : [],
-    [trackingDetData, vw, vh, ignoreZones, sectionOfInterest]
+    [projectedFrames, vw, vh, ignoreZones, sectionOfInterest]
   );
   const trackAssignments = React.useMemo(() => {
     const byId = new Map();
@@ -5122,6 +5160,598 @@ function TrackingView({ id, navigate }) {
 window.TrackingView = TrackingView;
 
 
+// ===== view-strategy.jsx =====
+// Match auto planner. V1 is intentionally frontend-only: selections reset on reload.
+
+const STRATEGY_AUTO_DURATION = 20;
+const STRATEGY_MERGE_AVG_THRESHOLD = 0.04;
+const STRATEGY_MERGE_MAX_THRESHOLD = 0.10;
+const STRATEGY_COLLISION_THRESHOLD = 0.055;
+const STRATEGY_SAMPLE_TIMES = Array.from({ length: 21 }, (_, i) => i);
+const STRATEGY_TRANSFORMS = [
+  { id: "original", label: "Original", short: "O" },
+  { id: "mirror-x", label: "Horizontal", short: "H" },
+  { id: "mirror-y", label: "Vertical", short: "V" },
+  { id: "mirror-both", label: "Both", short: "B" },
+];
+
+function normalizeStrategyCoord(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  return Math.max(0, Math.min(1, n));
+}
+
+function transformStrategyPoint(point, transform = "original") {
+  const x = normalizeStrategyCoord(point?.x);
+  const y = normalizeStrategyCoord(point?.y);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  return {
+    ...point,
+    x: transform === "mirror-y" || transform === "mirror-both" ? 1 - x : x,
+    y: transform === "mirror-x" || transform === "mirror-both" ? 1 - y : y,
+  };
+}
+
+function interpolateStrategyPath(path, t, transform = "original") {
+  if (!path?.length) return null;
+  const sorted = path;
+  const clamped = Math.max(0, Math.min(STRATEGY_AUTO_DURATION, t));
+  if (clamped <= sorted[0].t) return transformStrategyPoint(sorted[0], transform);
+  const last = sorted[sorted.length - 1];
+  if (clamped >= last.t) return transformStrategyPoint(last, transform);
+  let lo = 0;
+  let hi = sorted.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (sorted[mid].t <= clamped) lo = mid; else hi = mid - 1;
+  }
+  const a = sorted[lo];
+  const b = sorted[Math.min(sorted.length - 1, lo + 1)] || a;
+  const span = Math.max(1e-6, b.t - a.t);
+  const alpha = Math.min(1, Math.max(0, (clamped - a.t) / span));
+  return transformStrategyPoint({
+    t: clamped,
+    x: lerp(a.x, b.x, alpha),
+    y: lerp(a.y, b.y, alpha),
+    confidence: lerp(a.confidence ?? 0, b.confidence ?? a.confidence ?? 0, alpha),
+  }, transform);
+}
+
+function transformedStrategyPath(path, transform = "original") {
+  return (path || []).map(point => transformStrategyPoint(point, transform)).filter(Boolean);
+}
+
+function compareStrategyPaths(aPath, bPath, transform = "original") {
+  let total = 0;
+  let max = 0;
+  let count = 0;
+  for (const t of STRATEGY_SAMPLE_TIMES) {
+    const a = interpolateStrategyPath(aPath, t, "original");
+    const b = interpolateStrategyPath(bPath, t, transform);
+    if (!a || !b) continue;
+    const dist = Math.hypot(a.x - b.x, a.y - b.y);
+    total += dist;
+    max = Math.max(max, dist);
+    count += 1;
+  }
+  return { avg: count ? total / count : Infinity, max: count ? max : Infinity };
+}
+
+function bestStrategyPathMatch(aPath, bPath) {
+  return STRATEGY_TRANSFORMS.reduce((best, transform) => {
+    const score = compareStrategyPaths(aPath, bPath, transform.id);
+    return score.avg < best.avg ? { ...score, transform: transform.id } : best;
+  }, { avg: Infinity, max: Infinity, transform: "original" });
+}
+
+function mergeStrategyAutoCandidates(rawCandidates) {
+  const groups = [];
+  for (const candidate of rawCandidates.filter(c => c.path?.length >= 2)) {
+    let target = null;
+    let match = null;
+    for (const group of groups) {
+      const result = bestStrategyPathMatch(group.path, candidate.path);
+      if (result.avg <= STRATEGY_MERGE_AVG_THRESHOLD && result.max <= STRATEGY_MERGE_MAX_THRESHOLD) {
+        target = group;
+        match = result;
+        break;
+      }
+    }
+    if (!target) {
+      groups.push({
+        ...candidate,
+        id: `auto_${candidate.team}_${groups.length + 1}`,
+        sources: [{ ...candidate, mergeTransform: "original" }],
+        mergeTransforms: new Set(["original"]),
+      });
+    } else {
+      target.sources.push({ ...candidate, mergeTransform: match.transform });
+      target.mergeTransforms.add(match.transform);
+      if ((candidate.confidenceAvg || 0) > (target.confidenceAvg || 0)) {
+        target.path = candidate.path;
+        target.sourceLabel = candidate.sourceLabel;
+        target.confidenceAvg = candidate.confidenceAvg;
+      }
+    }
+  }
+  return groups.map(group => {
+    const mirrored = [...group.mergeTransforms].some(id => id !== "original");
+    const runs = group.sources.length;
+    return {
+      ...group,
+      mergeTransforms: [...group.mergeTransforms],
+      label: runs > 1
+        ? `${runs} runs${mirrored ? " · mirrored variants" : ""}`
+        : group.sourceLabel,
+      detail: runs > 1
+        ? group.sources.map(s => s.sourceLabel).join(" · ")
+        : `${group.samples} samples · avg ${(group.confidenceAvg || 0).toFixed(2)}`,
+    };
+  });
+}
+
+function buildStrategyAutoCandidatesForTeam(teamNum, loadedJobs) {
+  const teamKey = `frc${teamNum}`;
+  const raw = [];
+  for (const loaded of loadedJobs) {
+    const job = loaded.job;
+    const tracks = loaded.tracks || [];
+    const frames = loaded.frames || [];
+    if (!frames.length) continue;
+    if (!tracks.some(track => track.team_key === teamKey && !track.ignored)) continue;
+
+    const trackAssignments = new Map();
+    for (const track of tracks) {
+      if (!track?.track_id || track.ignored) continue;
+      const shortId = String(track.track_id).replace(`${job.id}_`, "");
+      const team = TEAMS.find(t => t.key === track.team_key);
+      trackAssignments.set(shortId, {
+        ...track,
+        shortId,
+        teamNumber: team?.num || (track.team_key ? String(track.team_key).replace(/^frc/, "") : null),
+      });
+    }
+
+    const robot = buildTopDownRobotsFromFrames(
+      frames,
+      STRATEGY_AUTO_DURATION,
+      STRATEGY_AUTO_DURATION,
+      0,
+      trackAssignments
+    ).find(item => String(item.team) === String(teamNum));
+
+    if (robot?.path?.length >= 2) {
+      const points = robot.path
+        .filter(point => Number.isFinite(point.video_ts) && point.video_ts <= STRATEGY_AUTO_DURATION)
+        .map(point => ({
+          t: Number(point.video_ts),
+          x: normalizeStrategyCoord(point.x),
+          y: normalizeStrategyCoord(point.y),
+          confidence: Number(point.conf || 0),
+          jobId: job.id,
+          matchId: job.match,
+        }))
+        .filter(point => Number.isFinite(point.t) && Number.isFinite(point.x) && Number.isFinite(point.y));
+      if (points.length < 2) continue;
+      const match = getMatch(job.match);
+      const confidenceAvg = points.reduce((sum, point) => sum + (point.confidence || 0), 0) / points.length;
+      raw.push({
+        id: `${job.id}_${teamNum}`,
+        team: teamNum,
+        jobId: job.id,
+        matchId: job.match,
+        sourceLabel: `${match?.label || job.match || "Job"} · ${job.id}`,
+        samples: points.length,
+        confidenceAvg,
+        path: points,
+      });
+    }
+  }
+  return mergeStrategyAutoCandidates(raw);
+}
+
+function StrategyAutoPath({ candidate, transform, alliance, active = true }) {
+  const points = transformedStrategyPath(candidate?.path || [], transform);
+  if (!points.length) return null;
+  const coords = points.map(point => {
+    const c = fcoord(point.x, point.y);
+    return `${c.cx},${c.cy}`;
+  }).join(" ");
+  const color = alliance === "red" ? "var(--red)" : alliance === "blue" ? "var(--blue)" : "var(--accent)";
+  return (
+    <g opacity={active ? 0.78 : 0.22}>
+      <polyline
+        points={coords}
+        fill="none"
+        stroke={color}
+        strokeWidth="24"
+        strokeOpacity="0.18"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <polyline
+        points={coords}
+        fill="none"
+        stroke={color}
+        strokeWidth="8"
+        strokeOpacity="0.82"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </g>
+  );
+}
+
+function StrategyTeamCard({ entry, team, candidates, selection, loading, onSelect, onTransform, onVisible, onClear, selected }) {
+  const teamInfo = getTeam(team.num);
+  const selectedCandidate = candidates.find(c => c.id === selection?.candidateId);
+  return (
+    <div className={`strategy-team-card ${selected ? "selected" : ""}`}>
+      <div className="strategy-team-head">
+        <span className={`strategy-alliance-mark ${team.alliance}`}/>
+        <div className="truncate">
+          <div className="row" style={{ gap: 6 }}>
+            <span className="mono strong">{team.num}</span>
+            <span className="muted truncate">{teamInfo?.name || "Team"}</span>
+          </div>
+          <div className="muted mono" style={{ fontSize: 10.5 }}>{team.alliance.toUpperCase()} {team.station}</div>
+        </div>
+        <button className="btn sm ghost" title={selection?.visible === false ? "Show auto" : "Hide auto"} onClick={() => onVisible(entry.id)}>
+          <Icon name={selection?.visible === false ? "eyeoff" : "eye"} size={11}/>
+        </button>
+      </div>
+      <label className="field">
+        <span className="l">Auto</span>
+        <select
+          className="input"
+          value={selection?.candidateId || ""}
+          disabled={loading || candidates.length === 0}
+          onChange={e => onSelect(entry.id, e.target.value)}
+        >
+          <option value="">{loading ? "Loading autos..." : candidates.length ? "Choose auto" : "No assigned autos"}</option>
+          {candidates.map(candidate => (
+            <option key={candidate.id} value={candidate.id}>{candidate.label}</option>
+          ))}
+        </select>
+      </label>
+      <Segmented
+        value={selection?.transform || "original"}
+        onChange={value => onTransform(entry.id, value)}
+        items={STRATEGY_TRANSFORMS.map(t => ({ id: t.id, label: t.short }))}
+      />
+      <div className="strategy-card-foot">
+        <span className="muted truncate">{selectedCandidate?.detail || "Select one 20s path"}</span>
+        {selection?.candidateId && (
+          <button className="btn sm ghost" onClick={() => onClear(entry.id)}><Icon name="x" size={10}/> Clear</button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function buildStrategyTeams(match) {
+  if (!match) return [];
+  return [
+    ...match.red.map((num, index) => ({ id: `red-${index + 1}`, num, alliance: "red", station: index + 1 })),
+    ...match.blue.map((num, index) => ({ id: `blue-${index + 1}`, num, alliance: "blue", station: index + 1 })),
+  ];
+}
+
+function computeStrategyPositions(teams, candidatesByTeam, selections, t) {
+  return teams.map(team => {
+    const selection = selections[team.id];
+    if (!selection?.candidateId || selection.visible === false) return null;
+    const candidate = (candidatesByTeam[team.num] || []).find(item => item.id === selection.candidateId);
+    const point = interpolateStrategyPath(candidate?.path || [], t, selection.transform || "original");
+    if (!candidate || !point) return null;
+    return { team, candidate, selection, point };
+  }).filter(Boolean);
+}
+
+function computeStrategyCollisionReport(teams, candidatesByTeam, selections, t) {
+  const current = computeStrategyPositions(teams, candidatesByTeam, selections, t);
+  const currentPairs = [];
+  for (let i = 0; i < current.length; i += 1) {
+    for (let j = i + 1; j < current.length; j += 1) {
+      const a = current[i];
+      const b = current[j];
+      const distance = Math.hypot(a.point.x - b.point.x, a.point.y - b.point.y);
+      if (distance <= STRATEGY_COLLISION_THRESHOLD) {
+        currentPairs.push({ a, b, distance, t });
+      }
+    }
+  }
+
+  let closest = null;
+  for (let sample = 0; sample <= STRATEGY_AUTO_DURATION * 2; sample += 1) {
+    const sampleT = sample / 2;
+    const positions = computeStrategyPositions(teams, candidatesByTeam, selections, sampleT);
+    for (let i = 0; i < positions.length; i += 1) {
+      for (let j = i + 1; j < positions.length; j += 1) {
+        const a = positions[i];
+        const b = positions[j];
+        const distance = Math.hypot(a.point.x - b.point.x, a.point.y - b.point.y);
+        if (!closest || distance < closest.distance) closest = { a, b, distance, t: sampleT };
+      }
+    }
+  }
+  return { currentPairs, closest };
+}
+
+function StrategyView({ id, navigate, dataVersion = 0 }) {
+  const [matchId, setMatchId] = React.useState(id || MATCHES[0]?.id || "");
+  const [loadedJobs, setLoadedJobs] = React.useState([]);
+  const [loadState, setLoadState] = React.useState("idle");
+  const [selections, setSelections] = React.useState({});
+  const [t, setT] = React.useState(0);
+  const [playing, setPlaying] = React.useState(false);
+  const completedJobSignature = React.useMemo(() => (
+    JOBS
+      .filter(job => job.status === "complete")
+      .map(job => `${job.id}:${job.match || ""}:${job.calibration_id || job.calibration || ""}`)
+      .sort()
+      .join("|")
+  ), [dataVersion]);
+
+  React.useEffect(() => {
+    if (id && id !== matchId && getMatch(id)) setMatchId(id);
+  }, [id, matchId]);
+
+  const match = getMatch(matchId) || MATCHES[0];
+  const teams = React.useMemo(() => buildStrategyTeams(match), [match]);
+
+  React.useEffect(() => {
+    setSelections({});
+    setT(0);
+    setPlaying(false);
+  }, [match?.id]);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    const jobs = JOBS.filter(job => job.status === "complete");
+    if (!jobs.length) {
+      setLoadedJobs(prev => prev.length ? prev : []);
+      setLoadState("ready");
+      return undefined;
+    }
+    setLoadState(prev => prev === "ready" ? "refreshing" : "loading");
+    Promise.all(jobs.map(job => Promise.all([
+      fetch(`/api/jobs/${encodeURIComponent(job.id)}/tracks`).then(r => r.ok ? r.json() : { tracks: [] }).catch(() => ({ tracks: [] })),
+      fetch(`/api/jobs/${encodeURIComponent(job.id)}/detections`).then(r => r.ok ? r.json() : null).catch(() => null),
+      (job.calibration_id && job.calibration_id !== "none"
+        ? fetch(`/api/calibrations/${encodeURIComponent(job.calibration_id)}`).then(r => r.ok ? r.json() : null).catch(() => null)
+        : Promise.resolve(null)),
+    ]).then(([tracksData, detections, calibration]) => {
+      const normalizedCalibration = calibration ? normalizeBackendCalibration(calibration) : null;
+      const frames = detections?.frames?.length
+        ? (() => {
+          const vw = detections.video_width || 1280;
+          const vh = detections.video_height || 720;
+          const projectedFrames = rebuildProjectedFieldFrames(detections.frames, normalizedCalibration, vw, vh);
+          return buildMotionTrackedFrames(projectedFrames, vw, vh, [], normalizedCalibration?.section_of_interest || null);
+        })()
+        : [];
+      return { job, tracks: tracksData.tracks || [], detections, calibration: normalizedCalibration, frames };
+    })))
+      .then(results => {
+        if (cancelled) return;
+        setLoadedJobs(results.filter(item => item.frames?.length));
+        setLoadState("ready");
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setLoadedJobs(prev => prev);
+          setLoadState("error");
+        }
+      });
+    return () => { cancelled = true; };
+  }, [completedJobSignature]);
+
+  React.useEffect(() => {
+    if (!playing) return undefined;
+    const iv = window.setInterval(() => setT(value => value >= STRATEGY_AUTO_DURATION ? 0 : Math.min(STRATEGY_AUTO_DURATION, value + 0.1)), 100);
+    return () => window.clearInterval(iv);
+  }, [playing]);
+
+  const candidatesByTeam = React.useMemo(() => {
+    const next = {};
+    for (const team of teams) next[team.num] = buildStrategyAutoCandidatesForTeam(team.num, loadedJobs);
+    return next;
+  }, [teams, loadedJobs]);
+
+  const positions = React.useMemo(() => computeStrategyPositions(teams, candidatesByTeam, selections, t), [teams, candidatesByTeam, selections, t]);
+  const collisionReport = React.useMemo(() => computeStrategyCollisionReport(teams, candidatesByTeam, selections, t), [teams, candidatesByTeam, selections, t]);
+  const selectedCount = positions.length;
+  const event = getEvent(match?.event_id);
+
+  const updateMatch = (value) => {
+    setMatchId(value);
+    navigate({ view: "strategy", id: value });
+  };
+  const selectAuto = (teamId, candidateId) => setSelections(prev => ({
+    ...prev,
+    [teamId]: { ...(prev[teamId] || { transform: "original", visible: true }), candidateId },
+  }));
+  const setTransform = (teamId, transform) => setSelections(prev => ({
+    ...prev,
+    [teamId]: { ...(prev[teamId] || { candidateId: "", visible: true }), transform },
+  }));
+  const toggleVisible = (teamId) => setSelections(prev => ({
+    ...prev,
+    [teamId]: { ...(prev[teamId] || { candidateId: "", transform: "original" }), visible: prev[teamId]?.visible === false },
+  }));
+  const clearTeam = (teamId) => setSelections(prev => ({ ...prev, [teamId]: { candidateId: "", transform: "original", visible: true } }));
+
+  if (!match) return <Empty title="No matches loaded" sub="Sync an event before opening strategy planning."/>;
+
+  return (
+    <>
+      <div className="view-head">
+        <div>
+          <CrumbBar crumbs={[
+            { label: "Matches", onClick: ()=>navigate({ view: "matches" }) },
+            { label: match.label, onClick: ()=>navigate({ view: "match", id: match.id }) },
+            { label: "Strategy" },
+          ]}/>
+          <h1 style={{ marginTop: 4 }}>Strategy · {match.label}</h1>
+          <div className="lede">{event?.code || match.event_id} · choose autos, mirror paths, scrub the first 20 seconds</div>
+        </div>
+        <div className="tail">
+          <select className="input" value={match.id} onChange={e => updateMatch(e.target.value)} style={{ width: 240 }}>
+            {MATCHES.map(item => (
+              <option key={item.id} value={item.id}>{getEvent(item.event_id)?.code || item.event_id} · {item.label}</option>
+            ))}
+          </select>
+          <button className="btn" onClick={() => { setSelections({}); setT(0); }}>
+            <Icon name="reload" size={12}/> Reset
+          </button>
+        </div>
+      </div>
+
+      <div className="strategy-wrap">
+        <div className="strategy-side">
+          <div className="strategy-side-title">
+            <span>Teams</span>
+            <span className="mono muted">{selectedCount}/6 selected</span>
+          </div>
+          {["red", "blue"].map(alliance => (
+            <div key={alliance} className="strategy-alliance-group">
+              <div className={`strategy-group-label ${alliance}`}>{alliance} alliance</div>
+              {teams.filter(team => team.alliance === alliance).map(team => (
+                <StrategyTeamCard
+                  key={team.id}
+                  entry={team}
+                  team={team}
+                  candidates={candidatesByTeam[team.num] || []}
+                  selection={selections[team.id] || { candidateId: "", transform: "original", visible: true }}
+                  loading={loadState === "loading"}
+                  selected={positions.some(item => item.team.id === team.id)}
+                  onSelect={selectAuto}
+                  onTransform={setTransform}
+                  onVisible={toggleVisible}
+                  onClear={clearTeam}
+                />
+              ))}
+            </div>
+          ))}
+        </div>
+
+        <div className="strategy-main">
+          <div className="strategy-field-stage">
+            <FieldSchematic>
+              {teams.map(team => {
+                const selection = selections[team.id];
+                const candidate = (candidatesByTeam[team.num] || []).find(item => item.id === selection?.candidateId);
+                if (!candidate) return null;
+                return (
+                  <StrategyAutoPath
+                    key={`${team.id}-path`}
+                    candidate={candidate}
+                    transform={selection?.transform || "original"}
+                    alliance={team.alliance}
+                    active={selection?.visible !== false}
+                  />
+                );
+              })}
+              {positions.map(item => (
+                <RobotPip
+                  key={item.team.id}
+                  x={item.point.x}
+                  y={item.point.y}
+                  team={item.team.num}
+                  alliance={item.team.alliance}
+                  size={132}
+                  showLabel={true}
+                />
+              ))}
+              {collisionReport.currentPairs.map((pair, index) => {
+                const a = fcoord(pair.a.point.x, pair.a.point.y);
+                const b = fcoord(pair.b.point.x, pair.b.point.y);
+                return (
+                  <g key={index}>
+                    <line x1={a.cx} y1={a.cy} x2={b.cx} y2={b.cy} stroke="var(--warn)" strokeWidth="18" strokeOpacity="0.45" strokeLinecap="round"/>
+                    <circle cx={(a.cx + b.cx) / 2} cy={(a.cy + b.cy) / 2} r="58" fill="none" stroke="var(--warn)" strokeWidth="12" strokeOpacity="0.8"/>
+                  </g>
+                );
+              })}
+            </FieldSchematic>
+          </div>
+          <div className="strategy-transport">
+            <PhaseTimeline
+              t={t}
+              setT={setT}
+              m={match}
+              playing={playing}
+              setPlaying={setPlaying}
+              duration={STRATEGY_AUTO_DURATION}
+              step={1}
+            />
+          </div>
+        </div>
+
+        <div className="strategy-side right">
+          <div className="panel">
+            <div className="hd">
+              Strategy state
+              <span className="tail"><Pill kind={loadState === "loading" ? "info" : loadState === "error" ? "err" : "gray"}>{loadState}</Pill></span>
+            </div>
+            <div className="strategy-summary">
+              <KV label="Selected autos" value={`${selectedCount}/6`}/>
+              <KV label="Time" value={fmtTime(t)}/>
+              <KV label="Collision gate" value={`${(STRATEGY_COLLISION_THRESHOLD * 54).toFixed(1)} ft`}/>
+              <KV label="Candidate jobs" value={loadedJobs.length}/>
+            </div>
+          </div>
+
+          <div className="panel">
+            <div className="hd">Collision check</div>
+            <table className="tbl">
+              <tbody>
+                {collisionReport.currentPairs.length ? collisionReport.currentPairs.map((pair, index) => (
+                  <tr key={index}>
+                    <td><span className="mono">{pair.a.team.num}</span> <span className="muted">x</span> <span className="mono">{pair.b.team.num}</span></td>
+                    <td className="mono" style={{ color: "var(--warn)" }}>{(pair.distance * 54).toFixed(1)} ft</td>
+                  </tr>
+                )) : (
+                  <tr><td className="muted">No current conflicts at {fmtTime(t)}</td><td/></tr>
+                )}
+                {collisionReport.closest && (
+                  <tr>
+                    <td className="muted">Closest overall</td>
+                    <td className="mono">{collisionReport.closest.a.team.num}/{collisionReport.closest.b.team.num} · {(collisionReport.closest.distance * 54).toFixed(1)} ft @ {fmtTime(collisionReport.closest.t)}</td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="panel" style={{ minHeight: 0 }}>
+            <div className="hd">Selected autos</div>
+            <table className="tbl">
+              <tbody>
+                {teams.map(team => {
+                  const selection = selections[team.id];
+                  const candidate = (candidatesByTeam[team.num] || []).find(item => item.id === selection?.candidateId);
+                  return (
+                    <tr key={team.id} style={{ opacity: candidate ? 1 : 0.48 }}>
+                      <td><TeamChip num={team.num} alliance={team.alliance}/></td>
+                      <td className="truncate">{candidate?.label || "Unselected"}</td>
+                      <td className="mono muted">{STRATEGY_TRANSFORMS.find(item => item.id === (selection?.transform || "original"))?.short}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </>
+  );
+}
+
+window.StrategyView = StrategyView;
+
+
 // ===== view-heatmap.jsx =====
 // src/view-heatmap.jsx — Heatmap viewer with 4 modes
 
@@ -5235,7 +5865,8 @@ function HeatmapView({ navigate, route }) {
     const vw = jobDetections.video_width || 1280;
     const vh = jobDetections.video_height || 720;
     const sectionOfInterest = jobCalibration?.section_of_interest || null;
-    return buildMotionTrackedFrames(jobDetections.frames, vw, vh, [], sectionOfInterest);
+    const projectedFrames = rebuildProjectedFieldFrames(jobDetections.frames, jobCalibration, vw, vh);
+    return buildMotionTrackedFrames(projectedFrames, vw, vh, [], sectionOfInterest);
   }, [jobDetections, jobCalibration, routeCalibrationId]);
 
   const jobSubjectStats = React.useMemo(() => {
@@ -6577,6 +7208,7 @@ function routeFromLocation(location) {
     if (kind === "match" && targetId) return { view: "tracking", id: targetId, source: "match" };
     return { view: "tracking", id };
   }
+  if (section === "strategy") return id ? { view: "strategy", id } : { view: "strategy" };
   if (section === "heatmap") {
     return {
       view: "heatmap",
@@ -6617,6 +7249,7 @@ function urlForRoute(route) {
       const kind = route.source === "job" || JOBS.some(job => job.id === route.id) ? "job" : "match";
       return route.id ? `/tracking/${kind}/${enc(route.id)}` : "/tracking";
     }
+    case "strategy": return route.id ? `/strategy/${enc(route.id)}` : "/strategy";
     case "heatmap":
       return appendQuery("/heatmap", {
         mode: route.mode,
@@ -7106,6 +7739,7 @@ function renderView(route, navigate, homeVariant, setHomeVariant, dataVersion = 
     case "job":          return <JobDetailView id={route.id} navigate={navigate} dataVersion={dataVersion}/>;
     case "player":       return <PlayerView id={route.id} route={route} navigate={navigate} dataVersion={dataVersion}/>;
     case "tracking":     return <TrackingView id={route.id} navigate={navigate} dataVersion={dataVersion}/>;
+    case "strategy":     return <StrategyView id={route.id} navigate={navigate} dataVersion={dataVersion}/>;
     case "calibrations": return <CalibrationsView navigate={navigate} dataVersion={dataVersion}/>;
     case "calibration":  return <CalibrationEditorView id={route.id} navigate={navigate} dataVersion={dataVersion}/>;
     case "heatmap":      return <HeatmapView navigate={navigate} route={route} dataVersion={dataVersion}/>;
@@ -7131,6 +7765,7 @@ function Sidebar({ route, navigate }) {
       match: r => r.view === "calibrations" || r.view === "calibration" },
     { id: "player",       icon: "play",      label: "Player",       match: r => r.view === "player" },
     { id: "tracking",     icon: "topdown",   label: "Top-down",     match: r => r.view === "tracking" },
+    { id: "strategy",     icon: "flag",      label: "Strategy",     match: r => r.view === "strategy" },
     { id: "heatmap",      icon: "heatmap",   label: "Heatmap",      match: r => r.view === "heatmap" },
   ];
   const sys = [
