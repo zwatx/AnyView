@@ -1,4 +1,5 @@
 import React from 'react';
+import { BrowserRouter, useLocation, useNavigate } from 'react-router';
 import { Toaster, toast } from 'sonner';
 
 
@@ -2467,12 +2468,21 @@ Object.assign(window, {
 // src/view-jobs.jsx — Jobs list, Upload form, Job processing detail, Watch bots
 
 function JobsView({ navigate, route }) {
-  const [tab, setTab] = React.useState(route.new ? "new" : "active");
+  const initialTab = route.new ? "new" : (route.tab || "active");
+  const [tab, setTab] = React.useState(initialTab);
   const [statusFilter, setStatusFilter] = React.useState("all");
+  React.useEffect(() => {
+    setTab(route.new ? "new" : (route.tab || "active"));
+  }, [route.new, route.tab]);
+  const setJobsTab = (nextTab) => {
+    setTab(nextTab);
+    if (nextTab === "new") navigate({ view: "jobs", new: true, event: route.event, match: route.match });
+    else navigate({ view: "jobs", tab: nextTab === "active" ? undefined : nextTab });
+  };
   const handleStatusFilterChange = (nextStatus) => {
     setStatusFilter(nextStatus);
-    if (nextStatus === "complete" || nextStatus === "failed") setTab("history");
-    if (nextStatus === "processing" || nextStatus === "queued") setTab("active");
+    if (nextStatus === "complete" || nextStatus === "failed") setJobsTab("history");
+    if (nextStatus === "processing" || nextStatus === "queued") setJobsTab("active");
   };
 
   const activeJobs = JOBS.filter(isActiveJob);
@@ -2490,13 +2500,13 @@ function JobsView({ navigate, route }) {
         </div>
         <div className="tail">
           <button className="btn" onClick={requestBackendSnapshotRefresh}><Icon name="reload" size={12}/> Refresh</button>
-          <button className="btn primary" onClick={() => setTab("new")}>
+          <button className="btn primary" onClick={() => setJobsTab("new")}>
             <Icon name="plus" size={12}/> New job
           </button>
         </div>
       </div>
 
-      <Tabs value={tab} onChange={setTab} items={[
+      <Tabs value={tab} onChange={setJobsTab} items={[
         { id: "new", label: "Create job" },
         { id: "active", label: "Active", count: JOBS.filter(isActiveJob).length },
         { id: "history", label: "History", count: JOBS.filter(isHistoricalJob).length },
@@ -5111,11 +5121,11 @@ window.TrackingView = TrackingView;
 // src/view-heatmap.jsx — Heatmap viewer with 4 modes
 
 function HeatmapView({ navigate, route }) {
-  const [mode, setMode] = React.useState(route.job ? "job" : route.team ? "team-event" : route.match ? "team-match" : "team-event");
+  const [mode, setMode] = React.useState(route.mode || (route.job ? "job" : route.team ? "team-event" : route.match ? "team-match" : "team-event"));
   const [team, setTeam] = React.useState(route.team || 254);
-  const [team2, setTeam2] = React.useState(1678);
+  const [team2, setTeam2] = React.useState(route.team2 || 1678);
   const [matchId, setMatchId] = React.useState(route.match || MATCHES.filter(m=>m.tracked)[0]?.id);
-  const [phaseFilter, setPhaseFilter] = React.useState("all"); // all | auto | teleop | endgame
+  const [phaseFilter, setPhaseFilter] = React.useState(route.phase || "all"); // all | auto | teleop | endgame
   const [jobTracks, setJobTracks] = React.useState([]);
   const [jobDetections, setJobDetections] = React.useState(null);
   const [jobCalibration, setJobCalibration] = React.useState(null);
@@ -5123,6 +5133,52 @@ function HeatmapView({ navigate, route }) {
   const [jobState, setJobState] = React.useState("idle");
   const routeJob = route.job ? JOBS.find(j => j.id === route.job) : null;
   const routeCalibrationId = routeJob?.calibration_id || routeJob?.calibration;
+  React.useEffect(() => {
+    setMode(route.mode || (route.job ? "job" : route.team ? "team-event" : route.match ? "team-match" : "team-event"));
+    if (route.team) setTeam(route.team);
+    if (route.team2) setTeam2(route.team2);
+    if (route.match) setMatchId(route.match);
+    setPhaseFilter(route.phase || "all");
+    if (route.subject) setJobSubject(route.subject);
+  }, [route.mode, route.job, route.team, route.team2, route.match, route.phase, route.subject]);
+  const updateHeatmapRoute = React.useCallback((edits) => {
+    const next = {
+      view: "heatmap",
+      mode,
+      team,
+      team2,
+      match: matchId,
+      job: route.job,
+      phase: phaseFilter,
+      subject: jobSubject,
+      ...edits,
+    };
+    navigate(next, { replace: true });
+  }, [mode, team, team2, matchId, route.job, phaseFilter, jobSubject, navigate]);
+  const setModeAndRoute = (value) => {
+    setMode(value);
+    updateHeatmapRoute({ mode: value });
+  };
+  const setTeamAndRoute = (value) => {
+    setTeam(value);
+    updateHeatmapRoute({ team: value });
+  };
+  const setTeam2AndRoute = (value) => {
+    setTeam2(value);
+    updateHeatmapRoute({ team2: value });
+  };
+  const setMatchAndRoute = (value) => {
+    setMatchId(value);
+    updateHeatmapRoute({ match: value });
+  };
+  const setPhaseAndRoute = (value) => {
+    setPhaseFilter(value);
+    updateHeatmapRoute({ phase: value === "all" ? undefined : value });
+  };
+  const setJobSubjectAndRoute = (value) => {
+    setJobSubject(value);
+    updateHeatmapRoute({ subject: value });
+  };
 
   React.useEffect(() => {
     if (!route.job) return undefined;
@@ -5147,13 +5203,13 @@ function HeatmapView({ navigate, route }) {
       setJobCalibration(calibrationData ? normalizeBackendCalibration(calibrationData) : null);
       const assigned = tracks.find(t => t.team_key && !t.ignored);
       const firstTrack = tracks.find(t => !t.ignored) || tracks[0];
-      setJobSubject(assigned?.team_key || (firstTrack?.track_id ? `id:${String(firstTrack.track_id).replace(`${route.job}_`, "")}` : "id:1"));
+      setJobSubject(route.subject || assigned?.team_key || (firstTrack?.track_id ? `id:${String(firstTrack.track_id).replace(`${route.job}_`, "")}` : "id:1"));
       setJobState("ready");
     }).catch(() => {
       if (!cancelled) setJobState("error");
     });
     return () => { cancelled = true; };
-  }, [route.job, routeCalibrationId]);
+  }, [route.job, routeCalibrationId, route.subject]);
 
   // pull points based on mode
   function pathsFor(teamNum, opts = {}) {
@@ -5295,7 +5351,7 @@ function HeatmapView({ navigate, route }) {
 
       {/* Mode strip */}
       <div className="filterbar">
-        <Segmented value={mode} onChange={setMode} items={[
+        <Segmented value={mode} onChange={setModeAndRoute} items={[
           ...(route.job ? [{ id: "job", label: "Job metadata" }] : []),
           { id: "team-event", label: "Single team — full event" },
           { id: "team-match", label: "Single team — one match" },
@@ -5303,7 +5359,7 @@ function HeatmapView({ navigate, route }) {
         ]}/>
         <span style={{ width: 1, height: 16, background: "var(--border)" }}/>
         <span className="muted" style={{ fontSize: 11 }}>PHASE</span>
-        <Segmented value={phaseFilter} onChange={setPhaseFilter} items={[
+        <Segmented value={phaseFilter} onChange={setPhaseAndRoute} items={[
           { id: "all",    label: "All" },
           { id: "auto",   label: "Auto" },
           { id: "teleop", label: "Teleop" },
@@ -5320,14 +5376,14 @@ function HeatmapView({ navigate, route }) {
             <div style={{ padding: 10, display: "flex", flexDirection: "column", gap: 10 }}>
               <label className="field">
                 <span className="l">{mode === "compare" ? "Team A" : "Team"}</span>
-                <select className="input" value={mode === "job" ? jobSubject : team} onChange={e=>mode === "job" ? setJobSubject(e.target.value) : setTeam(+e.target.value)}>
+                <select className="input" value={mode === "job" ? jobSubject : team} onChange={e=>mode === "job" ? setJobSubjectAndRoute(e.target.value) : setTeamAndRoute(+e.target.value)}>
                   {mode === "job" ? jobSubjects.map(s => <option key={s.value} value={s.value}>{s.label}</option>) : TEAMS.map(t => <option key={t.num} value={t.num}>{t.num} — {t.name}</option>)}
                 </select>
               </label>
               {mode === "compare" && (
                 <label className="field">
                   <span className="l">Team B</span>
-                  <select className="input" value={team2} onChange={e=>setTeam2(+e.target.value)}>
+                  <select className="input" value={team2} onChange={e=>setTeam2AndRoute(+e.target.value)}>
                     {TEAMS.map(t => <option key={t.num} value={t.num}>{t.num} — {t.name}</option>)}
                   </select>
                 </label>
@@ -5335,7 +5391,7 @@ function HeatmapView({ navigate, route }) {
               {mode === "team-match" && (
                 <label className="field">
                   <span className="l">Match</span>
-                  <select className="input" value={matchId} onChange={e=>setMatchId(e.target.value)}>
+                  <select className="input" value={matchId} onChange={e=>setMatchAndRoute(e.target.value)}>
                     {MATCHES.filter(m=>m.tracked && (m.red.includes(team)||m.blue.includes(team))).map(m =>
                       <option key={m.id} value={m.id}>{getEvent(m.event_id)?.code} · {m.label}</option>
                     )}
@@ -6477,9 +6533,115 @@ const ACCENT_PALETTES = {
   "#b594ff": { a: "oklch(0.80 0.14 295)", a2: "oklch(0.62 0.14 295)", bg: "oklch(0.30 0.07 295)" }, // violet
 };
 
+function decodePathPart(value) {
+  return value ? decodeURIComponent(value) : value;
+}
+
+function appendQuery(path, params) {
+  const search = new URLSearchParams();
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined && value !== null && value !== "" && value !== false) search.set(key, String(value));
+  });
+  const qs = search.toString();
+  return qs ? `${path}?${qs}` : path;
+}
+
+function routeFromLocation(location) {
+  const parts = location.pathname.split("/").filter(Boolean).map(decodePathPart);
+  const q = new URLSearchParams(location.search);
+  const [section, id, child] = parts;
+  if (!section) return { view: "home" };
+  if (section === "events") return id ? { view: "event", id } : { view: "events" };
+  if (section === "matches") return id ? { view: "match", id } : { view: "matches" };
+  if (section === "teams") return id ? { view: "team", id: Number(id) || id } : { view: "teams" };
+  if (section === "jobs") {
+    if (id === "new") return { view: "jobs", new: true, event: q.get("event") || "", match: q.get("match") || "" };
+    return id ? { view: "job", id } : { view: "jobs", tab: q.get("tab") || undefined };
+  }
+  if (section === "player") {
+    const kind = id;
+    const targetId = child;
+    if (kind === "job" && targetId) return { view: "player", id: targetId, from: { view: "job", id: targetId } };
+    if (kind === "match" && targetId) return { view: "player", id: targetId, from: { view: "match", id: targetId } };
+    return { view: "player", id };
+  }
+  if (section === "tracking") {
+    const kind = id;
+    const targetId = child;
+    if (kind === "job" && targetId) return { view: "tracking", id: targetId, source: "job" };
+    if (kind === "match" && targetId) return { view: "tracking", id: targetId, source: "match" };
+    return { view: "tracking", id };
+  }
+  if (section === "heatmap") {
+    return {
+      view: "heatmap",
+      mode: q.get("mode") || undefined,
+      team: q.get("team") ? Number(q.get("team")) : undefined,
+      team2: q.get("team2") ? Number(q.get("team2")) : undefined,
+      match: q.get("match") || undefined,
+      job: q.get("job") || undefined,
+      phase: q.get("phase") || undefined,
+      subject: q.get("subject") || undefined,
+    };
+  }
+  if (section === "calibrations") return id ? { view: "calibration", id } : { view: "calibrations" };
+  if (section === "settings") return { view: "settings" };
+  return { view: "home" };
+}
+
+function urlForRoute(route) {
+  const enc = (value) => encodeURIComponent(String(value));
+  switch (route.view) {
+    case "home": return "/";
+    case "events": return "/events";
+    case "event": return `/events/${enc(route.id)}`;
+    case "matches": return "/matches";
+    case "match": return `/matches/${enc(route.id)}`;
+    case "teams": return "/teams";
+    case "team": return `/teams/${enc(route.id)}`;
+    case "jobs":
+      return route.new
+        ? appendQuery("/jobs/new", { event: route.event, match: route.match })
+        : appendQuery("/jobs", { tab: route.tab });
+    case "job": return `/jobs/${enc(route.id)}`;
+    case "player": {
+      const kind = route.from?.view === "job" || JOBS.some(job => job.id === route.id) ? "job" : "match";
+      return route.id ? `/player/${kind}/${enc(route.id)}` : "/player";
+    }
+    case "tracking": {
+      const kind = route.source === "job" || JOBS.some(job => job.id === route.id) ? "job" : "match";
+      return route.id ? `/tracking/${kind}/${enc(route.id)}` : "/tracking";
+    }
+    case "heatmap":
+      return appendQuery("/heatmap", {
+        mode: route.mode,
+        team: route.team,
+        team2: route.team2,
+        match: route.match,
+        job: route.job,
+        phase: route.phase,
+        subject: route.subject,
+      });
+    case "calibrations": return "/calibrations";
+    case "calibration": return `/calibrations/${enc(route.id)}`;
+    case "settings": return "/settings";
+    default: return "/";
+  }
+}
+
 function App() {
+  return (
+    <BrowserRouter>
+      <AppShell />
+    </BrowserRouter>
+  );
+}
+
+function AppShell() {
   const [t, setTweak] = useTweaks(TWEAK_DEFAULTS);
-  const [route, setRoute] = React.useState({ view: "home" });
+  const location = useLocation();
+  const routerNavigate = useNavigate();
+  const route = React.useMemo(() => routeFromLocation(location), [location]);
   const [homeVariant, setHomeVariant] = React.useState("split");
   const [cmdOpen, setCmdOpen] = React.useState(false);
   const syncStatus = useSyncStatus();
@@ -6510,7 +6672,10 @@ function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const navigate = (r) => { setRoute(r); setCmdOpen(false); };
+  const navigate = React.useCallback((r, options = {}) => {
+    routerNavigate(urlForRoute(r), options);
+    setCmdOpen(false);
+  }, [routerNavigate]);
 
   return (
     <div className="shell">
