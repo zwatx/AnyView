@@ -5514,8 +5514,8 @@ function StrategyView({ id, navigate, dataVersion = 0 }) {
   const [selections, setSelections] = React.useState({});
   const [t, setT] = React.useState(0);
   const [playing, setPlaying] = React.useState(false);
-  const eventListId = React.useId();
-  const matchListId = React.useId();
+  const [eventSearchOpen, setEventSearchOpen] = React.useState(false);
+  const [matchSearchOpen, setMatchSearchOpen] = React.useState(false);
   const completedJobSignature = React.useMemo(() => (
     JOBS
       .filter(job => job.status === "complete")
@@ -5547,6 +5547,26 @@ function StrategyView({ id, navigate, dataVersion = 0 }) {
   const teams = React.useMemo(() => buildStrategyTeams(match), [match]);
   const eventSearchLabel = React.useCallback((item) => `${item.code || item.id} · ${item.name || item.id}`, []);
   const matchSearchLabel = React.useCallback((item) => `${item.label} · ${(item.red || []).join(",")} vs ${(item.blue || []).join(",")}`, []);
+  const eventOptions = React.useMemo(() => {
+    const query = normalizeSearchToken(eventQuery);
+    if (!query || eventSearchLabel(event) === eventQuery) return EVENTS.slice(0, 8);
+    return EVENTS
+      .filter(item => (
+        eventSearchTokens(item).some(token => token.includes(query))
+        || eventSearchLabel(item).toLowerCase().includes(eventQuery.trim().toLowerCase())
+      ))
+      .slice(0, 8);
+  }, [event, eventQuery, eventSearchLabel]);
+  const matchOptions = React.useMemo(() => {
+    const query = normalizeSearchToken(matchQuery);
+    if (!query || matchSearchLabel(match) === matchQuery) return eventMatches.slice(0, 12);
+    return eventMatches
+      .filter(item => (
+        matchSearchTokens(item).some(token => token.includes(query))
+        || matchSearchLabel(item).toLowerCase().includes(matchQuery.trim().toLowerCase())
+      ))
+      .slice(0, 12);
+  }, [eventMatches, match, matchQuery, matchSearchLabel]);
 
   React.useEffect(() => {
     if (event) setEventQuery(eventSearchLabel(event));
@@ -5628,19 +5648,15 @@ function StrategyView({ id, navigate, dataVersion = 0 }) {
     const nextMatch = MATCHES.find(item => item.event_id === value && isQualificationMatch(item)) || MATCHES.find(item => item.event_id === value);
     if (nextMatch) updateMatch(nextMatch.id);
   };
-  const commitEventSearch = () => {
-    const normalized = normalizeSearchToken(eventQuery);
-    const picked = EVENTS.find(item => eventSearchTokens(item).includes(normalized))
-      || EVENTS.find(item => eventSearchTokens(item).some(token => token.startsWith(normalized)));
+  const commitEventSearch = (picked = eventOptions[0]) => {
     if (picked && picked.id !== eventId) updateEvent(picked.id);
     else if (event) setEventQuery(eventSearchLabel(event));
+    setEventSearchOpen(false);
   };
-  const commitMatchSearch = () => {
-    const normalized = normalizeSearchToken(matchQuery);
-    const picked = eventMatches.find(item => matchSearchTokens(item).includes(normalized))
-      || eventMatches.find(item => matchSearchTokens(item).some(token => token.startsWith(normalized)));
+  const commitMatchSearch = (picked = matchOptions[0]) => {
     if (picked && picked.id !== matchId) updateMatch(picked.id);
     else if (match) setMatchQuery(matchSearchLabel(match));
+    setMatchSearchOpen(false);
   };
   const selectAuto = (teamId, candidateId) => setSelections(prev => ({
     ...prev,
@@ -5675,47 +5691,85 @@ function StrategyView({ id, navigate, dataVersion = 0 }) {
             <Icon name="events" size={12}/>
             <input
               className="input"
-              list={eventListId}
               value={eventQuery}
-              onChange={e => setEventQuery(e.target.value)}
+              onFocus={() => setEventSearchOpen(true)}
+              onChange={e => {
+                setEventQuery(e.target.value);
+                setEventSearchOpen(true);
+              }}
               onKeyDown={e => {
                 if (e.key === "Enter") {
                   e.preventDefault();
                   commitEventSearch();
+                } else if (e.key === "Escape") {
+                  setEventSearchOpen(false);
+                  if (event) setEventQuery(eventSearchLabel(event));
                 }
               }}
-              onBlur={() => event && setEventQuery(eventSearchLabel(event))}
+              onBlur={() => {
+                setEventSearchOpen(false);
+                if (event) setEventQuery(eventSearchLabel(event));
+              }}
               placeholder="Event code or name"
               aria-label="Search events"
             />
-            <datalist id={eventListId}>
-              {EVENTS.map(item => (
-                <option key={item.id} value={eventSearchLabel(item)} />
-              ))}
-            </datalist>
+            {eventSearchOpen && (
+              <div className="strategy-search-menu">
+                {eventOptions.length ? eventOptions.map(item => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onMouseDown={e => e.preventDefault()}
+                    onClick={() => commitEventSearch(item)}
+                  >
+                    <span>{eventSearchLabel(item)}</span>
+                    <span className="mono muted">{item.id}</span>
+                  </button>
+                )) : <div className="strategy-search-empty">No events</div>}
+              </div>
+            )}
           </div>
           <div className="strategy-search-select match">
             <Icon name="match" size={12}/>
             <input
               className="input"
-              list={matchListId}
               value={matchQuery}
-              onChange={e => setMatchQuery(e.target.value)}
+              onFocus={() => setMatchSearchOpen(true)}
+              onChange={e => {
+                setMatchQuery(e.target.value);
+                setMatchSearchOpen(true);
+              }}
               onKeyDown={e => {
                 if (e.key === "Enter") {
                   e.preventDefault();
                   commitMatchSearch();
+                } else if (e.key === "Escape") {
+                  setMatchSearchOpen(false);
+                  if (match) setMatchQuery(matchSearchLabel(match));
                 }
               }}
-              onBlur={() => match && setMatchQuery(matchSearchLabel(match))}
+              onBlur={() => {
+                setMatchSearchOpen(false);
+                if (match) setMatchQuery(matchSearchLabel(match));
+              }}
               placeholder="q1, sf, f"
               aria-label="Search matches"
             />
-            <datalist id={matchListId}>
-              {eventMatches.map(item => (
-                <option key={item.id} value={matchSearchLabel(item)} />
-              ))}
-            </datalist>
+            {matchSearchOpen && (
+              <div className="strategy-search-menu">
+                {matchOptions.length ? matchOptions.map(item => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onMouseDown={e => e.preventDefault()}
+                    onClick={() => commitMatchSearch(item)}
+                  >
+                    <span>{matchSearchLabel(item)}</span>
+                    <span className="mono muted">{item.key || item.id}</span>
+                  </button>
+                )) : <div className="strategy-search-empty">No matches</div>}
+              </div>
+            )}
           </div>
           {!eventMatches.length && (
             <select className="input" value={match.id} onChange={e => updateMatch(e.target.value)} style={{ width: 180 }}>
