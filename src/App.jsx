@@ -3530,12 +3530,106 @@ function detectionInSection(det, section, vw = 1280, vh = 720) {
   return cx >= section.x1 * vw && cx <= section.x2 * vw && cy >= section.y1 * vh && cy <= section.y2 * vh;
 }
 
-function buildMotionTrackedFrames(frames, vw = 1280, vh = 720, ignoreZones = [], sectionOfInterest = null) {
+function fieldDistance(a, b) {
+  if (a?.field_x == null || a?.field_y == null || b?.field_x == null || b?.field_y == null) return Infinity;
+  return Math.hypot(Number(a.field_x) - Number(b.field_x), Number(a.field_y) - Number(b.field_y));
+}
+
+function interpolateFieldPoint(a, b, t) {
+  const span = Math.max(1e-3, (b.video_ts ?? 0) - (a.video_ts ?? 0));
+  const alpha = Math.min(1, Math.max(0, (t - (a.video_ts ?? 0)) / span));
+  return {
+    field_x: lerp(Number(a.field_x), Number(b.field_x), alpha),
+    field_y: lerp(Number(a.field_y), Number(b.field_y), alpha),
+  };
+}
+
+function repairAndSmoothFieldTracks(frames, options = {}) {
+  const maxSpeedNormPerSecond = options.maxFieldSpeedNormPerSecond ?? 0.42;
+  const jumpSlack = options.jumpSlack ?? 0.035;
+  const returnWindowSeconds = options.returnWindowSeconds ?? 0.55;
+  const blipErrorThreshold = options.blipErrorThreshold ?? 0.065;
+  const smoothTauSeconds = options.smoothTauSeconds ?? 0.22;
+  const byTrack = new Map();
+
+  frames.forEach((frame, frameIndex) => {
+    (frame.detections || []).forEach((det, detIndex) => {
+      if (!det.robot_id || det.field_x == null || det.field_y == null) return;
+      const key = `${det.label || ""}:${det.robot_id}`;
+      const points = byTrack.get(key) || [];
+      points.push({ frameIndex, detIndex, video_ts: frame.video_ts ?? 0, field_x: Number(det.field_x), field_y: Number(det.field_y) });
+      byTrack.set(key, points);
+    });
+  });
+
+  for (const points of byTrack.values()) {
+    for (let i = 1; i < points.length - 1; i += 1) {
+      const prev = points[i - 1];
+      const cur = points[i];
+      let next = null;
+      for (let j = i + 1; j < points.length; j += 1) {
+        if ((points[j].video_ts ?? 0) - (cur.video_ts ?? 0) > returnWindowSeconds) break;
+        next = points[j];
+        if (fieldDistance(prev, points[j]) <= maxSpeedNormPerSecond * Math.max(1e-3, (points[j].video_ts ?? 0) - (prev.video_ts ?? 0)) + jumpSlack) break;
+      }
+      if (!next) continue;
+      const prevDt = Math.max(1e-3, (cur.video_ts ?? 0) - (prev.video_ts ?? 0));
+      const nextDt = Math.max(1e-3, (next.video_ts ?? 0) - (cur.video_ts ?? 0));
+      const prevJump = fieldDistance(prev, cur);
+      const nextJump = fieldDistance(cur, next);
+      const expected = interpolateFieldPoint(prev, next, cur.video_ts ?? 0);
+      const expectedError = Math.hypot(cur.field_x - expected.field_x, cur.field_y - expected.field_y);
+      const jumpedTooFast = prevJump > maxSpeedNormPerSecond * prevDt + jumpSlack;
+      const snappedBack = nextJump > maxSpeedNormPerSecond * nextDt + jumpSlack
+        && fieldDistance(prev, next) <= maxSpeedNormPerSecond * Math.max(1e-3, (next.video_ts ?? 0) - (prev.video_ts ?? 0)) + jumpSlack;
+      if ((jumpedTooFast && snappedBack) || expectedError > blipErrorThreshold) {
+        const det = frames[cur.frameIndex]?.detections?.[cur.detIndex];
+        if (!det) continue;
+        det.field_x = expected.field_x;
+        det.field_y = expected.field_y;
+        det._repaired = true;
+        cur.field_x = expected.field_x;
+        cur.field_y = expected.field_y;
+      }
+    }
+  }
+
+  for (const points of byTrack.values()) {
+    let sx = null;
+    let sy = null;
+    let lastT = null;
+    for (const point of points) {
+      const det = frames[point.frameIndex]?.detections?.[point.detIndex];
+      if (!det || det.field_x == null || det.field_y == null) continue;
+      const dt = lastT == null ? 0 : Math.max(0, (point.video_ts ?? 0) - lastT);
+      if (sx == null || sy == null || dt > returnWindowSeconds) {
+        sx = Number(det.field_x);
+        sy = Number(det.field_y);
+      } else {
+        const alpha = 1 - Math.exp(-dt / smoothTauSeconds);
+        sx = lerp(sx, Number(det.field_x), alpha);
+        sy = lerp(sy, Number(det.field_y), alpha);
+        det.field_x = sx;
+        det.field_y = sy;
+        det._smoothed = true;
+      }
+      point.field_x = Number(det.field_x);
+      point.field_y = Number(det.field_y);
+      lastT = point.video_ts ?? 0;
+    }
+  }
+
+  return frames;
+}
+
+function buildMotionTrackedFrames(frames, vw = 1280, vh = 720, ignoreZones = [], sectionOfInterest = null, options = {}) {
   if (!frames?.length) return [];
   const tracks = new Map();
-  const visibleCoastSeconds = 0.06;
-  const reacquireSeconds = 0.24;
-  const smoothAlpha = 0.7;
+  const visibleCoastSeconds = options.visibleCoastSeconds ?? 0.06;
+  const reacquireSeconds = options.reacquireSeconds ?? 0.9;
+  const smoothAlpha = options.smoothAlpha ?? 0.7;
+  const maxFieldSpeedNormPerSecond = options.maxFieldSpeedNormPerSecond ?? 0.42;
+  const fieldJumpSlack = options.fieldJumpSlack ?? 0.035;
 
   const allianceOf = (label) => {
     const value = String(label || "").toLowerCase();
@@ -3557,7 +3651,41 @@ function buildMotionTrackedFrames(frames, vw = 1280, vh = 720, ignoreZones = [],
     return ids.find(id => !tracks.has(id)) || null;
   };
 
-  return frames.map((frame) => {
+  const predictedField = (track, dt) => {
+    if (track.field_x == null || track.field_y == null) return null;
+    return {
+      x: Math.min(1, Math.max(0, Number(track.field_x) + (track.field_vx || 0) * dt)),
+      y: Math.min(1, Math.max(0, Number(track.field_y) + (track.field_vy || 0) * dt)),
+    };
+  };
+
+  const fieldMotionDistance = (track, det, dt) => {
+    if (det.field_x == null || det.field_y == null) return null;
+    const predicted = predictedField(track, dt);
+    if (!predicted) return null;
+    return Math.hypot(predicted.x - Number(det.field_x), predicted.y - Number(det.field_y));
+  };
+
+  const plausibleFieldMotion = (track, det, dt) => {
+    const dist = fieldMotionDistance(track, det, dt);
+    if (dist == null) return true;
+    const gate = fieldJumpSlack + maxFieldSpeedNormPerSecond * Math.max(1 / 30, dt);
+    return dist <= gate;
+  };
+
+  const nearestReservedTrackForDet = (det, activeTracks) => {
+    if (det.field_x == null || det.field_y == null) return null;
+    let best = null;
+    for (const track of activeTracks) {
+      if (allianceOf(track.label) !== allianceOf(det.label)) continue;
+      if (track.field_x == null || track.field_y == null) continue;
+      const dist = Math.hypot(Number(track.field_x) - Number(det.field_x), Number(track.field_y) - Number(det.field_y));
+      if (!best || dist < best.dist) best = { track, dist };
+    }
+    return best;
+  };
+
+  const processedFrames = frames.map((frame) => {
     const dets = (frame.detections || [])
       .filter(det => detectionInSection(det, sectionOfInterest, vw, vh))
       .filter(det => !detectionInZones(det, ignoreZones));
@@ -3577,6 +3705,8 @@ function buildMotionTrackedFrames(frames, vw = 1280, vh = 720, ignoreZones = [],
         if (usedTrackIds.has(track.id) || allianceOf(track.label) !== allianceOf(det.label)) continue;
         if (persistedId && track.id !== persistedId) continue;
         const dt = Math.max(0, frameTime - track.lastFrameTime);
+        const fieldDist = fieldMotionDistance(track, det, dt);
+        if (!plausibleFieldMotion(track, det, dt)) continue;
         const predicted = offsetBox(track.bbox, track.vx, track.vy, dt, vw, vh);
         const pc = detCenter({ bbox: predicted });
         const dist = Math.hypot(dc.cx - pc.cx, dc.cy - pc.cy);
@@ -3586,7 +3716,8 @@ function buildMotionTrackedFrames(frames, vw = 1280, vh = 720, ignoreZones = [],
         const iou = bboxIou(predicted, det.bbox);
         if (missingFor > 0.001 && iou < 0.32) continue;
         if (dist > gate && iou < 0.22) continue;
-        const score = iou * 1000 - dist - missingFor * 260 + (persistedId ? 5000 : 0);
+        const fieldScore = fieldDist == null ? 0 : fieldDist * 900;
+        const score = iou * 1000 - dist - fieldScore - missingFor * 260 + (persistedId ? 5000 : 0);
         if (score > bestScore) {
           bestScore = score;
           best = { track, predicted };
@@ -3606,9 +3737,13 @@ function buildMotionTrackedFrames(frames, vw = 1280, vh = 720, ignoreZones = [],
         const nextCenter = detCenter({ bbox: blendedBox });
         track.vx = lerp(track.vx, (nextCenter.cx - prevCenter.cx) / dt, 0.45);
         track.vy = lerp(track.vy, (nextCenter.cy - prevCenter.cy) / dt, 0.45);
+        if (det.field_x != null && det.field_y != null && track.field_x != null && track.field_y != null) {
+          track.field_vx = lerp(track.field_vx || 0, (Number(det.field_x) - track.field_x) / dt, 0.35);
+          track.field_vy = lerp(track.field_vy || 0, (Number(det.field_y) - track.field_y) / dt, 0.35);
+        }
         track.bbox = blendedBox;
-        track.field_x = det.field_x ?? track.field_x;
-        track.field_y = det.field_y ?? track.field_y;
+        track.field_x = det.field_x != null ? Number(det.field_x) : track.field_x;
+        track.field_y = det.field_y != null ? Number(det.field_y) : track.field_y;
         track.confidence = det.confidence;
         track.lastFrameTime = frameTime;
         track.lastSeen = frameTime;
@@ -3619,10 +3754,14 @@ function buildMotionTrackedFrames(frames, vw = 1280, vh = 720, ignoreZones = [],
     dets.forEach((det, detIdx) => {
       if (usedDetIdx.has(detIdx)) return;
       const persistedId = Number(det.robot_id || 0);
+      const reserved = nearestReservedTrackForDet(det, activeTracks);
+      if (reserved && reserved.track.id !== persistedId && reserved.dist < 0.08) return;
       const id = validRobotIdForLabel(persistedId, det.label)
         ? persistedId
         : nextRobotIdForLabel(det.label);
       if (!id) return;
+      const existingTrack = tracks.get(id);
+      if (existingTrack && !plausibleFieldMotion(existingTrack, det, Math.max(0, frameTime - existingTrack.lastFrameTime))) return;
       tracks.set(id, {
         id,
         label: det.label,
@@ -3630,6 +3769,8 @@ function buildMotionTrackedFrames(frames, vw = 1280, vh = 720, ignoreZones = [],
         confidence: det.confidence,
         field_x: det.field_x,
         field_y: det.field_y,
+        field_vx: 0,
+        field_vy: 0,
         vx: 0,
         vy: 0,
         lastFrameTime: frameTime,
@@ -3644,6 +3785,12 @@ function buildMotionTrackedFrames(frames, vw = 1280, vh = 720, ignoreZones = [],
         const predicted = missingFor > 0
           ? offsetBox(track.bbox, track.vx, track.vy, missingFor, vw, vh)
           : track.bbox;
+        const predictedFieldX = track.field_x == null
+          ? track.field_x
+          : Math.min(1, Math.max(0, track.field_x + (track.field_vx || 0) * missingFor));
+        const predictedFieldY = track.field_y == null
+          ? track.field_y
+          : Math.min(1, Math.max(0, track.field_y + (track.field_vy || 0) * missingFor));
         return {
           bbox: predicted,
           confidence: Math.max(0, track.confidence * (1 - missingFor / (visibleCoastSeconds * 1.25))),
@@ -3651,8 +3798,8 @@ function buildMotionTrackedFrames(frames, vw = 1280, vh = 720, ignoreZones = [],
           robot_id: track.id,
           _trackId: track.id,
           _predicted: missingFor > 0,
-          field_x: track.field_x,
-          field_y: track.field_y,
+          field_x: predictedFieldX,
+          field_y: predictedFieldY,
         };
       }));
 
@@ -3662,6 +3809,7 @@ function buildMotionTrackedFrames(frames, vw = 1280, vh = 720, ignoreZones = [],
 
     return { ...frame, detections };
   });
+  return repairAndSmoothFieldTracks(processedFrames, options);
 }
 
 function interpolateDetections(prevDets, nextDets, alpha) {
@@ -4292,7 +4440,7 @@ function projectedDetsToRobots(dets) {
     }));
 }
 
-function buildTopDownRobotsFromFrames(frames, t, trailSeconds = 6) {
+function buildTopDownRobotsFromFrames(frames, t, trailSeconds = 6, minConfidence = 0) {
   if (!frames?.length) return [];
   const lastTs = frames[frames.length - 1]?.video_ts ?? t;
   const effectiveT = Math.min(Math.max(0, t), lastTs);
@@ -4302,17 +4450,35 @@ function buildTopDownRobotsFromFrames(frames, t, trailSeconds = 6) {
     if ((frame.video_ts ?? 0) < effectiveT - trailSeconds) continue;
     for (const det of frame.detections || []) {
       if (det.field_x == null || det.field_y == null) continue;
-      const key = det.robot_id || det.track_id || `${det.label}-${Math.round(det.field_x * 100)}-${Math.round(det.field_y * 100)}`;
+      if ((det.confidence ?? 0) < minConfidence) continue;
+      const key = Number(det.robot_id || det.track_id || 0);
+      if (!key) continue;
       const robot = byRobot.get(key) || {
-        team: det.robot_id ? `#${det.robot_id}` : String(key),
+        team: `#${key}`,
         alliance: det.label === "blue" ? "blue" : det.label === "red" ? "red" : "",
         path: [],
       };
-      robot.path.push({ x: Number(det.field_x), y: Number(det.field_y), conf: det.confidence, video_ts: frame.video_ts ?? 0 });
+      robot.path.push({
+        x: Number(det.field_x),
+        y: Number(det.field_y),
+        conf: det.confidence,
+        video_ts: frame.video_ts ?? 0,
+        predicted: !!det._predicted,
+      });
       byRobot.set(key, robot);
     }
   }
-  return [...byRobot.values()].filter(robot => robot.path.length > 0);
+  return [...byRobot.values()]
+    .filter(robot => robot.path.length > 0)
+    .map(robot => {
+      const path = robot.path
+        .filter((point, idx, arr) => {
+          if (idx === 0) return true;
+          const prev = arr[idx - 1];
+          return Math.hypot(point.x - prev.x, point.y - prev.y) > 0.001 || Math.abs((point.video_ts ?? 0) - (prev.video_ts ?? 0)) > 0.18;
+        });
+      return { ...robot, path };
+    });
 }
 
 function OverlayRow({ color, label, k, overlays, setOverlays }) {
@@ -4663,15 +4829,67 @@ function TrackingView({ id, navigate }) {
   const { data: trackingDetData, loading: trackingLoading } = useDetections(trackingJob?.id);
   const [t, setT] = React.useState(72);
   const [playing, setPlaying] = React.useState(false);
-  const [trailLen, setTrailLen] = React.useState(30);
+  const [trailSeconds, setTrailSeconds] = React.useState(6);
   const [showTrails, setShowTrails] = React.useState(true);
   const [showLabels, setShowLabels] = React.useState(true);
   const [showZones, setShowZones] = React.useState(true);
+  const [calibrationDetails, setCalibrationDetails] = React.useState(null);
+  const topDownConfidence = 0.3;
+  const vw = trackingDetData?.video_width || 1280;
+  const vh = trackingDetData?.video_height || 720;
+  const sectionOfInterest = calibrationDetails?.section_of_interest || null;
+  const zoneStorageKey = trackingJob ? `ignoreZones_${trackingJob.id}` : null;
+  const [ignoreZones, setIgnoreZones] = React.useState(() => {
+    if (!zoneStorageKey) return [];
+    try { return JSON.parse(localStorage.getItem(zoneStorageKey)) || []; }
+    catch { return []; }
+  });
+  const persistentFrames = React.useMemo(
+    () => trackingDetData
+      ? buildMotionTrackedFrames(trackingDetData.frames, vw, vh, ignoreZones, sectionOfInterest)
+      : [],
+    [trackingDetData, vw, vh, ignoreZones, sectionOfInterest]
+  );
+  const availableDuration = React.useMemo(() => {
+    const lastFrameTs = trackingDetData?.frames?.at(-1)?.video_ts;
+    if (Number.isFinite(lastFrameTs) && lastFrameTs > 0) return lastFrameTs;
+    const lastPersistentTs = persistentFrames.at(-1)?.video_ts;
+    if (Number.isFinite(lastPersistentTs) && lastPersistentTs > 0) return lastPersistentTs;
+    return REBUILT_TIMING.total;
+  }, [trackingDetData, persistentFrames]);
   const dets = React.useMemo(() => {
-    const projected = buildTopDownRobotsFromFrames(trackingDetData?.frames, t, Math.max(1, trailLen / 5));
+    const projected = buildTopDownRobotsFromFrames(persistentFrames, t, trailSeconds, topDownConfidence);
+    if (trackingJob || trackingDetData) return projected;
     return projected.length ? projected : (DETECTIONS[m?.id] || []);
-  }, [trackingDetData, t, trailLen, m?.id]);
+  }, [persistentFrames, t, trailSeconds, trackingJob, trackingDetData, m?.id]);
   const [selectedTeams, setSelectedTeams] = React.useState(new Set());
+
+  React.useEffect(() => {
+    if (!zoneStorageKey) {
+      setIgnoreZones([]);
+      return;
+    }
+    try { setIgnoreZones(JSON.parse(localStorage.getItem(zoneStorageKey)) || []); }
+    catch { setIgnoreZones([]); }
+  }, [zoneStorageKey]);
+
+  React.useEffect(() => {
+    const calibrationId = trackingJob?.calibration_id || trackingJob?.calibration;
+    if (!calibrationId || calibrationId === "none") {
+      setCalibrationDetails(null);
+      return;
+    }
+    let cancelled = false;
+    fetch(`/api/calibrations/${encodeURIComponent(calibrationId)}`)
+      .then(res => res.ok ? res.json() : Promise.reject(res.status))
+      .then(data => {
+        if (!cancelled) setCalibrationDetails(normalizeBackendCalibration(data));
+      })
+      .catch(() => {
+        if (!cancelled) setCalibrationDetails(null);
+      });
+    return () => { cancelled = true; };
+  }, [trackingJob?.calibration_id, trackingJob?.calibration]);
 
   React.useEffect(() => {
     setSelectedTeams(new Set(dets.map(r => r.team)));
@@ -4683,10 +4901,16 @@ function TrackingView({ id, navigate }) {
   }, [trackingDetData, t]);
 
   React.useEffect(() => {
+    if (Number.isFinite(availableDuration) && availableDuration > 0 && t > availableDuration) {
+      setT(availableDuration);
+    }
+  }, [availableDuration, t]);
+
+  React.useEffect(() => {
     if (!playing) return;
-    const iv = setInterval(() => setT(x => x >= REBUILT_TIMING.total ? 0 : x + 0.1), 100);
+    const iv = setInterval(() => setT(x => x >= availableDuration ? 0 : x + 0.1), 100);
     return () => clearInterval(iv);
-  }, [playing]);
+  }, [playing, availableDuration]);
 
   const frame = Math.floor(t);
   const ev = getEvent(m?.event_id);
@@ -4729,6 +4953,7 @@ function TrackingView({ id, navigate }) {
                 {dets.map(r => {
                   const on = selectedTeams.has(r.team);
                   const cur = r.path[r.path.length - 1];
+                  const conf = Number.isFinite(cur?.conf) ? cur.conf : 0;
                   return (
                     <tr key={r.team} onClick={() => {
                       const n = new Set(selectedTeams);
@@ -4743,7 +4968,7 @@ function TrackingView({ id, navigate }) {
                       </td>
                       <td><span className="mono" style={{ fontWeight: 600 }}>{r.team}</span></td>
                       <td className="muted">{r.alliance.charAt(0).toUpperCase()}{r.station}</td>
-                      <td className="mono">{cur.conf.toFixed(2)}</td>
+                      <td className="mono">{conf.toFixed(2)}</td>
                     </tr>
                   );
                 })}
@@ -4766,9 +4991,9 @@ function TrackingView({ id, navigate }) {
               <label className="field">
                 <div className="row">
                   <span className="l">Trail length</span><span className="grow"/>
-                  <span className="mono" style={{ fontSize: 11 }}>{trailLen} frames</span>
+                  <span className="mono" style={{ fontSize: 11 }}>{trailSeconds.toFixed(1)}s</span>
                 </div>
-                <input type="range" min="5" max="120" step="1" value={trailLen} onChange={e=>setTrailLen(+e.target.value)}/>
+                <input type="range" min="1" max="20" step="0.5" value={trailSeconds} onChange={e=>setTrailSeconds(+e.target.value)}/>
               </label>
             </div>
           </div>
@@ -4780,8 +5005,7 @@ function TrackingView({ id, navigate }) {
             <FieldSchematic showLabels={showZones}>
               {dets.filter(r=>selectedTeams.has(r.team)).map(r => {
                 const cur = r.path[r.path.length - 1];
-                const start = Math.max(0, r.path.length - trailLen);
-                const trail = showTrails ? r.path.slice(start) : [];
+                const trail = showTrails ? r.path.filter(p => (cur.video_ts ?? t) - (p.video_ts ?? 0) <= trailSeconds) : [];
                 return (
                   <RobotPip key={r.team}
                     x={cur.x} y={cur.y} team={r.team} alliance={r.alliance}
@@ -4793,12 +5017,13 @@ function TrackingView({ id, navigate }) {
 
           {/* Transport */}
           <div className="track-transport">
-            <PhaseTimeline
-              t={t} setT={setT} m={m}
-              playing={playing} setPlaying={setPlaying}
-              step={5}
-            />
-          </div>
+          <PhaseTimeline
+            t={t} setT={setT} m={m}
+            playing={playing} setPlaying={setPlaying}
+            step={5}
+            duration={availableDuration}
+          />
+        </div>
         </div>
 
         {/* right rail */}
@@ -4827,8 +5052,9 @@ function TrackingView({ id, navigate }) {
                     for (let j = i+1; j < dets.length; j++) {
                       if (rows.length >= 6) break;
                       if (dets[i].alliance === dets[j].alliance) continue;
-                      const a = dets[i].path[Math.min(dets[i].path.length-1, frame)];
-                      const b = dets[j].path[Math.min(dets[j].path.length-1, frame)];
+                      const a = dets[i].path[dets[i].path.length - 1];
+                      const b = dets[j].path[dets[j].path.length - 1];
+                      if (!a || !b) continue;
                       const d = Math.hypot(a.x - b.x, a.y - b.y);
                       rows.push(
                         <tr key={`${dets[i].team}-${dets[j].team}`}>
@@ -4844,21 +5070,6 @@ function TrackingView({ id, navigate }) {
             </table>
           </div>
 
-          <div className="panel" style={{ margin: 10 }}>
-            <div className="hd">Possession (last 5s)</div>
-            <div style={{ padding: 10 }}>
-              <div className="row" style={{ justifyContent: "space-between", fontSize: 11 }}>
-                <span style={{ color: "var(--red)" }}>Red</span><span style={{ color: "var(--blue)" }}>Blue</span>
-              </div>
-              <div style={{ height: 10, display: "flex", borderRadius: 4, overflow: "hidden", marginTop: 4 }}>
-                <div style={{ width: "50%", background: "var(--red)" }}/>
-                <div style={{ width: "50%", background: "var(--blue)" }}/>
-              </div>
-              <div className="row mono" style={{ justifyContent: "space-between", fontSize: 11, marginTop: 4 }}>
-                <span>—</span><span>—</span>
-              </div>
-            </div>
-          </div>
         </div>
       </div>
       </>)}
