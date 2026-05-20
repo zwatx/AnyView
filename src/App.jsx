@@ -1212,7 +1212,7 @@ Object.assign(window, {
 // Image is 7992 × 3240. Playing surface (perimeter) bounds within the image:
 const FIELD_IMG_W = 7992;
 const FIELD_IMG_H = 3240;
-const FIELD_BOUNDS = { x0: 818, y0: 60, x1: 7218, y1: 3100 }; // playing surface within image
+const FIELD_BOUNDS = { x0: 1049, y0: 171, x1: 6942, y1: 3068 }; // playing surface within image
 
 const FIELD_OVERALL_W = FIELD_IMG_W;
 const FIELD_OVERALL_H = FIELD_IMG_H;
