@@ -814,7 +814,7 @@ input[type="range"]::-moz-range-thumb { width: 12px; height: 12px; background: v
   overflow: auto;
   background: var(--bg-2);
   border-right: 1px solid var(--border);
-  padding: 10px;
+  padding: 7px 8px;
 }
 .strategy-side.right {
   border-right: 0;
@@ -829,17 +829,17 @@ input[type="range"]::-moz-range-thumb { width: 12px; height: 12px; background: v
 }
 .strategy-side-title {
   justify-content: space-between;
-  margin-bottom: 10px;
-  font-size: 12px;
+  margin-bottom: 6px;
+  font-size: 11.5px;
   font-weight: 600;
 }
 .strategy-alliance-group {
   display: grid;
-  gap: 8px;
-  margin-bottom: 14px;
+  gap: 5px;
+  margin-bottom: 8px;
 }
 .strategy-group-label {
-  font-size: 10px;
+  font-size: 9px;
   font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -848,8 +848,8 @@ input[type="range"]::-moz-range-thumb { width: 12px; height: 12px; background: v
 .strategy-group-label.blue { color: var(--blue); }
 .strategy-team-card {
   display: grid;
-  gap: 9px;
-  padding: 10px;
+  gap: 5px;
+  padding: 6px 9px;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--panel);
@@ -860,16 +860,57 @@ input[type="range"]::-moz-range-thumb { width: 12px; height: 12px; background: v
 }
 .strategy-alliance-mark {
   width: 5px;
-  height: 28px;
+  height: 22px;
   border-radius: 2px;
   flex: 0 0 auto;
 }
 .strategy-alliance-mark.red { background: var(--red); }
 .strategy-alliance-mark.blue { background: var(--blue); }
-.strategy-card-foot {
-  min-height: 24px;
-  justify-content: space-between;
+.strategy-team-card .strategy-team-head {
+  gap: 7px;
+}
+.strategy-team-card .btn.sm {
+  height: 20px;
+  min-width: 26px;
+  padding: 0 6px;
+  margin-left: auto;
+}
+.strategy-team-card label.field {
+  gap: 0;
+}
+.strategy-team-card label.field > .l {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+}
+.strategy-team-card .input {
+  height: 22px;
+  padding-left: 8px;
   font-size: 11px;
+}
+.strategy-team-card select.input {
+  padding-right: 22px;
+  background-position: calc(100% - 11px) 50%, calc(100% - 6px) 50%;
+}
+.strategy-team-card .seg-control {
+  display: flex;
+  width: 100%;
+  height: 22px;
+  padding: 2px;
+}
+.strategy-team-card .seg-control > div {
+  flex: 1;
+  min-width: 0;
+  height: 16px;
+  padding: 0 5px;
+  font-size: 10px;
+}
+.strategy-card-foot {
+  min-height: 20px;
+  justify-content: space-between;
+  font-size: 10.5px;
 }
 .strategy-main {
   display: flex;
