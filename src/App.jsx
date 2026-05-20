@@ -1224,7 +1224,7 @@ function FieldSchematic({ children, showLabels = true, accent }) {
     obs.observe(document.body, { attributes: true, attributeFilter: ["data-theme"] });
     return () => obs.disconnect();
   }, []);
-  const src = theme === "light" ? "assets/field-2026-light.png" : "assets/field-2026-dark.png";
+  const src = theme === "light" ? "/assets/field-2026-light.png" : "/assets/field-2026-dark.png";
 
   return (
     <div className="field-wrap" style={{ position: "relative", width: "100%", aspectRatio: `${FIELD_IMG_W} / ${FIELD_IMG_H}` }}>
@@ -3923,8 +3923,12 @@ function interpolateDetections(prevDets, nextDets, alpha) {
 }
 
 function PlayerView({ id, route, navigate }) {
-  const job = JOBS.find(x => x.id === id);
-  const m = (job ? MATCHES.find(x => x.id === job.match || x.key === job.match) : getMatch(id)) || MATCHES.find(x => x.tracked);
+  const routeJobId = route?.from?.view === "job" ? route.from.id : null;
+  const routeMatchId = route?.from?.view === "match" ? route.from.id : null;
+  const job = JOBS.find(x => x.id === id) || (routeJobId ? JOBS.find(x => x.id === routeJobId) : null);
+  const m = (job
+    ? MATCHES.find(x => x.id === job.match || x.key === job.match)
+    : (routeMatchId ? MATCHES.find(x => x.id === routeMatchId || x.key === routeMatchId) : getMatch(id))) || MATCHES.find(x => x.tracked);
   const hasTopDown = job ? hasJobCalibration(job) : hasTopDownForMatch(m);
   const videoSrc = job?.status === "complete" ? `/api/jobs/${encodeURIComponent(job.id)}/source-video` : null;
   const { data: detData, loading: detLoading } = useDetections(job?.status === "complete" ? job.id : null);
@@ -4826,8 +4830,9 @@ function ZoneShareTable() {
 
 function TrackingView({ id, navigate }) {
   const target = getTrackingTarget(id);
+  const routeJob = target.job || target.trackingJob;
   const trackingJob = target.trackingJob;
-  const sourceJob = target.job || trackingJob;
+  const sourceJob = routeJob || trackingJob;
   const m = target.match || MATCHES.find(x => x.id === sourceJob?.match || x.key === sourceJob?.match) || MATCHES.find(x => x.tracked);
   const hasTopDown = !!trackingJob || hasTopDownForMatch(m);
   const { data: trackingDetData, loading: trackingLoading } = useDetections(trackingJob?.id);
