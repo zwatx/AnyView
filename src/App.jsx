@@ -910,6 +910,28 @@ function getTeam(num)   { return TEAMS.find(t => t.num === num); }
 function matchesOf(eventId) { return MATCHES.filter(m => m.event_id === eventId); }
 function matchesForTeam(num) { return MATCHES.filter(m => m.red.includes(num) || m.blue.includes(num)); }
 function isQualificationMatch(match) { return (match?.level || match?.comp_level || "").toLowerCase() === "qm" || /^qm\d+$/i.test(match?.key || ""); }
+function normalizeSearchToken(value) { return String(value || "").trim().toLowerCase().replace(/\s+/g, ""); }
+function eventSearchTokens(event) {
+  const key = event?.id || "";
+  const code = event?.code || key.replace(/^\d{4}/, "");
+  return [
+    key,
+    key.replace(/^\d{4}/, ""),
+    code,
+    event?.name,
+  ].map(normalizeSearchToken).filter(Boolean);
+}
+function matchSearchTokens(match) {
+  const level = String(match?.level || match?.comp_level || "").toLowerCase();
+  const number = String(match?.number || match?.match_number || "");
+  const setNumber = String(match?.set_number || "");
+  const label = match?.label || "";
+  const tokens = [match?.id, match?.key, label];
+  if (level === "qm") tokens.push(`q${number}`, `qm${number}`, `qual${number}`, `qualification${number}`, number);
+  if (level === "sf") tokens.push("sf", `sf${number}`, setNumber ? `sf${setNumber}-${number}` : "");
+  if (level === "f") tokens.push("f", `f${number}`, number === "1" ? "final" : "");
+  return tokens.map(normalizeSearchToken).filter(Boolean);
+}
 
 // expose
 Object.assign(window, {
@@ -5512,10 +5534,15 @@ function StrategyView({ id, navigate, dataVersion = 0 }) {
 
   const match = getMatch(matchId) || MATCHES[0];
   const event = getEvent(eventId) || getEvent(match?.event_id);
-  const qualificationMatches = React.useMemo(() => (
+  const eventMatches = React.useMemo(() => (
     MATCHES
-      .filter(item => item.event_id === event?.id && isQualificationMatch(item))
-      .sort((a, b) => Number(a.number || a.match_number || 0) - Number(b.number || b.match_number || 0))
+      .filter(item => item.event_id === event?.id)
+      .sort((a, b) => (
+        (isQualificationMatch(a) ? 0 : a.level === "sf" ? 1 : a.level === "f" ? 2 : 3)
+        - (isQualificationMatch(b) ? 0 : b.level === "sf" ? 1 : b.level === "f" ? 2 : 3)
+        || Number(a.set_number || 0) - Number(b.set_number || 0)
+        || Number(a.number || a.match_number || 0) - Number(b.number || b.match_number || 0)
+      ))
   ), [event?.id, dataVersion]);
   const teams = React.useMemo(() => buildStrategyTeams(match), [match]);
   const eventSearchLabel = React.useCallback((item) => `${item.code || item.id} · ${item.name || item.id}`, []);
@@ -5601,26 +5628,19 @@ function StrategyView({ id, navigate, dataVersion = 0 }) {
     const nextMatch = MATCHES.find(item => item.event_id === value && isQualificationMatch(item)) || MATCHES.find(item => item.event_id === value);
     if (nextMatch) updateMatch(nextMatch.id);
   };
-  const selectEventFromQuery = (value) => {
-    setEventQuery(value);
-    const normalized = value.trim().toLowerCase();
-    const picked = EVENTS.find(item => (
-      eventSearchLabel(item).toLowerCase() === normalized
-      || item.id.toLowerCase() === normalized
-      || (item.code || "").toLowerCase() === normalized
-    ));
+  const commitEventSearch = () => {
+    const normalized = normalizeSearchToken(eventQuery);
+    const picked = EVENTS.find(item => eventSearchTokens(item).includes(normalized))
+      || EVENTS.find(item => eventSearchTokens(item).some(token => token.startsWith(normalized)));
     if (picked && picked.id !== eventId) updateEvent(picked.id);
+    else if (event) setEventQuery(eventSearchLabel(event));
   };
-  const selectMatchFromQuery = (value) => {
-    setMatchQuery(value);
-    const normalized = value.trim().toLowerCase();
-    const picked = qualificationMatches.find(item => (
-      matchSearchLabel(item).toLowerCase() === normalized
-      || item.label.toLowerCase() === normalized
-      || item.key?.toLowerCase() === normalized
-      || String(item.number || item.match_number || "") === normalized.replace(/^q(?:ual)?\s*/i, "")
-    ));
+  const commitMatchSearch = () => {
+    const normalized = normalizeSearchToken(matchQuery);
+    const picked = eventMatches.find(item => matchSearchTokens(item).includes(normalized))
+      || eventMatches.find(item => matchSearchTokens(item).some(token => token.startsWith(normalized)));
     if (picked && picked.id !== matchId) updateMatch(picked.id);
+    else if (match) setMatchQuery(matchSearchLabel(match));
   };
   const selectAuto = (teamId, candidateId) => setSelections(prev => ({
     ...prev,
@@ -5657,9 +5677,15 @@ function StrategyView({ id, navigate, dataVersion = 0 }) {
               className="input"
               list={eventListId}
               value={eventQuery}
-              onChange={e => selectEventFromQuery(e.target.value)}
+              onChange={e => setEventQuery(e.target.value)}
+              onKeyDown={e => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  commitEventSearch();
+                }
+              }}
               onBlur={() => event && setEventQuery(eventSearchLabel(event))}
-              placeholder="Search events"
+              placeholder="Event code or name"
               aria-label="Search events"
             />
             <datalist id={eventListId}>
@@ -5674,18 +5700,24 @@ function StrategyView({ id, navigate, dataVersion = 0 }) {
               className="input"
               list={matchListId}
               value={matchQuery}
-              onChange={e => selectMatchFromQuery(e.target.value)}
+              onChange={e => setMatchQuery(e.target.value)}
+              onKeyDown={e => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  commitMatchSearch();
+                }
+              }}
               onBlur={() => match && setMatchQuery(matchSearchLabel(match))}
-              placeholder="Search qualification matches"
-              aria-label="Search qualification matches"
+              placeholder="q1, sf, f"
+              aria-label="Search matches"
             />
             <datalist id={matchListId}>
-              {qualificationMatches.map(item => (
+              {eventMatches.map(item => (
                 <option key={item.id} value={matchSearchLabel(item)} />
               ))}
             </datalist>
           </div>
-          {!qualificationMatches.length && (
+          {!eventMatches.length && (
             <select className="input" value={match.id} onChange={e => updateMatch(e.target.value)} style={{ width: 180 }}>
               {matchesOf(event?.id).map(item => (
                 <option key={item.id} value={item.id}>{item.label}</option>
@@ -7543,6 +7575,7 @@ function applyBackendSnapshot(snapshot) {
       event_id: match.event_key,
       key: `${match.comp_level}${match.match_number}`,
       number: Number(match.match_number),
+      set_number: Number(match.set_number || 0),
       level: match.comp_level,
       label: labelForMatch(match),
       time: formatUnixTime(match.actual_time || match.scheduled_time),
