@@ -1278,13 +1278,43 @@ function fieldNormFromSvg(x, y) {
 function RobotPip({ x, y, team, alliance, heading = 0, trail = [], faded = false, size = 110, showLabel = true }) {
   const { cx, cy } = fcoord(x, y);
   const color = alliance === "red" ? "var(--red)" : alliance === "blue" ? "var(--blue)" : "var(--accent)";
+  const trailSegments = [];
+  for (let i = 1; i < trail.length; i += 1) {
+    const a = trail[i - 1];
+    const b = trail[i];
+    const ca = fcoord(a.x, a.y);
+    const cb = fcoord(b.x, b.y);
+    const dt = Math.max(0.05, (b.video_ts ?? i) - (a.video_ts ?? i - 1));
+    const speed = Math.hypot(b.x - a.x, b.y - a.y) / dt;
+    const age = i / Math.max(1, trail.length - 1);
+    trailSegments.push({
+      key: `${i}-${a.video_ts ?? i}`,
+      x1: ca.cx,
+      y1: ca.cy,
+      x2: cb.cx,
+      y2: cb.cy,
+      width: size * (0.045 + Math.min(0.08, speed * 0.18)),
+      opacity: 0.12 + age * 0.5,
+    });
+  }
   return (
     <g opacity={faded ? 0.35 : 1} style={{transition:"opacity 200ms"}}>
       {trail.length > 1 && (
-        <polyline
-          points={trail.map(p => { const c = fcoord(p.x, p.y); return `${c.cx},${c.cy}`; }).join(" ")}
-          fill="none" stroke={color} strokeWidth={size * 0.10} strokeOpacity="0.55"
-          strokeLinecap="round" strokeLinejoin="round"/>
+        <g>
+          {trailSegments.map(seg => (
+            <line
+              key={seg.key}
+              x1={seg.x1}
+              y1={seg.y1}
+              x2={seg.x2}
+              y2={seg.y2}
+              stroke={color}
+              strokeWidth={seg.width}
+              strokeOpacity={seg.opacity}
+              strokeLinecap="round"
+            />
+          ))}
+        </g>
       )}
       <g transform={`translate(${cx} ${cy})`}>
         <rect x={-size/2} y={-size/2} width={size} height={size} rx={size * 0.14}
