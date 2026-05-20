@@ -1319,8 +1319,6 @@ function RobotPip({ x, y, team, alliance, heading = 0, trail = [], faded = false
       <g transform={`translate(${cx} ${cy})`}>
         <rect x={-size/2} y={-size/2} width={size} height={size} rx={size * 0.14}
               fill={color} stroke="white" strokeOpacity="0.85" strokeWidth={size * 0.07}/>
-        <line x1="0" y1="0" x2={size*0.55*Math.cos(heading)} y2={size*0.55*Math.sin(heading)}
-              stroke="white" strokeWidth={size * 0.08} strokeOpacity="0.9"/>
         {showLabel && (
           <text x="0" y={size * 0.18} textAnchor="middle"
                 fontSize={size * 0.46} fontFamily="Geist Mono"
@@ -1331,48 +1329,53 @@ function RobotPip({ x, y, team, alliance, heading = 0, trail = [], faded = false
   );
 }
 
-// Heatmap layer — bucket normalized points across the field bounds
-function HeatmapLayer({ points, alliance = null, resolution = 50, intensity = 1 }) {
-  const buckets = React.useMemo(() => {
-    const aspect = (FIELD_BOUNDS.x1 - FIELD_BOUNDS.x0) / (FIELD_BOUNDS.y1 - FIELD_BOUNDS.y0);
-    const w = resolution, h = Math.max(8, Math.round(resolution / aspect));
-    const arr = new Float32Array(w * h);
-    let max = 0.0001;
-    for (const p of points) {
-      const ix = Math.min(w - 1, Math.max(0, Math.floor(p.x * w)));
-      const iy = Math.min(h - 1, Math.max(0, Math.floor(p.y * h)));
-      const v = (p.w ?? 1);
-      for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
-        const x = ix + dx, y = iy + dy; if (x < 0 || y < 0 || x >= w || y >= h) continue;
-        const k = Math.exp(-(dx*dx + dy*dy) / 2.5);
-        arr[y*w + x] += v * k;
-      }
+// Heatmap layer — smooth radial density, not bucketed tiles.
+function HeatmapLayer({ points }) {
+  const bins = React.useMemo(() => {
+    const grouped = new Map();
+    for (const p of points || []) {
+      if (p.x == null || p.y == null) continue;
+      const x = Math.max(0, Math.min(1, Number(p.x)));
+      const y = Math.max(0, Math.min(1, Number(p.y)));
+      const key = `${Math.round(x * 120)}:${Math.round(y * 64)}`;
+      const prev = grouped.get(key) || { x: 0, y: 0, w: 0 };
+      const weight = Math.max(0.2, Math.min(1.5, Number(p.w ?? p.conf ?? 1)));
+      grouped.set(key, { x: prev.x + x * weight, y: prev.y + y * weight, w: prev.w + weight });
     }
-    for (let i = 0; i < arr.length; i++) if (arr[i] > max) max = arr[i];
-    return { arr, w, h, max };
-  }, [points, resolution]);
+    const values = [...grouped.values()].map(v => ({ x: v.x / v.w, y: v.y / v.w, w: v.w }));
+    const max = Math.max(1, ...values.map(v => v.w));
+    return values.map(v => ({ ...v, heat: Math.pow(v.w / max, 0.42) }));
+  }, [points]);
 
-  const fieldW = FIELD_BOUNDS.x1 - FIELD_BOUNDS.x0;
-  const fieldH = FIELD_BOUNDS.y1 - FIELD_BOUNDS.y0;
-  const cellW = fieldW / buckets.w;
-  const cellH = fieldH / buckets.h;
-  const color = alliance === "red" ? [255, 80, 80] : alliance === "blue" ? [80, 130, 255] : [110, 220, 255];
-  const cells = [];
-  for (let y = 0; y < buckets.h; y++) {
-    for (let x = 0; x < buckets.w; x++) {
-      const v = buckets.arr[y*buckets.w + x] / buckets.max;
-      if (v < 0.02) continue;
-      const a = Math.min(1, Math.pow(v, 0.6) * intensity);
-      cells.push(
-        <rect key={`${x}-${y}`}
-              x={FIELD_BOUNDS.x0 + x*cellW}
-              y={FIELD_BOUNDS.y0 + y*cellH}
-              width={cellW} height={cellH}
-              fill={`rgb(${color[0]} ${color[1]} ${color[2]} / ${a})`}/>
-      );
-    }
-  }
-  return <g style={{ mixBlendMode: "screen" }}>{cells}</g>;
+  if (!bins.length) return null;
+  const radius = (FIELD_BOUNDS.x1 - FIELD_BOUNDS.x0) * 0.041;
+  return (
+    <g style={{ mixBlendMode: "normal" }}>
+      <defs>
+        <radialGradient id="heatmapWarmGlow">
+          <stop offset="0%" stopColor="#e85a36" stopOpacity="0.72"/>
+          <stop offset="32%" stopColor="#ef9a2a" stopOpacity="0.48"/>
+          <stop offset="66%" stopColor="#efd56a" stopOpacity="0.22"/>
+          <stop offset="100%" stopColor="#fff2a8" stopOpacity="0"/>
+        </radialGradient>
+        <filter id="heatmapSoften" x="-35%" y="-35%" width="170%" height="170%">
+          <feGaussianBlur stdDeviation="2.6"/>
+        </filter>
+      </defs>
+      <g filter="url(#heatmapSoften)">
+        {bins.map((p, i) => (
+          <circle
+            key={i}
+            cx={FIELD_BOUNDS.x0 + p.x * (FIELD_BOUNDS.x1 - FIELD_BOUNDS.x0)}
+            cy={FIELD_BOUNDS.y0 + p.y * (FIELD_BOUNDS.y1 - FIELD_BOUNDS.y0)}
+            r={radius * (0.68 + p.heat * 0.56)}
+            fill="url(#heatmapWarmGlow)"
+            opacity={0.28 + p.heat * 0.3}
+          />
+        ))}
+      </g>
+    </g>
+  );
 }
 
 window.FieldSchematic = FieldSchematic;
@@ -2130,7 +2133,7 @@ function MatchDetailView({ id, navigate }) {
                 {robots.map(r => {
                   const last = r.path[r.path.length-1];
                   const trail = r.path.slice(-30);
-                  return <RobotPip key={r.robot_id} {...last} team={`#${r.robot_id}`} alliance={r.alliance} trail={trail}/>;
+                  return <RobotPip key={r.robot_id} {...last} team={r.team} alliance={r.alliance} trail={trail}/>;
                 })}
               </FieldSchematic>
             </div>
@@ -3132,6 +3135,7 @@ function JobDetailView({ id, navigate }) {
           {j.status === "queued"     && <button className="btn primary" disabled={!!actionBusy} onClick={() => runJobAction("retry")}><Icon name="reload" size={12}/> {actionBusy === "retry" ? "Starting..." : "Run now"}</button>}
           {j.status === "complete"   && <button className="btn" onClick={()=>navigate({view:"player", id: j.id, from: { view: "job", id: j.id }})}><Icon name="play" size={12}/> Open player</button>}
           {j.status === "complete" && hasTopDown && <button className="btn" onClick={()=>navigate({view:"tracking", id: j.id})}><Icon name="topdown" size={12}/> Top-down</button>}
+          {j.status === "complete" && hasTopDown && <button className="btn" onClick={()=>navigate({view:"heatmap", job: j.id})}><Icon name="heatmap" size={12}/> Heatmap</button>}
           {j.status === "failed"     && <button className="btn" disabled={!!actionBusy} onClick={() => runJobAction("retry")}><Icon name="reload" size={12}/> {actionBusy === "retry" ? "Retrying..." : "Retry"}</button>}
           <button className="btn"><Icon name="download" size={12}/> MP4</button>
           <button className="btn" disabled={!!actionBusy} onClick={deleteJob}><Icon name="trash" size={12}/> {actionBusy === "delete" ? "Deleting..." : "Delete"}</button>
@@ -3530,6 +3534,39 @@ function detectionInSection(det, section, vw = 1280, vh = 720) {
   return cx >= section.x1 * vw && cx <= section.x2 * vw && cy >= section.y1 * vh && cy <= section.y2 * vh;
 }
 
+function projectBoxAnchorToField(det, matrix, vw = 1280, vh = 720, edgeMargin = 0.003) {
+  if (!matrix || !det?.bbox || vw <= 0 || vh <= 0) return null;
+  const h = matrix.matrix || matrix.homography || matrix;
+  if (!Array.isArray(h) || h.length !== 3 || !Array.isArray(h[0])) return null;
+  const [x1, y1, x2, y2] = det.bbox;
+  const px = ((x1 + x2) / 2) / vw;
+  for (const anchor of [1, 0.92, 0.84, 0.76, 0.66, 0.56]) {
+    const py = (y1 + (y2 - y1) * anchor) / vh;
+    const denom = h[2][0] * px + h[2][1] * py + h[2][2];
+    if (Math.abs(denom) < 1e-9) continue;
+    const fx = (h[0][0] * px + h[0][1] * py + h[0][2]) / denom;
+    const fy = (h[1][0] * px + h[1][1] * py + h[1][2]) / denom;
+    if (!Number.isFinite(fx) || !Number.isFinite(fy)) continue;
+    if (fx > edgeMargin && fx < 1 - edgeMargin && fy > edgeMargin && fy < 1 - edgeMargin) {
+      return { field_x: fx, field_y: fy, anchor };
+    }
+  }
+  return null;
+}
+
+function normalizeProjectedFieldPoint(det, edgeMargin = 0.003) {
+  const x = Number(det?.field_x);
+  const y = Number(det?.field_y);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  const clampedX = Math.max(edgeMargin, Math.min(1 - edgeMargin, x));
+  const clampedY = Math.max(edgeMargin, Math.min(1 - edgeMargin, y));
+  return {
+    field_x: clampedX,
+    field_y: clampedY,
+    _heatmapEdgeClamped: Math.abs(clampedX - x) > 1e-6 || Math.abs(clampedY - y) > 1e-6,
+  };
+}
+
 function fieldDistance(a, b) {
   if (a?.field_x == null || a?.field_y == null || b?.field_x == null || b?.field_y == null) return Infinity;
   return Math.hypot(Number(a.field_x) - Number(b.field_x), Number(a.field_y) - Number(b.field_y));
@@ -3893,23 +3930,38 @@ function PlayerView({ id, route, navigate }) {
   const [ignoredDets, setIgnoredDets] = React.useState(new Set());
   const [selectedDet, setSelectedDet] = React.useState(null);
   const [calibrationDetails, setCalibrationDetails] = React.useState(null);
+  const [tracks, setTracks] = React.useState([]);
+  const [tracksLoading, setTracksLoading] = React.useState(false);
 
-  const zoneStorageKey = job ? `ignoreZones_${job.id}` : null;
-  const [ignoreZones, setIgnoreZones] = React.useState(() => {
-    if (!zoneStorageKey) return [];
-    try { return JSON.parse(localStorage.getItem(zoneStorageKey)) || []; }
-    catch { return []; }
-  });
-  const [drawingZone, setDrawingZone] = React.useState(false);
-  const [zoneDraft, setZoneDraft] = React.useState(null);
   const stageRef = React.useRef(null);
   const vw = detData?.video_width || 1280;
   const vh = detData?.video_height || 720;
   const sectionOfInterest = calibrationDetails?.section_of_interest || null;
   const trackedFrames = React.useMemo(
-    () => detData ? buildMotionTrackedFrames(detData.frames, vw, vh, ignoreZones, sectionOfInterest) : [],
-    [detData, vw, vh, ignoreZones, sectionOfInterest],
+    () => detData ? buildMotionTrackedFrames(detData.frames, vw, vh, [], sectionOfInterest) : [],
+    [detData, vw, vh, sectionOfInterest],
   );
+  const trackAssignments = React.useMemo(() => {
+    const byId = new Map();
+    for (const track of tracks) {
+      const shortId = String(track.track_id || "").replace(`${job?.id || ""}_`, "");
+      const team = TEAMS.find(t => t.key === track.team_key);
+      byId.set(shortId, { ...track, shortId, teamNumber: team?.num || (track.team_key ? String(track.team_key).replace(/^frc/, "") : null) });
+    }
+    return byId;
+  }, [tracks, job?.id]);
+  const assignableTeams = React.useMemo(() => {
+    if (m && (m.red.length || m.blue.length)) {
+      return [
+        ...m.red.map((num, idx) => ({ num, key: `frc${num}`, label: `R${idx + 1} · ${num}`, alliance: "red" })),
+        ...m.blue.map((num, idx) => ({ num, key: `frc${num}`, label: `B${idx + 1} · ${num}`, alliance: "blue" })),
+      ];
+    }
+    return TEAMS
+      .slice()
+      .sort((a, b) => a.num - b.num)
+      .map(team => ({ num: team.num, key: team.key || `frc${team.num}`, label: `${team.num} · ${team.name}`, alliance: "" }));
+  }, [m?.id]);
 
   const seekVideoTime = React.useCallback((nextTime) => {
     const value = typeof nextTime === "function" ? nextTime(videoRef.current?.currentTime ?? videoTime) : nextTime;
@@ -3937,10 +3989,6 @@ function PlayerView({ id, route, navigate }) {
   }, []);
 
   React.useEffect(() => {
-    if (zoneStorageKey) localStorage.setItem(zoneStorageKey, JSON.stringify(ignoreZones));
-  }, [ignoreZones, zoneStorageKey]);
-
-  React.useEffect(() => {
     const calibrationId = job?.calibration_id || job?.calibration;
     if (!calibrationId || calibrationId === "none") {
       setCalibrationDetails(null);
@@ -3958,44 +4006,50 @@ function PlayerView({ id, route, navigate }) {
     return () => { cancelled = true; };
   }, [job?.calibration_id, job?.calibration]);
 
-  const addIgnoreZone = (zone) => setIgnoreZones(prev => [...prev, zone]);
-  const removeIgnoreZone = (idx) => setIgnoreZones(prev => prev.filter((_, i) => i !== idx));
+  React.useEffect(() => {
+    if (!job?.id || job.status !== "complete") return undefined;
+    let cancelled = false;
+    const loadTracks = async () => {
+      setTracksLoading(true);
+      try {
+        const res = await fetch(`/api/jobs/${encodeURIComponent(job.id)}/tracks`);
+        if (!res.ok) throw new Error(`tracks ${res.status}`);
+        const data = await res.json();
+        if (!cancelled) setTracks(data.tracks || []);
+      } catch {
+        if (!cancelled) setTracks([]);
+      } finally {
+        if (!cancelled) setTracksLoading(false);
+      }
+    };
+    loadTracks();
+    return () => { cancelled = true; };
+  }, [job?.id, job?.status]);
 
-  const svgCoordsFromPointer = (e) => {
-    const svg = stageRef.current?.querySelector("svg.zone-overlay");
-    if (!svg) return null;
-    const pt = svg.createSVGPoint();
-    pt.x = e.clientX;
-    pt.y = e.clientY;
-    const ctm = svg.getScreenCTM().inverse();
-    const svgPt = pt.matrixTransform(ctm);
-    return { x: svgPt.x, y: svgPt.y };
-  };
-
-  const onZonePointerDown = (e) => {
-    if (!drawingZone) return;
-    const pt = svgCoordsFromPointer(e);
-    if (!pt) return;
-    e.preventDefault();
-    e.stopPropagation();
-    setZoneDraft({ x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y });
-  };
-  const onZonePointerMove = (e) => {
-    if (!zoneDraft) return;
-    const pt = svgCoordsFromPointer(e);
-    if (!pt) return;
-    e.preventDefault();
-    setZoneDraft(prev => ({ ...prev, x2: pt.x, y2: pt.y }));
-  };
-  const onZonePointerUp = (e) => {
-    if (!zoneDraft) return;
-    e.preventDefault();
-    const z = normalizeZone(zoneDraft);
-    if ((z.x2 - z.x1) > 10 && (z.y2 - z.y1) > 10) {
-      addIgnoreZone(z);
+  const assignDetectionTeam = async (robotId, teamKey) => {
+    if (!job?.id || !robotId) return;
+    const shortId = String(robotId);
+    try {
+      const body = teamKey ? { team_key: teamKey } : { team_key: null };
+      const res = await fetch(`/api/jobs/${encodeURIComponent(job.id)}/tracks/${encodeURIComponent(shortId)}/assignment`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) throw new Error(`assignment failed (${res.status})`);
+      const data = await res.json();
+      setTracks(prev => prev.map(t => {
+        if (t.track_id === data.track_id) {
+          return { ...t, team_key: data.team_key || null, alliance: data.alliance || t.alliance, station: data.station ?? t.station };
+        }
+        if (teamKey && t.team_key === teamKey) return { ...t, team_key: null };
+        return t;
+      }));
+      const teamNum = teamKey ? teamKey.replace(/^frc/, "") : null;
+      toast.success(teamNum ? `Detection #${shortId} assigned to ${teamNum}` : `Detection #${shortId} unassigned`);
+    } catch (error) {
+      toast.error("Could not assign team", { description: error.message });
     }
-    setZoneDraft(null);
-    setDrawingZone(false);
   };
 
   React.useEffect(() => {
@@ -4041,8 +4095,6 @@ function PlayerView({ id, route, navigate }) {
     ? findFrameRangeAtTime(trackedFrames, videoTime)
     : { prev: null, next: null, alpha: 0 };
   const currentDets = interpolateDetections(currentFrame?.detections || [], nextFrame?.detections || [], frameAlpha);
-  const rawFrame = detData?.frames?.length ? findFrameAtTime(detData.frames, videoTime) : null;
-  const zoneIgnoredDets = (rawFrame?.detections || []).filter(d => detectionInZones(d, ignoreZones));
   const inFrameDets = currentDets;
   const activeDets = inFrameDets.filter(d => !ignoredDets.has(detKey(d)));
   const visibleDets = activeDets.filter(d => d.confidence >= conf);
@@ -4099,8 +4151,8 @@ function PlayerView({ id, route, navigate }) {
         <div style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10, minHeight: 0 }}>
           <div ref={stageRef} style={{
             position: "relative", background: "#000", borderRadius: 8, overflow: "hidden",
-            border: drawingZone ? "1px solid var(--red)" : "1px solid var(--border)", flex: 1, minHeight: 360,
-            cursor: drawingZone ? "crosshair" : "default",
+            border: "1px solid var(--border)", flex: 1, minHeight: 360,
+            cursor: "default",
           }}>
             {videoSrc ? (
               <video
@@ -4111,7 +4163,7 @@ function PlayerView({ id, route, navigate }) {
                 muted
                 playsInline
                 onClick={() => setVideoPlaying(p => !p)}
-                style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "contain", background: "#000", pointerEvents: drawingZone ? "none" : "auto" }}
+                style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "contain", background: "#000" }}
               />
             ) : (
               <div className="inference-empty" style={{ position: "absolute", inset: 0, borderRadius: 0 }}>
@@ -4143,7 +4195,7 @@ function PlayerView({ id, route, navigate }) {
                                 fill={color} rx="2"/>
                           {overlays.labels && (
                             <text x={x1 + 4} y={Math.max(0, y1 - 22) + 15}
-                                  fontFamily="Geist Mono, monospace" fontSize="13" fontWeight="600" fill="white">{det.robot_id ? `#${det.robot_id}` : det.label}</text>
+                                  fontFamily="Geist Mono, monospace" fontSize="13" fontWeight="600" fill="white">{labelForDetection(det, trackAssignments)}</text>
                           )}
                           {overlays.conf && (
                             <text x={x1 + (overlays.labels ? 50 : 4)} y={Math.max(0, y1 - 22) + 15}
@@ -4156,10 +4208,9 @@ function PlayerView({ id, route, navigate }) {
                 })}
               </svg>
             )}
-            {/* Ignore zones overlay + drawing surface */}
+            {/* Calibration section overlay */}
             <svg className="zone-overlay" viewBox={`0 0 ${vw} ${vh}`} preserveAspectRatio="xMidYMid meet"
-                 onPointerDown={onZonePointerDown} onPointerMove={onZonePointerMove} onPointerUp={onZonePointerUp}
-                 style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: drawingZone ? "all" : "none" }}>
+                 style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" }}>
               {sectionOfInterest && (
                 <g pointerEvents="none">
                   <path
@@ -4179,21 +4230,7 @@ function PlayerView({ id, route, navigate }) {
                   />
                 </g>
               )}
-              {ignoreZones.map((z, i) => (
-                <rect key={i} x={z.x1} y={z.y1} width={z.x2 - z.x1} height={z.y2 - z.y1}
-                      fill="rgba(255,50,50,0.15)" stroke="rgba(255,50,50,0.6)" strokeWidth="2" strokeDasharray="6 3"/>
-              ))}
-              {zoneDraft && (() => {
-                const z = normalizeZone(zoneDraft);
-                return <rect x={z.x1} y={z.y1} width={z.x2 - z.x1} height={z.y2 - z.y1}
-                             fill="rgba(255,50,50,0.2)" stroke="rgba(255,50,50,0.8)" strokeWidth="2" strokeDasharray="4 2"/>;
-              })()}
             </svg>
-            {drawingZone && (
-              <div style={{ position: "absolute", top: 8, left: 8, background: "rgba(0,0,0,0.75)", color: "#fff", padding: "4px 10px", borderRadius: 6, fontSize: 11, fontWeight: 500 }}>
-                Click and drag to draw ignore zone
-              </div>
-            )}
             {hasTopDown && projectedDetsToRobots(visibleDets).length > 0 && (
               <div style={{
                 position: "absolute", right: 12, bottom: 12, width: 240,
@@ -4217,16 +4254,8 @@ function PlayerView({ id, route, navigate }) {
           <div className="row" style={{ gap: 8, fontSize: 12, color: "var(--text-3)" }}>
             <span className="mono">t = {fmtTime(videoTime)}</span>
             <span className="grow"/>
-            <button
-              className={`btn sm ${drawingZone ? "primary" : "ghost"}`}
-              onClick={() => { setDrawingZone(d => !d); setZoneDraft(null); }}
-              title={drawingZone ? "Cancel drawing" : "Draw ignore zone"}
-              style={{ padding: "2px 8px", fontSize: 11 }}
-            >
-              <Icon name="zone" size={10}/> {drawingZone ? "Cancel" : "Ignore zone"}
-            </button>
             <span className="mono">{activeDets.length} detections in frame</span>
-            {(ignoredDets.size > 0 || ignoreZones.length > 0) && <span className="muted">({ignoredDets.size + ignoreZones.length} filters)</span>}
+            {ignoredDets.size > 0 && <span className="muted">({ignoredDets.size} filters)</span>}
           </div>
 
           <PhaseTimeline
@@ -4280,66 +4309,11 @@ function PlayerView({ id, route, navigate }) {
             </div>
           </div>
 
-          {/* Ignore zones */}
-          <div className="panel" style={{ margin: 12, marginBottom: 0 }}>
-            <div className="hd">
-              Ignore zones
-              <span className="tail">
-                <button className={`btn sm ${drawingZone ? "primary" : "ghost"}`}
-                        onClick={() => { setDrawingZone(d => !d); setZoneDraft(null); }}
-                        style={{ padding: "2px 6px" }}>
-                  <Icon name={drawingZone ? "x" : "plus"} size={10}/>
-                </button>
-              </span>
-            </div>
-            <div style={{ padding: ignoreZones.length ? 0 : 10 }}>
-              {ignoreZones.length === 0 ? (
-                <div className="muted" style={{ fontSize: 11 }}>
-                  No ignore zones. Click + to draw a region on the video to ignore all detections within it.
-                </div>
-              ) : (
-                <table className="tbl" style={{ fontSize: 11 }}>
-                  <tbody>
-                    {ignoreZones.map((z, i) => (
-                      <tr key={i}>
-                        <td>
-                          <span style={{ display: "inline-block", width: 6, height: 14, borderRadius: 1.5, background: "var(--red)" }}/>
-                        </td>
-                        <td>
-                          <span className="mono">Zone {i + 1}</span>
-                          <div className="muted mono" style={{ fontSize: 9.5 }}>
-                            {Math.round(z.x1)},{Math.round(z.y1)} &rarr; {Math.round(z.x2)},{Math.round(z.y2)}
-                          </div>
-                        </td>
-                        <td className="mono muted" style={{ fontSize: 10 }}>
-                          {Math.round(z.x2 - z.x1)}&times;{Math.round(z.y2 - z.y1)}
-                        </td>
-                        <td>
-                          <button className="btn sm ghost" onClick={() => removeIgnoreZone(i)} title="Remove zone" style={{ padding: "2px 5px" }}>
-                            <Icon name="trash" size={10}/>
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </div>
-            {ignoreZones.length > 0 && (
-              <div style={{ padding: "6px 10px", borderTop: "1px solid var(--border)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <span className="muted" style={{ fontSize: 10.5 }}>
-                  {zoneIgnoredDets.length} detections hidden in current frame
-                </span>
-                <button className="btn sm ghost" onClick={() => setIgnoreZones([])} style={{ fontSize: 10.5 }}>Clear all</button>
-              </div>
-            )}
-          </div>
-
           {/* In-frame detections list */}
           <div className="panel" style={{ margin: 12, marginBottom: 0, flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
             <div className="hd">
               In frame
-              <span className="tail mono muted">{activeDets.length}/{activeDets.length + zoneIgnoredDets.length}</span>
+              <span className="tail mono muted">{tracksLoading ? "loading tracks" : `${activeDets.length}`}</span>
             </div>
             <div style={{ overflow: "auto" }}>
               {inFrameDets.length === 0 ? (
@@ -4349,6 +4323,7 @@ function PlayerView({ id, route, navigate }) {
                 <thead><tr>
                   <th style={{ width: 30 }}/>
                   <th>Label</th>
+                  <th style={{ width: 112 }}>Team</th>
                   <th style={{ width: 55 }}>Conf.</th>
                   <th style={{ width: 35 }}/>
                 </tr></thead>
@@ -4358,6 +4333,8 @@ function PlayerView({ id, route, navigate }) {
                     const isIgnored = ignoredDets.has(key);
                     const belowConf = det.confidence < conf;
                     const color = det.label === "red" ? "var(--red)" : det.label === "blue" ? "var(--blue)" : "var(--text-4)";
+                    const robotId = det.robot_id || det._trackId;
+                    const assigned = robotId ? trackAssignments.get(String(robotId)) : null;
                     return (
                       <tr key={key}
                           className={selectedDet === key ? "selected" : ""}
@@ -4367,11 +4344,29 @@ function PlayerView({ id, route, navigate }) {
                           display: "inline-block", width: 6, height: 14, borderRadius: 1.5, background: color,
                         }}/></td>
                         <td>
-                          <span style={{ fontWeight: 500 }}>{det.robot_id ? `#${det.robot_id}` : det.label}</span>
-                          {det.robot_id && <span className="muted" style={{ marginLeft: 6 }}>{det.label}</span>}
+                          <span style={{ fontWeight: 500 }}>{labelForDetection(det, trackAssignments)}</span>
+                          {robotId && <span className="muted" style={{ marginLeft: 6 }}>{det.label}</span>}
                           <div className="muted mono" style={{ fontSize: 10 }}>
                             {det.bbox.map(v => Math.round(v)).join(", ")}
                           </div>
+                        </td>
+                        <td>
+                          {robotId ? (
+                            <select
+                              className="input"
+                              value={assigned?.team_key || ""}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={(e) => assignDetectionTeam(robotId, e.target.value)}
+                              style={{ height: 24, fontSize: 11, padding: "2px 6px" }}
+                            >
+                              <option value="">Unassigned</option>
+                              {assignableTeams.map(team => (
+                                <option key={team.key} value={team.key}>{team.label}</option>
+                              ))}
+                            </select>
+                          ) : (
+                            <span className="muted">—</span>
+                          )}
                         </td>
                         <td><span className="mono">{det.confidence.toFixed(2)}</span></td>
                         <td>
@@ -4419,13 +4414,11 @@ function detKey(det) {
   return `${det.label}_${det.bbox.map(v => Math.round(v)).join("_")}`;
 }
 
-function normalizeZone(z) {
-  return {
-    x1: Math.min(z.x1, z.x2),
-    y1: Math.min(z.y1, z.y2),
-    x2: Math.max(z.x1, z.x2),
-    y2: Math.max(z.y1, z.y2),
-  };
+function labelForDetection(det, trackAssignments) {
+  const robotId = det.robot_id || det._trackId;
+  if (!robotId) return det.label;
+  const assigned = trackAssignments?.get(String(robotId));
+  return assigned?.teamNumber ? `${assigned.teamNumber}` : `#${robotId}`;
 }
 
 function projectedDetsToRobots(dets) {
@@ -4440,7 +4433,7 @@ function projectedDetsToRobots(dets) {
     }));
 }
 
-function buildTopDownRobotsFromFrames(frames, t, trailSeconds = 6, minConfidence = 0) {
+function buildTopDownRobotsFromFrames(frames, t, trailSeconds = 6, minConfidence = 0, trackAssignments = null) {
   if (!frames?.length) return [];
   const lastTs = frames[frames.length - 1]?.video_ts ?? t;
   const effectiveT = Math.min(Math.max(0, t), lastTs);
@@ -4453,8 +4446,9 @@ function buildTopDownRobotsFromFrames(frames, t, trailSeconds = 6, minConfidence
       if ((det.confidence ?? 0) < minConfidence) continue;
       const key = Number(det.robot_id || det.track_id || 0);
       if (!key) continue;
+      const assigned = trackAssignments?.get(String(key));
       const robot = byRobot.get(key) || {
-        team: `#${key}`,
+        team: assigned?.teamNumber ? String(assigned.teamNumber) : `#${key}`,
         alliance: det.label === "blue" ? "blue" : det.label === "red" ? "red" : "",
         path: [],
       };
@@ -4834,6 +4828,7 @@ function TrackingView({ id, navigate }) {
   const [showLabels, setShowLabels] = React.useState(true);
   const [showZones, setShowZones] = React.useState(true);
   const [calibrationDetails, setCalibrationDetails] = React.useState(null);
+  const [tracks, setTracks] = React.useState([]);
   const topDownConfidence = 0.3;
   const vw = trackingDetData?.video_width || 1280;
   const vh = trackingDetData?.video_height || 720;
@@ -4850,6 +4845,20 @@ function TrackingView({ id, navigate }) {
       : [],
     [trackingDetData, vw, vh, ignoreZones, sectionOfInterest]
   );
+  const trackAssignments = React.useMemo(() => {
+    const byId = new Map();
+    for (const track of tracks) {
+      if (!track?.track_id || track.ignored) continue;
+      const shortId = String(track.track_id).replace(`${trackingJob?.id || ""}_`, "");
+      const team = TEAMS.find(t => t.key === track.team_key);
+      byId.set(shortId, {
+        ...track,
+        shortId,
+        teamNumber: team?.num || (track.team_key ? String(track.team_key).replace(/^frc/, "") : null),
+      });
+    }
+    return byId;
+  }, [tracks, trackingJob?.id]);
   const availableDuration = React.useMemo(() => {
     const lastFrameTs = trackingDetData?.frames?.at(-1)?.video_ts;
     if (Number.isFinite(lastFrameTs) && lastFrameTs > 0) return lastFrameTs;
@@ -4858,10 +4867,11 @@ function TrackingView({ id, navigate }) {
     return REBUILT_TIMING.total;
   }, [trackingDetData, persistentFrames]);
   const dets = React.useMemo(() => {
-    const projected = buildTopDownRobotsFromFrames(persistentFrames, t, trailSeconds, topDownConfidence);
+    const projected = buildTopDownRobotsFromFrames(persistentFrames, t, trailSeconds, topDownConfidence, trackAssignments);
     if (trackingJob || trackingDetData) return projected;
     return projected.length ? projected : (DETECTIONS[m?.id] || []);
-  }, [persistentFrames, t, trailSeconds, trackingJob, trackingDetData, m?.id]);
+  }, [persistentFrames, t, trailSeconds, trackingJob, trackingDetData, m?.id, trackAssignments]);
+  const detTeamSignature = dets.map(r => r.team).join("|");
   const [selectedTeams, setSelectedTeams] = React.useState(new Set());
 
   React.useEffect(() => {
@@ -4893,7 +4903,24 @@ function TrackingView({ id, navigate }) {
 
   React.useEffect(() => {
     setSelectedTeams(new Set(dets.map(r => r.team)));
-  }, [trackingJob?.id, dets.length]);
+  }, [trackingJob?.id, detTeamSignature]);
+
+  React.useEffect(() => {
+    if (!trackingJob?.id) {
+      setTracks([]);
+      return undefined;
+    }
+    let cancelled = false;
+    fetch(`/api/jobs/${encodeURIComponent(trackingJob.id)}/tracks`)
+      .then(res => res.ok ? res.json() : Promise.reject(res.status))
+      .then(data => {
+        if (!cancelled) setTracks(data.tracks || []);
+      })
+      .catch(() => {
+        if (!cancelled) setTracks([]);
+      });
+    return () => { cancelled = true; };
+  }, [trackingJob?.id]);
 
   React.useEffect(() => {
     const lastTs = trackingDetData?.frames?.at(-1)?.video_ts;
@@ -5084,13 +5111,49 @@ window.TrackingView = TrackingView;
 // src/view-heatmap.jsx — Heatmap viewer with 4 modes
 
 function HeatmapView({ navigate, route }) {
-  const [mode, setMode] = React.useState(route.team ? "team-event" : route.match ? "team-match" : "team-event");
+  const [mode, setMode] = React.useState(route.job ? "job" : route.team ? "team-event" : route.match ? "team-match" : "team-event");
   const [team, setTeam] = React.useState(route.team || 254);
   const [team2, setTeam2] = React.useState(1678);
   const [matchId, setMatchId] = React.useState(route.match || MATCHES.filter(m=>m.tracked)[0]?.id);
   const [phaseFilter, setPhaseFilter] = React.useState("all"); // all | auto | teleop | endgame
-  const [resolution, setResolution] = React.useState(50);
-  const [intensity, setIntensity] = React.useState(1);
+  const [jobTracks, setJobTracks] = React.useState([]);
+  const [jobDetections, setJobDetections] = React.useState(null);
+  const [jobCalibration, setJobCalibration] = React.useState(null);
+  const [jobSubject, setJobSubject] = React.useState("");
+  const [jobState, setJobState] = React.useState("idle");
+  const routeJob = route.job ? JOBS.find(j => j.id === route.job) : null;
+  const routeCalibrationId = routeJob?.calibration_id || routeJob?.calibration;
+
+  React.useEffect(() => {
+    if (!route.job) return undefined;
+    let cancelled = false;
+    setJobState("loading");
+    setJobDetections(null);
+    setJobCalibration(null);
+    Promise.all([
+      fetch(`/api/jobs/${encodeURIComponent(route.job)}/tracks`).then(r => r.ok ? r.json() : { tracks: [] }).catch(() => ({ tracks: [] })),
+      fetch(`/api/jobs/${encodeURIComponent(route.job)}/detections`).then(r => {
+        if (!r.ok) throw new Error(`detections ${r.status}`);
+        return r.json();
+      }),
+      routeCalibrationId && routeCalibrationId !== "none"
+        ? fetch(`/api/calibrations/${encodeURIComponent(routeCalibrationId)}`).then(r => r.ok ? r.json() : null).catch(() => null)
+        : Promise.resolve(null),
+    ]).then(([tracksData, detectionsData, calibrationData]) => {
+      if (cancelled) return;
+      const tracks = tracksData.tracks || [];
+      setJobTracks(tracks);
+      setJobDetections(detectionsData);
+      setJobCalibration(calibrationData ? normalizeBackendCalibration(calibrationData) : null);
+      const assigned = tracks.find(t => t.team_key && !t.ignored);
+      const firstTrack = tracks.find(t => !t.ignored) || tracks[0];
+      setJobSubject(assigned?.team_key || (firstTrack?.track_id ? `id:${String(firstTrack.track_id).replace(`${route.job}_`, "")}` : "id:1"));
+      setJobState("ready");
+    }).catch(() => {
+      if (!cancelled) setJobState("error");
+    });
+    return () => { cancelled = true; };
+  }, [route.job, routeCalibrationId]);
 
   // pull points based on mode
   function pathsFor(teamNum, opts = {}) {
@@ -5105,8 +5168,102 @@ function HeatmapView({ navigate, route }) {
 
   const filterPhase = (pts) => phaseFilter === "all" ? pts : pts.filter(p => p.phase === phaseFilter);
 
+  const jobHeatmapFrames = React.useMemo(() => {
+    if (!jobDetections?.frames?.length) return [];
+    if (routeCalibrationId && routeCalibrationId !== "none" && !jobCalibration) return [];
+    const vw = jobDetections.video_width || 1280;
+    const vh = jobDetections.video_height || 720;
+    const sectionOfInterest = jobCalibration?.section_of_interest || null;
+    return buildMotionTrackedFrames(jobDetections.frames, vw, vh, [], sectionOfInterest);
+  }, [jobDetections, jobCalibration, routeCalibrationId]);
+
+  const jobSubjectStats = React.useMemo(() => {
+    if (!route.job || !jobDetections?.frames?.length) return new Map();
+    const stats = new Map();
+    const ensure = (id) => {
+      const key = String(id);
+      const current = stats.get(key) || { raw: 0, valid: 0 };
+      stats.set(key, current);
+      return current;
+    };
+    for (const frame of jobDetections.frames || []) {
+      for (const det of frame.detections || []) {
+        const id = det.robot_id || String(det.track_id || "").replace(`${route.job}_`, "");
+        if (!id) continue;
+        ensure(id).raw += 1;
+      }
+    }
+    for (const frame of jobHeatmapFrames) {
+      for (const det of frame.detections || []) {
+        const id = det.robot_id || String(det.track_id || "").replace(`${route.job}_`, "");
+        if (!id) continue;
+        ensure(id).valid += 1;
+      }
+    }
+    return stats;
+  }, [jobDetections, jobHeatmapFrames, route.job]);
+
+  const jobSubjects = React.useMemo(() => {
+    if (!route.job) return [];
+    const labelWithStats = (label, trackIds) => {
+      const totals = trackIds.reduce((acc, id) => {
+        const stat = jobSubjectStats.get(String(id));
+        return {
+          raw: acc.raw + (stat?.raw || 0),
+          valid: acc.valid + (stat?.valid || 0),
+        };
+      }, { raw: 0, valid: 0 });
+      if (!totals.raw) return label;
+      if (!totals.valid) return `${label} · no valid projection`;
+      return `${label} · ${totals.valid}/${totals.raw} valid`;
+    };
+    const activeTracks = jobTracks.filter(t => !t.ignored);
+    const assigned = activeTracks
+      .filter(t => t.team_key)
+      .map(t => {
+        const shortId = String(t.track_id).replace(`${route.job}_`, "");
+        const teamNum = Number(String(t.team_key).replace(/^frc/, ""));
+        const teamInfo = getTeam(teamNum);
+        const label = `${teamNum}${teamInfo?.name ? ` — ${teamInfo.name}` : ""}`;
+        return { value: t.team_key, label: labelWithStats(label, [shortId]), trackIds: [shortId] };
+      });
+    if (assigned.length) return assigned;
+    return [1, 2, 3, 4, 5, 6].map(id => ({ value: `id:${id}`, label: labelWithStats(`Detection ID ${id}`, [String(id)]), trackIds: [String(id)] }));
+  }, [jobTracks, jobSubjectStats, route.job]);
+
+  function pathsForJobSubject(subject) {
+    if (!jobHeatmapFrames.length || !route.job) return [];
+    const selected = jobSubjects.find(s => s.value === subject) || jobSubjects[0];
+    const ids = new Set((selected?.trackIds || []).map(String));
+    const points = [];
+    for (const frame of jobHeatmapFrames) {
+      const phase = rebuiltPhaseAt(frame.video_ts ?? 0, getMatch(routeJob?.match)).id;
+      for (const det of frame.detections || []) {
+        const id = String(det.robot_id || "").replace(`${route.job}_`, "");
+        if (!ids.has(id)) continue;
+        points.push({ x: Number(det.field_x), y: Number(det.field_y), phase, conf: det.confidence, t: frame.video_ts ?? 0 });
+      }
+    }
+    return points;
+  }
+
   let panels = [];
-  if (mode === "team-match") {
+  if (mode === "job") {
+    const pts = filterPhase(pathsForJobSubject(jobSubject));
+    const subject = jobSubjects.find(s => s.value === jobSubject);
+    const totals = (subject?.trackIds || []).reduce((acc, id) => {
+      const stat = jobSubjectStats.get(String(id));
+      return { raw: acc.raw + (stat?.raw || 0), valid: acc.valid + (stat?.valid || 0) };
+    }, { raw: 0, valid: 0 });
+    panels = [{
+      title: subject?.label?.replace(/ · .+$/, "") || "Job heatmap",
+      points: pts,
+      sub: `${routeJob?.id || route.job} · ${pts.length} samples`,
+      team: Number(String(jobSubject).replace(/\D/g, "")),
+      rawSamples: totals.raw,
+      validSamples: totals.valid,
+    }];
+  } else if (mode === "team-match") {
     const m = getMatch(matchId);
     const pts = filterPhase(pathsFor(team, { singleMatch: matchId }));
     panels = [{ title: `Team ${team} · ${m?.label}`, points: pts, sub: `${getEvent(m?.event_id)?.code} · ${pts.length} samples`, team }];
@@ -5139,6 +5296,7 @@ function HeatmapView({ navigate, route }) {
       {/* Mode strip */}
       <div className="filterbar">
         <Segmented value={mode} onChange={setMode} items={[
+          ...(route.job ? [{ id: "job", label: "Job metadata" }] : []),
           { id: "team-event", label: "Single team — full event" },
           { id: "team-match", label: "Single team — one match" },
           { id: "compare",    label: "Compare two teams" },
@@ -5152,12 +5310,6 @@ function HeatmapView({ navigate, route }) {
           { id: "endgame", label: "Endgame" },
         ]}/>
         <span className="grow"/>
-        <span className="muted" style={{ fontSize: 11 }}>RESOLUTION</span>
-        <input type="range" min="20" max="80" step="2" value={resolution} onChange={e=>setResolution(+e.target.value)} style={{ width: 100 }}/>
-        <span className="mono" style={{ fontSize: 11, minWidth: 30 }}>{resolution}</span>
-        <span className="muted" style={{ fontSize: 11 }}>INTENSITY</span>
-        <input type="range" min="0.5" max="2" step="0.1" value={intensity} onChange={e=>setIntensity(+e.target.value)} style={{ width: 100 }}/>
-        <span className="mono" style={{ fontSize: 11, minWidth: 30 }}>{intensity.toFixed(1)}</span>
       </div>
 
       <div style={{ display: "grid", gridTemplateColumns: "240px 1fr", height: "100%", minHeight: 0 }}>
@@ -5168,8 +5320,8 @@ function HeatmapView({ navigate, route }) {
             <div style={{ padding: 10, display: "flex", flexDirection: "column", gap: 10 }}>
               <label className="field">
                 <span className="l">{mode === "compare" ? "Team A" : "Team"}</span>
-                <select className="input" value={team} onChange={e=>setTeam(+e.target.value)}>
-                  {TEAMS.map(t => <option key={t.num} value={t.num}>{t.num} — {t.name}</option>)}
+                <select className="input" value={mode === "job" ? jobSubject : team} onChange={e=>mode === "job" ? setJobSubject(e.target.value) : setTeam(+e.target.value)}>
+                  {mode === "job" ? jobSubjects.map(s => <option key={s.value} value={s.value}>{s.label}</option>) : TEAMS.map(t => <option key={t.num} value={t.num}>{t.num} — {t.name}</option>)}
                 </select>
               </label>
               {mode === "compare" && (
@@ -5197,7 +5349,7 @@ function HeatmapView({ navigate, route }) {
             <div className="hd">Matches included</div>
             <table className="tbl">
               <tbody>
-                {MATCHES.filter(m => m.tracked && (m.red.includes(team) || m.blue.includes(team))).slice(0, 14).map(m => {
+                {(mode === "job" && routeJob ? [getMatch(routeJob.match)].filter(Boolean) : MATCHES.filter(m => m.tracked && (m.red.includes(team) || m.blue.includes(team))).slice(0, 14)).map(m => {
                   const onRed = m.red.includes(team);
                   return (
                     <tr key={m.id} onClick={()=>navigate({view:"match", id:m.id})}>
@@ -5219,7 +5371,7 @@ function HeatmapView({ navigate, route }) {
             <div style={{ padding: 10 }}>
               <div style={{
                 height: 12, borderRadius: 4, marginBottom: 4,
-                background: "linear-gradient(to right, transparent, oklch(0.6 0.18 200) 30%, oklch(0.78 0.20 200))",
+                background: "linear-gradient(to right, transparent, oklch(0.82 0.12 95) 25%, oklch(0.78 0.18 70) 58%, oklch(0.72 0.22 35))",
               }}/>
               <div className="row mono" style={{ justifyContent: "space-between", fontSize: 10.5, color: "var(--text-3)" }}>
                 <span>0</span><span>median</span><span>peak</span>
@@ -5230,6 +5382,9 @@ function HeatmapView({ navigate, route }) {
 
         {/* Right: heatmap canvas */}
         <div style={{ overflow: "auto", padding: 12 }}>
+          {mode === "job" && jobState === "error" && (
+            <InferenceRequiredState title="No heatmap data" detail="This job does not have readable detections yet."/>
+          )}
           <div style={{ display: "grid", gridTemplateColumns: mode==="compare"?"1fr 1fr":"1fr", gap: 12 }}>
             {panels.map((p, i) => {
               const team = p.team;
@@ -5242,9 +5397,16 @@ function HeatmapView({ navigate, route }) {
                     <span className="tail muted">{p.sub}</span>
                   </div>
                   <div style={{ padding: 10 }}>
-                    <FieldSchematic showLabels={true}>
-                      <HeatmapLayer points={p.points} resolution={resolution} intensity={intensity}/>
-                    </FieldSchematic>
+                    {mode === "job" && p.rawSamples > 0 && p.validSamples === 0 ? (
+                      <InferenceRequiredState
+                        title="No valid field projection"
+                        detail="This ID has detections, but they project outside the calibrated field area. Recalibrate with this robot visible in the section of interest, or use a calibration from the same camera framing."
+                      />
+                    ) : (
+                      <FieldSchematic showLabels={true}>
+                        <HeatmapLayer points={p.points}/>
+                      </FieldSchematic>
+                    )}
                   </div>
                   <div className="stat-strip" style={{ borderTop: "1px solid var(--border)" }}>
                     <div className="stat"><div className="l">Samples</div><div className="v" style={{fontSize:16}}>{p.points.length.toLocaleString()}</div></div>
