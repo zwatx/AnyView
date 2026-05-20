@@ -5516,6 +5516,8 @@ function StrategyView({ id, navigate, dataVersion = 0 }) {
   const [playing, setPlaying] = React.useState(false);
   const [eventSearchOpen, setEventSearchOpen] = React.useState(false);
   const [matchSearchOpen, setMatchSearchOpen] = React.useState(false);
+  const lastSyncedEventId = React.useRef("");
+  const lastSyncedMatchId = React.useRef("");
   const completedJobSignature = React.useMemo(() => (
     JOBS
       .filter(job => job.status === "complete")
@@ -5569,12 +5571,16 @@ function StrategyView({ id, navigate, dataVersion = 0 }) {
   }, [eventMatches, match, matchQuery, matchSearchLabel]);
 
   React.useEffect(() => {
-    if (event) setEventQuery(eventSearchLabel(event));
-  }, [event, eventSearchLabel]);
+    if (!event || lastSyncedEventId.current === event.id) return;
+    lastSyncedEventId.current = event.id;
+    setEventQuery(eventSearchLabel(event));
+  }, [event?.id, event, eventSearchLabel]);
 
   React.useEffect(() => {
-    if (match) setMatchQuery(matchSearchLabel(match));
-  }, [match, matchSearchLabel]);
+    if (!match || lastSyncedMatchId.current === match.id) return;
+    lastSyncedMatchId.current = match.id;
+    setMatchQuery(matchSearchLabel(match));
+  }, [match?.id, match, matchSearchLabel]);
 
   React.useEffect(() => {
     setSelections({});
