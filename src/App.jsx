@@ -909,6 +909,7 @@ function getMatch(id)   { return MATCHES.find(m => m.id === id); }
 function getTeam(num)   { return TEAMS.find(t => t.num === num); }
 function matchesOf(eventId) { return MATCHES.filter(m => m.event_id === eventId); }
 function matchesForTeam(num) { return MATCHES.filter(m => m.red.includes(num) || m.blue.includes(num)); }
+function isQualificationMatch(match) { return (match?.level || match?.comp_level || "").toLowerCase() === "qm" || /^qm\d+$/i.test(match?.key || ""); }
 
 // expose
 Object.assign(window, {
@@ -5481,12 +5482,18 @@ function computeStrategyCollisionReport(teams, candidatesByTeam, selections, t) 
 }
 
 function StrategyView({ id, navigate, dataVersion = 0 }) {
-  const [matchId, setMatchId] = React.useState(id || MATCHES[0]?.id || "");
+  const initialMatch = getMatch(id) || MATCHES.find(isQualificationMatch) || MATCHES[0];
+  const [matchId, setMatchId] = React.useState(initialMatch?.id || "");
+  const [eventId, setEventId] = React.useState(initialMatch?.event_id || EVENTS[0]?.id || "");
+  const [eventQuery, setEventQuery] = React.useState("");
+  const [matchQuery, setMatchQuery] = React.useState("");
   const [loadedJobs, setLoadedJobs] = React.useState([]);
   const [loadState, setLoadState] = React.useState("idle");
   const [selections, setSelections] = React.useState({});
   const [t, setT] = React.useState(0);
   const [playing, setPlaying] = React.useState(false);
+  const eventListId = React.useId();
+  const matchListId = React.useId();
   const completedJobSignature = React.useMemo(() => (
     JOBS
       .filter(job => job.status === "complete")
@@ -5496,11 +5503,31 @@ function StrategyView({ id, navigate, dataVersion = 0 }) {
   ), [dataVersion]);
 
   React.useEffect(() => {
-    if (id && id !== matchId && getMatch(id)) setMatchId(id);
+    const routedMatch = getMatch(id);
+    if (id && id !== matchId && routedMatch) {
+      setMatchId(id);
+      setEventId(routedMatch.event_id);
+    }
   }, [id, matchId]);
 
   const match = getMatch(matchId) || MATCHES[0];
+  const event = getEvent(eventId) || getEvent(match?.event_id);
+  const qualificationMatches = React.useMemo(() => (
+    MATCHES
+      .filter(item => item.event_id === event?.id && isQualificationMatch(item))
+      .sort((a, b) => Number(a.number || a.match_number || 0) - Number(b.number || b.match_number || 0))
+  ), [event?.id, dataVersion]);
   const teams = React.useMemo(() => buildStrategyTeams(match), [match]);
+  const eventSearchLabel = React.useCallback((item) => `${item.code || item.id} · ${item.name || item.id}`, []);
+  const matchSearchLabel = React.useCallback((item) => `${item.label} · ${(item.red || []).join(",")} vs ${(item.blue || []).join(",")}`, []);
+
+  React.useEffect(() => {
+    if (event) setEventQuery(eventSearchLabel(event));
+  }, [event, eventSearchLabel]);
+
+  React.useEffect(() => {
+    if (match) setMatchQuery(matchSearchLabel(match));
+  }, [match, matchSearchLabel]);
 
   React.useEffect(() => {
     setSelections({});
@@ -5564,11 +5591,36 @@ function StrategyView({ id, navigate, dataVersion = 0 }) {
   const positions = React.useMemo(() => computeStrategyPositions(teams, candidatesByTeam, selections, t), [teams, candidatesByTeam, selections, t]);
   const collisionReport = React.useMemo(() => computeStrategyCollisionReport(teams, candidatesByTeam, selections, t), [teams, candidatesByTeam, selections, t]);
   const selectedCount = positions.length;
-  const event = getEvent(match?.event_id);
 
   const updateMatch = (value) => {
     setMatchId(value);
     navigate({ view: "strategy", id: value });
+  };
+  const updateEvent = (value) => {
+    setEventId(value);
+    const nextMatch = MATCHES.find(item => item.event_id === value && isQualificationMatch(item)) || MATCHES.find(item => item.event_id === value);
+    if (nextMatch) updateMatch(nextMatch.id);
+  };
+  const selectEventFromQuery = (value) => {
+    setEventQuery(value);
+    const normalized = value.trim().toLowerCase();
+    const picked = EVENTS.find(item => (
+      eventSearchLabel(item).toLowerCase() === normalized
+      || item.id.toLowerCase() === normalized
+      || (item.code || "").toLowerCase() === normalized
+    ));
+    if (picked && picked.id !== eventId) updateEvent(picked.id);
+  };
+  const selectMatchFromQuery = (value) => {
+    setMatchQuery(value);
+    const normalized = value.trim().toLowerCase();
+    const picked = qualificationMatches.find(item => (
+      matchSearchLabel(item).toLowerCase() === normalized
+      || item.label.toLowerCase() === normalized
+      || item.key?.toLowerCase() === normalized
+      || String(item.number || item.match_number || "") === normalized.replace(/^q(?:ual)?\s*/i, "")
+    ));
+    if (picked && picked.id !== matchId) updateMatch(picked.id);
   };
   const selectAuto = (teamId, candidateId) => setSelections(prev => ({
     ...prev,
@@ -5599,11 +5651,47 @@ function StrategyView({ id, navigate, dataVersion = 0 }) {
           <div className="lede">{event?.code || match.event_id} · choose autos, mirror paths, scrub the first 20 seconds</div>
         </div>
         <div className="tail">
-          <select className="input" value={match.id} onChange={e => updateMatch(e.target.value)} style={{ width: 240 }}>
-            {MATCHES.map(item => (
-              <option key={item.id} value={item.id}>{getEvent(item.event_id)?.code || item.event_id} · {item.label}</option>
-            ))}
-          </select>
+          <div className="strategy-search-select">
+            <Icon name="events" size={12}/>
+            <input
+              className="input"
+              list={eventListId}
+              value={eventQuery}
+              onChange={e => selectEventFromQuery(e.target.value)}
+              onBlur={() => event && setEventQuery(eventSearchLabel(event))}
+              placeholder="Search events"
+              aria-label="Search events"
+            />
+            <datalist id={eventListId}>
+              {EVENTS.map(item => (
+                <option key={item.id} value={eventSearchLabel(item)} />
+              ))}
+            </datalist>
+          </div>
+          <div className="strategy-search-select match">
+            <Icon name="match" size={12}/>
+            <input
+              className="input"
+              list={matchListId}
+              value={matchQuery}
+              onChange={e => selectMatchFromQuery(e.target.value)}
+              onBlur={() => match && setMatchQuery(matchSearchLabel(match))}
+              placeholder="Search qualification matches"
+              aria-label="Search qualification matches"
+            />
+            <datalist id={matchListId}>
+              {qualificationMatches.map(item => (
+                <option key={item.id} value={matchSearchLabel(item)} />
+              ))}
+            </datalist>
+          </div>
+          {!qualificationMatches.length && (
+            <select className="input" value={match.id} onChange={e => updateMatch(e.target.value)} style={{ width: 180 }}>
+              {matchesOf(event?.id).map(item => (
+                <option key={item.id} value={item.id}>{item.label}</option>
+              ))}
+            </select>
+          )}
           <button className="btn" onClick={() => { setSelections({}); setT(0); }}>
             <Icon name="reload" size={12}/> Reset
           </button>

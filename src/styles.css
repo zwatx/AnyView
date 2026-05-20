@@ -833,6 +833,25 @@ input[type="range"]::-moz-range-thumb { width: 12px; height: 12px; background: v
   font-size: 11.5px;
   font-weight: 600;
 }
+.strategy-search-select {
+  position: relative;
+  width: 220px;
+}
+.strategy-search-select.match {
+  width: 270px;
+}
+.strategy-search-select svg {
+  position: absolute;
+  left: 9px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--text-3);
+  pointer-events: none;
+}
+.strategy-search-select .input {
+  width: 100%;
+  padding-left: 28px;
+}
 .strategy-alliance-group {
   display: grid;
   gap: 5px;
