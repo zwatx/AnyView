@@ -1,6 +1,7 @@
 import React from 'react';
 import { BrowserRouter, useLocation, useNavigate } from 'react-router';
 import { Toaster, toast } from 'sonner';
+import { AnimatePresence, motion } from 'framer-motion';
 
 
 // ===== icons.jsx =====
@@ -94,6 +95,83 @@ function Icon({ name, size = 14, style, className, strokeWidth = 1.3 }) {
 }
 
 window.Icon = Icon;
+
+const copyIconVariants = {
+  hidden: { opacity: 0, scale: 0.5 },
+  visible: { opacity: 1, scale: 1 },
+};
+
+async function writeClipboardText(text) {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  textarea.style.pointerEvents = "none";
+  document.body.appendChild(textarea);
+  textarea.select();
+  const copied = document.execCommand("copy");
+  document.body.removeChild(textarea);
+  if (!copied) throw new Error("Clipboard copy failed");
+}
+
+function CopyButton({ getText, className = "btn sm ghost", iconSize = 11, title, disabled }) {
+  const [copied, setCopied] = React.useState(false);
+  const resetTimerRef = React.useRef(null);
+
+  React.useEffect(() => () => window.clearTimeout(resetTimerRef.current), []);
+
+  const copy = async () => {
+    if (disabled) return;
+    window.clearTimeout(resetTimerRef.current);
+    setCopied(true);
+    try {
+      const text = typeof getText === "function" ? getText() : getText;
+      await writeClipboardText(String(text ?? ""));
+      resetTimerRef.current = window.setTimeout(() => setCopied(false), 1400);
+    } catch (error) {
+      setCopied(false);
+      console.error("Copy failed", error);
+    }
+  };
+
+  return (
+    <button className={className} onClick={copy} aria-label={title || "Copy"} title={title} disabled={disabled}>
+      <span className="copy-icon-slot" aria-hidden="true">
+        <AnimatePresence mode="wait" initial={false}>
+          {copied ? (
+            <motion.span
+              key="checkmark"
+              variants={copyIconVariants}
+              initial="hidden"
+              animate="visible"
+              exit="hidden"
+              transition={{ duration: 0.14, ease: "easeOut" }}
+            >
+              <Icon name="check" size={iconSize}/>
+            </motion.span>
+          ) : (
+            <motion.span
+              key="copy"
+              variants={copyIconVariants}
+              initial="hidden"
+              animate="visible"
+              exit="hidden"
+              transition={{ duration: 0.14, ease: "easeOut" }}
+            >
+              <Icon name="copy" size={iconSize}/>
+            </motion.span>
+          )}
+        </AnimatePresence>
+      </span>
+    </button>
+  );
+}
 
 
 // ===== tweaks-panel.jsx =====
@@ -6214,7 +6292,12 @@ function HeatmapView({ navigate, route }) {
         </div>
         <div className="tail">
           <button className="btn"><Icon name="download" size={12}/> PNG</button>
-          <button className="btn"><Icon name="copy" size={12}/> Copy link</button>
+          <CopyButton
+            className="btn"
+            iconSize={12}
+            getText={() => window.location.href}
+            title="Copy heatmap link"
+          />
         </div>
       </div>
 
@@ -6591,6 +6674,13 @@ function CalibrationEditorView({ id, navigate }) {
     setPending({ img: null, field: null });
   }
 
+  function getPointPairsJson() {
+    return JSON.stringify({
+      image_points: points.map((p) => [p.img.x, p.img.y]),
+      field_points: points.map((p) => [p.field.x, p.field.y]),
+    }, null, 2);
+  }
+
   async function handleVideoFile(file) {
     if (!file) return;
     setVideoSrc(URL.createObjectURL(file));
@@ -6816,7 +6906,7 @@ function CalibrationEditorView({ id, navigate }) {
             <div className="hd">
               Point pairs
               <span className="tail">
-                <button className="btn sm ghost"><Icon name="copy" size={11}/> Copy as JSON</button>
+                <CopyButton getText={getPointPairsJson} title="Copy point pairs as JSON" />
                 <button className="btn sm"><Icon name="plus" size={11}/> Add pair</button>
               </span>
             </div>
@@ -8030,8 +8120,7 @@ function Sidebar({ route, navigate }) {
   return (
     <aside className="rail">
       <div className="brand">
-        <span className="name">AnyView</span>
-        <span className="ver">v0.4</span>
+        <Icon name="cmd" size={16} />
       </div>
 
       {/* Active event banner */}
