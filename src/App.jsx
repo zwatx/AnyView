@@ -2980,6 +2980,7 @@ function NewJobForm({ navigate, route }) {
               <select className="input" value={tracker} onChange={e=>setTracker(e.target.value)}>
                 <option value="frc-anchor-hybrid">FRC anchor hybrid (recommended)</option>
                 <option value="boxmot-bytetrack">BoxMOT ByteTrack</option>
+                <option value="boxmot-botsort">BoxMOT BoT-SORT (experimental)</option>
                 <option value="boxmot-ocsort">BoxMOT OC-SORT</option>
                 <option value="legacy-custom">Legacy custom tracker</option>
               </select>
@@ -7318,6 +7319,7 @@ function SettingsView() {
                 <select className="input" value={inferenceDefaults.tracker || "frc-anchor-hybrid"} onChange={(e)=>setInferenceDefaults(prev => ({ ...prev, tracker: e.target.value }))}>
                   <option value="frc-anchor-hybrid">FRC anchor hybrid (recommended)</option>
                   <option value="boxmot-bytetrack">BoxMOT ByteTrack</option>
+                  <option value="boxmot-botsort">BoxMOT BoT-SORT (experimental)</option>
                   <option value="boxmot-ocsort">BoxMOT OC-SORT</option>
                   <option value="legacy-custom">Legacy custom tracker</option>
                 </select>
