@@ -3472,12 +3472,36 @@ function useDetections(jobId) {
     setLoading(true);
     fetch(`/api/jobs/${encodeURIComponent(jobId)}/detections`)
       .then(r => r.ok ? r.json() : Promise.reject(r.status))
-      .then(d => { if (!cancelled) setData(d); })
+      .then(d => { if (!cancelled) setData(normalizeDetectionTimeline(d)); })
       .catch(() => { if (!cancelled) setData(null); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
   }, [jobId]);
   return { data, loading };
+}
+
+function normalizeDetectionTimeline(data) {
+  if (!data?.frames?.length) return data;
+  const hasMatchTime = data.frames.some(frame => Number.isFinite(Number(frame.match_ts)));
+  if (!hasMatchTime) return data;
+  return {
+    ...data,
+    timeline_basis: "match_ts",
+    frames: data.frames.map(frame => {
+      const matchTs = Number(frame.match_ts);
+      if (!Number.isFinite(matchTs)) return frame;
+      return {
+        ...frame,
+        source_video_ts: frame.video_ts,
+        video_ts: matchTs,
+        detections: (frame.detections || []).map(det => ({
+          ...det,
+          source_video_ts: det.video_ts,
+          video_ts: matchTs,
+        })),
+      };
+    }),
+  };
 }
 
 function findFrameAtTime(frames, videoTs) {
