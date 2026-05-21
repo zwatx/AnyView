@@ -58,6 +58,8 @@ class LocalVideoInferenceIn(BaseModel):
     max_width: int | None = None
     max_frames: int | None = None
     tracker: str | None = None
+    detect_match_bounds: bool = False
+    match_duration_seconds: float | None = None
 
 
 class WatchBotIn(BaseModel):

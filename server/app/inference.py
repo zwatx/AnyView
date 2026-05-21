@@ -4,6 +4,7 @@ import os
 import json
 from pathlib import Path
 import shutil
+import subprocess
 from typing import Any
 from uuid import uuid4
 
@@ -12,13 +13,16 @@ import numpy as np
 
 from .config import settings
 from .db import dumps, loads, one, tx, utcnow
-from .model_adapter import OnnxModelAdapter
+from .model_adapter import OnnxModelAdapter, RFDetrModelAdapter
 from .model_adapter import Detection
 from .boxmot_tracking import BoxMOTLayer
+from .match_bounds import DEFAULT_MATCH_DURATION_SECONDS, detect_match_bounds as detect_official_match_bounds
 from .tracking import ByteTrackLayer, HybridRobotTracker
 
 
 ROBOFLOW_RUNTIME_MODEL_ID = "roboflow-local"
+RFDETR_SMALL_MODEL_ID = "rfdetr-small-local"
+RFDETR_LARGE_MODEL_ID = "rfdetr-large-local"
 
 
 def _append_job_log(conn, job_id: str, level: str, message: str) -> None:
@@ -36,6 +40,19 @@ def _is_roboflow_model(model_id: str | None) -> bool:
     if not model_id:
         return True
     return model_id in {ROBOFLOW_RUNTIME_MODEL_ID, settings.roboflow_model_id} or "/" in model_id
+
+
+def _is_rfdetr_small_model(model_id: str | None) -> bool:
+    return (model_id or "").strip().lower() == RFDETR_SMALL_MODEL_ID
+
+
+def _is_rfdetr_large_model(model_id: str | None) -> bool:
+    return (model_id or "").strip().lower() == RFDETR_LARGE_MODEL_ID
+
+
+def _rfdetr_variant(model_id: str | None, model_path: str | None) -> str:
+    value = f"{model_id or ''} {model_path or ''}".lower()
+    return "large" if "large" in value else "small"
 
 
 def _normalize_detection_label(label: object) -> str:
@@ -110,6 +127,86 @@ def _project_detection_to_field(det: Detection, h: np.ndarray | None, video_widt
         det.field_y = float(max(0.0, min(1.0, fy)))
 
 
+def _write_video_clip(
+    source: Path,
+    destination: Path,
+    *,
+    start_frame: int,
+    end_frame: int | None,
+    fps: float,
+) -> bool:
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg and fps > 0:
+        duration = None
+        if end_frame is not None:
+            duration = max(0.0, (end_frame - max(0, start_frame) + 1) / fps)
+        cmd = [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-ss",
+            f"{max(0, start_frame) / fps:.6f}",
+            "-i",
+            str(source),
+        ]
+        if duration is not None:
+            cmd.extend(["-t", f"{duration:.6f}"])
+        cmd.extend([
+            "-map",
+            "0:v:0",
+            "-an",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "22",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(destination),
+        ])
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            subprocess.run(cmd, check=True, capture_output=True, text=True)
+            if destination.exists() and destination.stat().st_size > 0:
+                return True
+        except (subprocess.CalledProcessError, OSError):
+            pass
+
+    cap = cv2.VideoCapture(str(source))
+    if not cap.isOpened():
+        return False
+    try:
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        if width <= 0 or height <= 0 or fps <= 0:
+            return False
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        writer = cv2.VideoWriter(str(destination), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
+        if not writer.isOpened():
+            return False
+        try:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, start_frame))
+            frame_index = max(0, start_frame)
+            while True:
+                if end_frame is not None and frame_index > end_frame:
+                    break
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                writer.write(frame)
+                frame_index += 1
+        finally:
+            writer.release()
+        return destination.exists() and destination.stat().st_size > 0
+    finally:
+        cap.release()
+
+
 def run_video_inference(
     video_path: str,
     model_id: str | None = None,
@@ -126,14 +223,25 @@ def run_video_inference(
     max_width: int | None = None,
     max_frames: int | None = None,
     tracker: str | None = None,
+    detect_match_bounds: bool = False,
+    match_duration_seconds: float = DEFAULT_MATCH_DURATION_SECONDS,
     **_kwargs,
 ) -> dict[str, object]:
     source = Path(video_path).expanduser()
     if not source.exists():
         raise FileNotFoundError(f"video not found: {source}")
     use_roboflow = _is_roboflow_model(model_id)
+    use_rfdetr_small = _is_rfdetr_small_model(model_id)
+    use_rfdetr_large = _is_rfdetr_large_model(model_id)
+    use_rfdetr = use_rfdetr_small or use_rfdetr_large
+    if use_rfdetr:
+        use_roboflow = False
     resolved_model_id = model_id if use_roboflow and model_id not in (None, ROBOFLOW_RUNTIME_MODEL_ID) else settings.roboflow_model_id
-    model = Path(model_path).expanduser() if model_path else settings.model_path
+    if use_rfdetr:
+        default_rfdetr_path = settings.rfdetr_large_path if use_rfdetr_large else settings.rfdetr_small_path
+        model = Path(model_path).expanduser() if model_path else default_rfdetr_path
+    else:
+        model = Path(model_path).expanduser() if model_path else settings.model_path
     if not use_roboflow and not model.exists():
         raise FileNotFoundError(f"model not found: {model}")
 
@@ -145,6 +253,7 @@ def run_video_inference(
     params = {
         "video_path": str(source),
         "model_path": str(model) if not use_roboflow else None,
+        "runtime_type": "rfdetr-pytorch" if use_rfdetr else ("roboflow-local" if use_roboflow else "onnxruntime"),
         "roboflow_workspace": settings.roboflow_workspace if use_roboflow else None,
         "roboflow_model_id": resolved_model_id if use_roboflow else None,
         "confidence": confidence,
@@ -155,6 +264,8 @@ def run_video_inference(
         "max_frames": max_frames,
         "calibration_id": calibration_id,
         "tracker": tracker_name,
+        "detect_match_bounds": bool(detect_match_bounds),
+        "match_duration_seconds": float(match_duration_seconds or DEFAULT_MATCH_DURATION_SECONDS),
     }
     with tx() as conn:
         conn.execute(
@@ -175,7 +286,7 @@ def run_video_inference(
                 request_id,
                 event_key,
                 match_key,
-                ROBOFLOW_RUNTIME_MODEL_ID if use_roboflow else "onnx-local",
+                (RFDETR_LARGE_MODEL_ID if use_rfdetr_large else RFDETR_SMALL_MODEL_ID) if use_rfdetr else (ROBOFLOW_RUNTIME_MODEL_ID if use_roboflow else "onnx-local"),
                 "processing",
                 0,
                 "video_path",
@@ -188,10 +299,23 @@ def run_video_inference(
         _append_job_log(conn, job_id, "info", f"Opened source video {source.name}")
         if use_roboflow:
             _append_job_log(conn, job_id, "info", f"Loading Roboflow model {resolved_model_id} from workspace {settings.roboflow_workspace}")
+        elif use_rfdetr:
+            _append_job_log(conn, job_id, "info", f"Loading RF-DETR {_rfdetr_variant(model_id, str(model)).title()} checkpoint {model.name}")
         else:
             _append_job_log(conn, job_id, "info", f"Loading model {model.name}")
 
-    adapter = None if use_roboflow else OnnxModelAdapter(model, labels=["red", "blue"])
+    if use_roboflow:
+        adapter = None
+    elif use_rfdetr:
+        adapter = RFDetrModelAdapter(model, labels=["red", "blue"], variant=_rfdetr_variant(model_id, str(model)))
+        with tx() as conn:
+            _append_job_log(conn, job_id, "ok", f"RF-DETR {adapter.variant.title()} ready on {adapter.device}; optimized={adapter.optimized}")
+            if adapter.class_labels:
+                _append_job_log(conn, job_id, "info", f"RF-DETR class map: {adapter.class_labels}")
+            if adapter.optimize_error:
+                _append_job_log(conn, job_id, "warn", f"RF-DETR optimize_for_inference skipped: {adapter.optimize_error}")
+    else:
+        adapter = OnnxModelAdapter(model, labels=["red", "blue"])
     cap = cv2.VideoCapture(str(source))
     if not cap.isOpened():
         raise RuntimeError(f"could not open video: {source}")
@@ -205,6 +329,11 @@ def run_video_inference(
     video_width = float(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
     video_height = float(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
     homography = _load_calibration_matrix(calibration_id)
+    match_start_video_ts = 0.0
+    match_end_video_ts: float | None = None
+    match_start_frame = 0
+    match_end_frame: int | None = None
+    bounds_metadata: dict[str, object] | None = None
 
     with tx() as conn:
         duration = total_frames / fps if fps and total_frames else 0
@@ -227,7 +356,51 @@ def run_video_inference(
             _append_job_log(conn, job_id, "ok", f"Loaded calibration {calibration_id}; writing field_x/field_y projections")
         elif calibration_id:
             _append_job_log(conn, job_id, "warn", f"Calibration {calibration_id} has no usable homography; top-down output will be empty")
+
+    if detect_match_bounds:
+        with tx() as conn:
+            _append_job_log(conn, job_id, "info", "Detecting official match start icon across the full frame")
+        try:
+            bounds = detect_official_match_bounds(
+                source,
+                fps=fps,
+                total_frames=total_frames,
+                match_duration_seconds=float(match_duration_seconds or DEFAULT_MATCH_DURATION_SECONDS),
+            )
+        except Exception as exc:
+            cap.release()
+            with tx() as conn:
+                conn.execute(
+                    "UPDATE inference_jobs SET status = 'failed', error = ?, updated_at = ? WHERE job_id = ?",
+                    (str(exc), utcnow(), job_id),
+                )
+                _append_job_log(conn, job_id, "err", f"Match-bound detection failed: {exc}")
+            raise
+        bounds_metadata = bounds.to_dict()
+        match_start_video_ts = float(bounds.start_video_ts)
+        match_end_video_ts = float(bounds.end_video_ts) if bounds.end_video_ts is not None else None
+        match_start_frame = int(bounds.start_frame)
+        match_end_frame = int(bounds.end_frame) if bounds.end_frame is not None else None
+        params["match_start_video_ts"] = match_start_video_ts
+        params["match_end_video_ts"] = match_end_video_ts
+        params["match_duration_seconds"] = float(match_duration_seconds or DEFAULT_MATCH_DURATION_SECONDS)
+        params["match_bounds_detection"] = bounds_metadata
+        with tx() as conn:
+            conn.execute(
+                "UPDATE inference_jobs SET params_json = ?, updated_at = ? WHERE job_id = ?",
+                (dumps(params), utcnow(), job_id),
+            )
+            _append_job_log(
+                conn,
+                job_id,
+                "ok",
+                f"Detected match start at {match_start_video_ts:.2f}s; stopping at {match_end_video_ts:.2f}s; icon confidence {bounds.confidence:.2f}",
+            )
+
+    with tx() as conn:
         _append_job_log(conn, job_id, "info", "Inference started")
+        if not detect_match_bounds:
+            _append_job_log(conn, job_id, "info", "Match-bound detection disabled; processing from the first sampled frame")
 
     processed = 0
     total_detections = 0
@@ -237,7 +410,7 @@ def run_video_inference(
             high_confidence=max(confidence, 0.5),
             low_confidence=max(0.05, min(confidence * 0.5, 0.25)),
             iou_threshold=0.38,
-            fps=effective_fps or fps or 30.0,
+            fps=fps or 30.0,
             max_lost_seconds=0.2,
             recovery_field_gate=0.24,
             recovery_iou_threshold=0.46,
@@ -248,7 +421,7 @@ def run_video_inference(
             high_confidence=max(confidence, 0.5),
             low_confidence=max(0.05, min(confidence * 0.5, 0.25)),
             iou_threshold=0.32,
-            fps=effective_fps or fps or 30.0,
+            fps=fps or 30.0,
             coast_seconds=0.75,
             reacquire_seconds=4.0,
             long_lost_seconds=30.0,
@@ -308,6 +481,7 @@ def run_video_inference(
         if max_frames is not None and processed >= max_frames:
             return
         video_ts = frame_index / fps if fps else 0.0
+        match_ts = max(0.0, video_ts - match_start_video_ts) if detect_match_bounds else video_ts
         for det in detections:
             _project_detection_to_field(det, homography, video_width, video_height)
         tracks = tracker.update(frame_index, detections, frame)
@@ -341,6 +515,7 @@ def run_video_inference(
                     "track_id": full_track_id,
                     "frame_index": frame_index,
                     "video_ts": video_ts,
+                    "match_ts": match_ts,
                     "bbox": [round(v, 1) for v in det.bbox],
                     "field_x": det.field_x,
                     "field_y": det.field_y,
@@ -354,6 +529,7 @@ def run_video_inference(
                 "track_id": f"{job_id}_{robot_id}" if robot_id is not None else None,
                 "field_x": round(det.field_x, 4) if det.field_x is not None else None,
                 "field_y": round(det.field_y, 4) if det.field_y is not None else None,
+                "match_ts": round(match_ts, 4),
                 "tracking_debug": {"reason": tentative_reasons[id(det)]} if id(det) in tentative_reasons else None,
             })
 
@@ -379,6 +555,7 @@ def run_video_inference(
                 "track_id": full_track_id,
                 "frame_index": frame_index,
                 "video_ts": video_ts,
+                "match_ts": match_ts,
                 "bbox": [round(v, 1) for v in predicted.bbox],
                 "field_x": predicted.field_x,
                 "field_y": predicted.field_y,
@@ -392,6 +569,7 @@ def run_video_inference(
                 "track_id": full_track_id,
                 "field_x": round(predicted.field_x, 4) if predicted.field_x is not None else None,
                 "field_y": round(predicted.field_y, 4) if predicted.field_y is not None else None,
+                "match_ts": round(match_ts, 4),
                 "tracking_debug": {"reason": "coasted_motion_prediction"},
             })
         total_detections += len(frame_dets)
@@ -399,6 +577,7 @@ def run_video_inference(
         all_frames.append({
             "frame_index": frame_index,
             "video_ts": round(video_ts, 4),
+            "match_ts": round(match_ts, 4),
             "detections": frame_dets,
         })
 
@@ -435,6 +614,11 @@ def run_video_inference(
                 if predictions is None or video_frame is None:
                     return
                 frame_index = _frame_index_from_video_frame(video_frame, fps, processed)
+                if detect_match_bounds and frame_index < match_start_frame:
+                    return
+                if match_end_frame is not None and frame_index > match_end_frame:
+                    pipeline.terminate()
+                    return
                 frame_image = getattr(video_frame, "image", None)
                 handle_detections(frame_index, _prediction_to_detections(predictions), frame_image)
 
@@ -452,12 +636,17 @@ def run_video_inference(
             pipeline.start()
             pipeline.join()
         else:
-            frame_index = -1
+            if detect_match_bounds and match_start_frame > 0:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, match_start_frame)
+                next_sample_frame = float(match_start_frame)
+            frame_index = match_start_frame - 1 if detect_match_bounds else -1
             while True:
                 ok, frame = cap.read()
                 if not ok:
                     break
                 frame_index += 1
+                if match_end_frame is not None and frame_index > match_end_frame:
+                    break
                 if frame_index + 1e-9 < next_sample_frame:
                     continue
                 while next_sample_frame <= frame_index + 1e-9:
@@ -512,6 +701,10 @@ def run_video_inference(
         "confidence_threshold": confidence,
         "iou_threshold": iou_threshold,
         "tracker": tracker_name,
+        "match_start_video_ts": match_start_video_ts if detect_match_bounds else None,
+        "match_end_video_ts": match_end_video_ts,
+        "match_duration_seconds": float(match_duration_seconds or DEFAULT_MATCH_DURATION_SECONDS) if detect_match_bounds else None,
+        "match_bounds_detection": bounds_metadata,
         "frames": all_frames,
     }
 
@@ -519,7 +712,14 @@ def run_video_inference(
         json.dump(detection_data, f)
 
     source_copy_path = settings.output_dir / f"{job_id}_source{source.suffix or '.mp4'}"
-    if not source_copy_path.exists():
+    original_source_copy_path = source_copy_path
+    if detect_match_bounds:
+        clipped_path = settings.output_dir / f"{job_id}_source_trimmed.mp4"
+        if _write_video_clip(source, clipped_path, start_frame=match_start_frame, end_frame=match_end_frame, fps=fps):
+            source_copy_path = clipped_path
+        elif not source_copy_path.exists():
+            shutil.copy2(source, source_copy_path)
+    elif not source_copy_path.exists():
         shutil.copy2(source, source_copy_path)
 
     with tx() as conn:
@@ -561,13 +761,14 @@ def run_video_inference(
             conn.execute(
                 """
                 INSERT INTO track_points
-                  (track_id, frame_index, video_ts, bbox_json, field_x, field_y, confidence)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                  (track_id, frame_index, video_ts, match_ts, bbox_json, field_x, field_y, confidence)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     point["track_id"],
                     point["frame_index"],
                     point["video_ts"],
+                    point["match_ts"],
                     dumps(point["bbox"]),
                     point["field_x"],
                     point["field_y"],
@@ -600,6 +801,9 @@ def run_video_inference(
         params["total_tracks"] = len(track_summaries)
         params["detections_path"] = str(detections_path)
         params["source_video_path"] = str(source_copy_path)
+        if detect_match_bounds:
+            params["source_video_offset_seconds"] = match_start_video_ts
+            params["original_source_video_path"] = str(original_source_copy_path)
         conn.execute(
             """
             UPDATE inference_jobs
