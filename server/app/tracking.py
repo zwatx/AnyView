@@ -90,6 +90,10 @@ class HybridRobotTracker:
         active_field_jitter: float = 0.035,
         no_cross_field_gate: float = 0.18,
         assignment_margin: float = 0.35,
+        lost_competitor_margin: float = 0.035,
+        bbox_motion_weight: float = 0.002,
+        active_bbox_jitter: float = 24.0,
+        max_bbox_speed_per_second: float = 650.0,
     ) -> None:
         self.high_confidence = high_confidence
         self.low_confidence = low_confidence
@@ -105,6 +109,10 @@ class HybridRobotTracker:
         self.active_field_jitter = active_field_jitter
         self.no_cross_field_gate = no_cross_field_gate
         self.assignment_margin = assignment_margin
+        self.lost_competitor_margin = lost_competitor_margin
+        self.bbox_motion_weight = bbox_motion_weight
+        self.active_bbox_jitter = active_bbox_jitter
+        self.max_bbox_speed_per_second = max_bbox_speed_per_second
         self._red_ids: list[int] = [3, 2, 1]
         self._blue_ids: list[int] = [6, 5, 4]
         self.tracks: dict[int, Track] = {}
@@ -157,7 +165,11 @@ class HybridRobotTracker:
         speed_gate = self.active_field_jitter + self.max_field_speed_per_second * dt
         return min(self.active_field_gate, speed_gate)
 
-    def _candidate_score(self, track: Track, det: Detection, frame_index: int) -> tuple[float, str] | None:
+    def _active_bbox_motion_gate(self, missing: int) -> float:
+        dt = max(1 / self.fps, missing / self.fps)
+        return self.active_bbox_jitter + self.max_bbox_speed_per_second * dt
+
+    def _candidate_score(self, track: Track, det: Detection, frame_index: int) -> tuple[float, str, float | None] | None:
         alliance = _alliance(det.label)
         if alliance == "red" and track.track_id > 3:
             return None
@@ -173,6 +185,22 @@ class HybridRobotTracker:
 
         field_dist = _field_distance(track.detection, det)
         pred_x, pred_y = self._field_prediction(track, missing)
+        bbox_motion_penalty = 0.0
+        predicted_bbox = self._predicted_bbox(track, missing)
+        pred_cx, pred_cy = self._bbox_center(Detection(
+            bbox=predicted_bbox,
+            confidence=track.detection.confidence,
+            class_id=track.detection.class_id,
+            label=track.detection.label,
+            field_x=track.detection.field_x,
+            field_y=track.detection.field_y,
+        ))
+        det_cx, det_cy = self._bbox_center(det)
+        bbox_motion_dist = ((pred_cx - det_cx) ** 2 + (pred_cy - det_cy) ** 2) ** 0.5
+        if state in {"active", "coasting"} and bbox_motion_dist > self._active_bbox_motion_gate(missing):
+            return None
+        bbox_motion_penalty = bbox_motion_dist * self.bbox_motion_weight
+
         if pred_x is not None and pred_y is not None and det.field_x is not None and det.field_y is not None:
             field_dist = ((pred_x - det.field_x) ** 2 + (pred_y - det.field_y) ** 2) ** 0.5
             implied_speed = field_dist / max(1 / self.fps, missing / self.fps)
@@ -192,7 +220,6 @@ class HybridRobotTracker:
                     return None
                 field_dist = anchor_dist
         else:
-            predicted_bbox = self._predicted_bbox(track, missing)
             iou = _iou(predicted_bbox, det.bbox)
             if state in {"lost", "lost_anchor"}:
                 return None
@@ -205,7 +232,7 @@ class HybridRobotTracker:
 
         state_bonus = {"active": 3.0, "coasting": 2.5, "lost": 1.4, "lost_anchor": 0.4}.get(state, 0.0)
         confidence_bonus = det.confidence * 0.25
-        return state_bonus + confidence_bonus - (field_dist or 0.0) * 5.0 - missing / self.fps * 0.03, state
+        return state_bonus + confidence_bonus - (field_dist or 0.0) * 5.0 - bbox_motion_penalty - missing / self.fps * 0.03, state, field_dist
 
     def _predicted_bbox(self, track: Track, frame_delta: int) -> tuple[float, float, float, float]:
         dx = track.vx * frame_delta
@@ -229,13 +256,38 @@ class HybridRobotTracker:
         dets: list[Detection],
         frame_index: int,
     ) -> tuple[list[tuple[int, int, str]], set[int]]:
-        candidates: dict[tuple[int, int], tuple[float, str]] = {}
+        candidates: dict[tuple[int, int], tuple[float, str, float | None]] = {}
         for ti, track_id in enumerate(track_ids):
             track = self.tracks[track_id]
             for di, det in enumerate(dets):
                 score = self._candidate_score(track, det, frame_index)
                 if score is not None:
                     candidates[(ti, di)] = score
+
+        for di in range(len(dets)):
+            lost_claims = [
+                (ti, value)
+                for (ti, candidate_di), value in candidates.items()
+                if candidate_di == di and value[1] in {"lost", "lost_anchor"} and value[2] is not None
+            ]
+            if len(lost_claims) < 2:
+                continue
+            distances = sorted(value[2] for _, value in lost_claims if value[2] is not None)
+            if len(distances) >= 2 and distances[1] - distances[0] < self.lost_competitor_margin:
+                for ti, _ in lost_claims:
+                    del candidates[(ti, di)]
+                self.tentative_detections.append(TentativeDetection(dets[di], "ambiguous_lost_anchor_assignment"))
+                self.events.append({
+                    "event_type": "blocked_lost_anchor_assignment",
+                    "frame_index": frame_index,
+                    "reason": "ambiguous_lost_anchor_assignment",
+                })
+                continue
+            best_dist = distances[0]
+            for ti, value in lost_claims:
+                field_dist = value[2]
+                if field_dist is not None and field_dist > best_dist + self.lost_competitor_margin:
+                    del candidates[(ti, di)]
 
         best_score = float("-inf")
         best_pairs: list[tuple[int, int, str]] = []
@@ -337,7 +389,7 @@ class HybridRobotTracker:
                         if candidate is None:
                             valid = False
                             break
-                        score, state = candidate
+                        score, state, _ = candidate
                         total += score
                         pairs.append((track_ids[ti], di, state))
                     if not valid or crosses_nearby_tracks(pairs) or motion_model_disagrees(pairs):

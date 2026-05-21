@@ -178,6 +178,25 @@ def test_active_track_cannot_teleport_across_close_neighbor():
     assert tracker.tracks[left_id].state == "coasting"
 
 
+def test_active_track_cannot_jump_to_distant_bbox_when_field_position_is_clamped():
+    tracker = HybridRobotTracker(fps=20)
+
+    first = tracker.update(0, [
+        det_with_bbox("red", 0.214, 1.0, (172.6, 956.5, 244.2, 1003.0)),
+    ])
+    track_id = first[0].track_id
+
+    tracks = tracker.update(3, [
+        det_with_bbox("red", 0.134, 1.0, (33.6, 891.0, 97.6, 926.0)),
+    ])
+
+    assert tracks
+    assert tracker.tracks[track_id].state == "coasting"
+    assert tracker.tracks[track_id].detection.field_x == 0.214
+    assert tracker.tentative_detections
+    assert tracker.tentative_detections[0].reason == "reserved_lost_anchor_blocks_new_id"
+
+
 def test_coasting_track_exposes_motion_prediction():
     tracker = HybridRobotTracker(fps=20, coast_seconds=0.75)
 
@@ -232,6 +251,47 @@ def test_two_lost_robots_reacquire_by_nearest_anchor_not_loss_order():
     reacquired = tracker.update(20, [det("blue", 0.78, 0.79)])
 
     assert reacquired[0].track_id == near_high_id
+
+
+def test_two_recently_lost_robots_reacquire_single_return_by_position_not_loss_order():
+    tracker = HybridRobotTracker(fps=20, coast_seconds=0.05, reacquire_seconds=4)
+
+    initial = tracker.update(0, [
+        det_with_bbox("blue", 0.20, 0.20, (100, 100, 140, 140)),
+        det_with_bbox("blue", 0.80, 0.80, (700, 700, 740, 740)),
+    ])
+    start_ids = ids_by_position(initial)
+    low_id = start_ids[(0.2, 0.2)]
+    high_id = start_ids[(0.8, 0.8)]
+
+    tracker.update(3, [])
+    reacquired = tracker.update(4, [
+        det_with_bbox("blue", 0.79, 0.80, (690, 700, 730, 740)),
+    ])
+
+    assert reacquired[0].track_id == high_id
+    assert tracker.tracks[low_id].state == "lost"
+
+
+def test_ambiguous_lost_anchor_reacquisition_stays_tentative():
+    tracker = HybridRobotTracker(fps=20, coast_seconds=0.05, reacquire_seconds=4)
+
+    initial = tracker.update(0, [
+        det("red", 0.40, 0.50),
+        det("red", 0.46, 0.50),
+    ])
+    start_ids = ids_by_position(initial)
+    left_id = start_ids[(0.4, 0.5)]
+    right_id = start_ids[(0.46, 0.5)]
+
+    tracker.update(3, [])
+    tracks = tracker.update(4, [det("red", 0.43, 0.50)])
+
+    assert tracks == []
+    assert tracker.tracks[left_id].state == "lost"
+    assert tracker.tracks[right_id].state == "lost"
+    assert tracker.tentative_detections
+    assert tracker.tentative_detections[0].reason == "ambiguous_lost_anchor_assignment"
 
 
 def test_missing_calibration_falls_back_to_raw_box_association_for_short_gaps():
