@@ -7317,6 +7317,12 @@ function SettingsView() {
             <div className="hd">Inference defaults</div>
             <div style={{ padding: 14, display: "grid", gridTemplateColumns: "1fr 1fr", gap: 14 }}>
               <label className="field">
+                <span className="l">Default model</span>
+                <select className="input" value={inferenceDefaults.default_model_id || "roboflow-local"} onChange={(e)=>setInferenceDefaults(prev => ({ ...prev, default_model_id: e.target.value }))}>
+                  {MODEL_OPTIONS.map((model) => <option key={model.id} value={model.id}>{model.label}</option>)}
+                </select>
+              </label>
+              <label className="field">
                 <span className="l">Default confidence</span>
                 <div className="row" style={{ gap: 8 }}>
                   <input type="range" min="0" max="1" step="0.01" value={inferenceDefaults.confidence} onChange={(e)=>setInferenceDefaults(prev => ({ ...prev, confidence: +e.target.value }))}/>
