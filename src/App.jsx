@@ -66,6 +66,20 @@ const ICONS = {
   status_x:  <g><circle cx="8" cy="8" r="6"/><path d="M5.5 5.5l5 5M10.5 5.5l-5 5"/></g>,
 };
 
+
+const LOCAL_RF_DETR_SMALL_ID = "rfdetr-small-local";
+const LOCAL_RF_DETR_LARGE_ID = "rfdetr-large-local";
+const MODEL_OPTIONS = [
+  { id: "roboflow-local", label: "Roboflow vigil-dataset-26s5n/7 (local video pipeline)", help: "Runs locally with Roboflow InferencePipeline using ROBOFLOW_API_KEY" },
+  { id: LOCAL_RF_DETR_SMALL_ID, label: "RF-DETR Small (local .pth, Apple Silicon)", help: "Uses checkpoint_best_total.pth with MPS/float16 optimization when available" },
+  { id: LOCAL_RF_DETR_LARGE_ID, label: "RF-DETR Large (local .pth, Apple Silicon)", help: "Uses a local large checkpoint with MPS/float16 optimization when available" },
+  { id: "yolo11m", label: "YOLO11m (local ONNX)", help: "Uses server/best.onnx through ONNX Runtime" },
+];
+
+function modelHelp(modelId) {
+  return MODEL_OPTIONS.find((model) => model.id === modelId)?.help || "Runs locally with configured server defaults";
+}
+
 function Icon({ name, size = 14, style, className, strokeWidth = 1.3 }) {
   const node = ICONS[name];
   if (!node) return null;
@@ -2625,6 +2639,7 @@ function NewJobForm({ navigate, route }) {
   const [writeAnnotated, setWriteAnnotated] = React.useState(true);
   const [saveRaw, setSaveRaw] = React.useState(false);
   const [modelId, setModelId] = React.useState("roboflow-local");
+  const [modelInfo, setModelInfo] = React.useState(null);
   const [conf, setConf] = React.useState(0.5);
   const [iou, setIou] = React.useState(0.55);
   const [maxFps, setMaxFps] = React.useState(20);
@@ -2649,6 +2664,8 @@ function NewJobForm({ navigate, route }) {
         if (typeof defaults.max_fps === "number") setMaxFps(defaults.max_fps);
         if (typeof defaults.max_width === "number") setMaxW(defaults.max_width);
         if (typeof defaults.tracker === "string") setTracker(defaults.tracker);
+        if (typeof defaults.default_model_id === "string") setModelId(defaults.default_model_id);
+        setModelInfo(data.model || null);
       })
       .catch(() => {});
     return () => {
@@ -2698,6 +2715,7 @@ function NewJobForm({ navigate, route }) {
           calibration_id: calMode === "existing" ? calId || null : null,
           model_id: modelId,
           params: {
+            model_path: modelId === LOCAL_RF_DETR_LARGE_ID ? modelInfo?.rfdetr_large_path || null : modelId === LOCAL_RF_DETR_SMALL_ID ? modelInfo?.rfdetr_small_path || null : null,
             confidence: conf,
             iou_threshold: iou,
             max_fps: maxFps,
@@ -2733,6 +2751,7 @@ function NewJobForm({ navigate, route }) {
           fps: 0,
           error: null,
           params: {
+            model_path: modelId === LOCAL_RF_DETR_LARGE_ID ? modelInfo?.rfdetr_large_path || null : modelId === LOCAL_RF_DETR_SMALL_ID ? modelInfo?.rfdetr_small_path || null : null,
             confidence: conf,
             iou_threshold: iou,
             max_fps: maxFps,
@@ -2920,10 +2939,15 @@ function NewJobForm({ navigate, route }) {
             <label className="field">
               <span className="l">Model</span>
               <select className="input" value={modelId} onChange={e=>setModelId(e.target.value)}>
-                <option value="roboflow-local">Roboflow vigil-dataset-26s5n/7 (local video pipeline)</option>
-                <option value="yolo11m">YOLO11m (local ONNX)</option>
+                {MODEL_OPTIONS.map((model) => <option key={model.id} value={model.id}>{model.label}</option>)}
               </select>
-              <span className="help">Runs locally with Roboflow InferencePipeline using <code>ROBOFLOW_API_KEY</code></span>
+              <span className="help">{modelHelp(modelId)}</span>
+              {modelId === LOCAL_RF_DETR_SMALL_ID && modelInfo?.rfdetr_small_path && (
+                <span className="help mono">{modelInfo.rfdetr_small_path}</span>
+              )}
+              {modelId === LOCAL_RF_DETR_LARGE_ID && modelInfo?.rfdetr_large_path && (
+                <span className="help mono">{modelInfo.rfdetr_large_path}</span>
+              )}
             </label>
             <label className="field">
               <span className="l">Default confidence threshold</span>
@@ -2999,6 +3023,10 @@ function JobDetailView({ id, navigate }) {
   const workingWidth = Number(inferenceParams.max_width || inferenceParams.working_width || 0);
   const fpsCap = Number(inferenceParams.max_fps || inferenceParams.effective_fps || 0);
   const confidenceThreshold = Number(inferenceParams.confidence ?? 0.5);
+  const matchBounds = inferenceParams.match_bounds_detection || null;
+  const matchStartTs = Number(inferenceParams.match_start_video_ts);
+  const matchEndTs = Number(inferenceParams.match_end_video_ts);
+  const matchIconConfidence = Number(matchBounds?.confidence);
   const matchTrackTeams = m ? [
     ...m.red.map((num, idx) => ({ num, key: `frc${num}`, label: `R${idx + 1} · ${num}`, alliance: "red" })),
     ...m.blue.map((num, idx) => ({ num, key: `frc${num}`, label: `B${idx + 1} · ${num}`, alliance: "blue" })),
@@ -3097,14 +3125,9 @@ function JobDetailView({ id, navigate }) {
     }
   };
 
-  const copyRunLog = async () => {
+  const getRunLogText = () => {
     const text = runLog.map((l) => `${formatLogTime(l.created_at)} ${String(l.level || "info").toUpperCase()} ${l.message}`).join("\n");
-    try {
-      await navigator.clipboard.writeText(text || "No run log entries yet.");
-      toast.success("Run log copied");
-    } catch {
-      toast.error("Could not copy run log");
-    }
+    return text || "No run log entries yet.";
   };
 
   const runJobAction = async (action, method = "POST") => {
@@ -3251,7 +3274,10 @@ function JobDetailView({ id, navigate }) {
                 <KV label="Calibration" value={hasTopDown ? j.calibration : "No top-down"}/>
                 <KV label="Working res" value={`${workingWidth || "native"}px @ ${fpsCap || "source"} fps`}/>
                 <KV label="Conf. threshold" value={confidenceThreshold.toFixed(2)}/>
-                <KV label="Match detect" value={inferenceParams.detect_match_bounds === false ? "disabled" : "enabled"}/>
+                <KV label="Match detect" value={inferenceParams.detect_match_bounds === true ? "enabled" : "disabled"}/>
+                <KV label="Match start" value={Number.isFinite(matchStartTs) ? formatJobSeconds(matchStartTs) : "—"}/>
+                <KV label="Match stop" value={Number.isFinite(matchEndTs) ? formatJobSeconds(matchEndTs) : "—"}/>
+                <KV label="Icon confidence" value={Number.isFinite(matchIconConfidence) ? matchIconConfidence.toFixed(2) : "—"}/>
               </div>
             </div>
 
@@ -3342,7 +3368,7 @@ function JobDetailView({ id, navigate }) {
             <div className="panel" style={{ minHeight: 280, display: "flex", flexDirection: "column" }}>
               <div className="hd">Run log
                 <span className="tail">
-                  <button className="btn sm ghost" onClick={copyRunLog}><Icon name="copy" size={11}/> Copy</button>
+                  <CopyButton getText={getRunLogText} title="Copy run log" />
                 </span>
               </div>
               <div className="log" style={{ flex: 1, margin: 10, marginTop: 0 }}>
@@ -7008,6 +7034,7 @@ function SettingsView() {
     max_width: 960,
     max_fps: 20,
     tracker: "frc-anchor-hybrid",
+    default_model_id: "roboflow-local",
   });
   const [modelInfo, setModelInfo] = React.useState({ model_path: "data/cache/models/model.onnx", model_exists: false });
   const [tbaState, setTbaState] = React.useState({
@@ -7237,9 +7264,8 @@ function SettingsView() {
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
                 <label className="field">
                   <span className="l">Default model</span>
-                  <select className="input">
-                    <option>roboflow-local</option>
-                    <option>yolo11m</option>
+                  <select className="input" value={inferenceDefaults.default_model_id || "roboflow-local"} onChange={(e)=>setInferenceDefaults(prev => ({ ...prev, default_model_id: e.target.value }))}>
+                    {MODEL_OPTIONS.map((model) => <option key={model.id} value={model.id}>{model.id}</option>)}
                   </select>
                 </label>
                 <label className="field">
@@ -7253,6 +7279,10 @@ function SettingsView() {
               <div className="row" style={{ gap: 14 }}>
                 <Pill kind="ok">local video pipeline</Pill>
                 <span className="muted mono">{modelInfo.roboflow_workspace || "zawatx"}/{modelInfo.roboflow_model_id || "vigil-dataset-26s5n/7"}</span>
+                <Pill kind={modelInfo.rfdetr_small_exists ? "ok" : "warn"}>RF-DETR small .pth</Pill>
+                <span className="muted mono">{modelInfo.rfdetr_small_path || "not configured"}</span>
+                <Pill kind={modelInfo.rfdetr_large_exists ? "ok" : "warn"}>RF-DETR large .pth</Pill>
+                <span className="muted mono">{modelInfo.rfdetr_large_path || "not configured"}</span>
               </div>
             </div>
           </div>
