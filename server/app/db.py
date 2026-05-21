@@ -368,3 +368,19 @@ def init_db() -> None:
             """,
             ("onnx-local", "Local ONNX", "onnxruntime", str(settings.model_path), '["red","blue"]', 0.5, 1, now),
         )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO models
+              (model_id, name, runtime_type, artifact_path, labels_json, default_confidence, active, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("rfdetr-small-local", "RF-DETR Small local checkpoint", "rfdetr-pytorch", str(settings.rfdetr_small_path), '["red","blue"]', 0.5, 1, now),
+        )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO models
+              (model_id, name, runtime_type, artifact_path, labels_json, default_confidence, active, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("rfdetr-large-local", "RF-DETR Large local checkpoint", "rfdetr-pytorch", str(settings.rfdetr_large_path), '["red","blue"]', 0.5, 1, now),
+        )
