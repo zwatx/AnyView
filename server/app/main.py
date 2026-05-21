@@ -36,6 +36,22 @@ _offline_snapshot_lock = threading.Lock()
 _offline_snapshot_cache: dict[str, object] = {"expires_at": 0.0, "value": None}
 
 
+def _bool_param(value: object, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"1", "true", "yes", "on"}:
+            return True
+        if normalized in {"0", "false", "no", "off", ""}:
+            return False
+    return bool(value)
+
+
 def _compute_homography(image_points: list[list[float]], field_points: list[list[float]]) -> dict[str, object]:
     if len(image_points) != len(field_points):
         raise HTTPException(status_code=400, detail="image_points and field_points must have the same length")
@@ -93,6 +109,7 @@ def _setting(key: str, fallback: object = None) -> object:
 
 def _default_inference_settings() -> dict[str, object]:
     return {
+        "default_model_id": "roboflow-local",
         "confidence": 0.5,
         "iou_threshold": 0.55,
         "max_width": 960,
@@ -173,6 +190,10 @@ def health() -> dict[str, object]:
         "db_path": str(settings.db_path),
         "model_path": str(settings.model_path),
         "model_exists": settings.model_path.exists(),
+        "rfdetr_small_path": str(settings.rfdetr_small_path),
+        "rfdetr_small_exists": settings.rfdetr_small_path.exists(),
+        "rfdetr_large_path": str(settings.rfdetr_large_path),
+        "rfdetr_large_exists": settings.rfdetr_large_path.exists(),
         "roboflow_workspace": settings.roboflow_workspace,
         "roboflow_model_id": settings.roboflow_model_id,
         "local_inference_available": True,
@@ -204,6 +225,10 @@ def get_settings() -> dict[str, object]:
     model = {
         "model_path": str(settings.model_path),
         "model_exists": settings.model_path.exists(),
+        "rfdetr_small_path": str(settings.rfdetr_small_path),
+        "rfdetr_small_exists": settings.rfdetr_small_path.exists(),
+        "rfdetr_large_path": str(settings.rfdetr_large_path),
+        "rfdetr_large_exists": settings.rfdetr_large_path.exists(),
         "roboflow_workspace": settings.roboflow_workspace,
         "roboflow_model_id": settings.roboflow_model_id,
         "runtime_type": "roboflow-local",
@@ -370,10 +395,23 @@ def get_job_detections(job_id: str) -> FileResponse:
 def _run_queued_video_job(job_id: str, payload: JobRequestIn) -> None:
     raw_max_frames = payload.params.get("max_frames")
     max_frames = int(raw_max_frames) if raw_max_frames not in (None, "") else None
+    detect_match_bounds = _bool_param(
+        payload.params.get("detect_match_bounds", payload.params.get("auto_detect_match_bounds")),
+        False,
+    )
+    from .inference import _append_job_log
+    with tx() as conn:
+        _append_job_log(
+            conn,
+            job_id,
+            "info",
+            f"Queued params: detect_match_bounds={detect_match_bounds}; raw={payload.params.get('detect_match_bounds', None)!r}",
+        )
     try:
         run_video_inference(
             video_path=payload.upload_path or "",
             model_id=payload.model_id,
+            model_path=payload.params.get("model_path"),
             event_key=payload.event_key,
             match_key=payload.match_key,
             job_id=job_id,
@@ -385,6 +423,8 @@ def _run_queued_video_job(job_id: str, payload: JobRequestIn) -> None:
             max_width=int(payload.params["max_width"]) if payload.params.get("max_width") not in (None, "") else None,
             max_frames=max_frames,
             tracker=str(payload.params.get("tracker", "custom")),
+            detect_match_bounds=detect_match_bounds,
+            match_duration_seconds=float(payload.params.get("match_duration_seconds", 163)),
         )
     except Exception as exc:
         with tx() as conn:
@@ -392,7 +432,6 @@ def _run_queued_video_job(job_id: str, payload: JobRequestIn) -> None:
                 "UPDATE inference_jobs SET status = 'failed', error = ?, updated_at = ? WHERE job_id = ?",
                 (str(exc), utcnow(), job_id),
             )
-            from .inference import _append_job_log
             _append_job_log(conn, job_id, "err", f"Job failed: {exc}")
 
 
@@ -833,5 +872,7 @@ def direct_video_inference(payload: LocalVideoInferenceIn) -> dict[str, object]:
         max_width=payload.max_width,
         max_frames=payload.max_frames,
         tracker=payload.tracker,
+        detect_match_bounds=payload.detect_match_bounds,
+        match_duration_seconds=payload.match_duration_seconds or 163,
     )
     return result
