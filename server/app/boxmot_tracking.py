@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from pathlib import Path
 from typing import Iterable
 
 import numpy as np
@@ -83,10 +84,30 @@ class BoxMOTLayer:
             "hybridsort": HybridSort,
             "strongsort": StrongSort,
         }
-        # Appearance trackers need ReID weights in many BoxMOT versions. Let
-        # BoxMOT use its defaults when available, and surface a clear error if not.
+        try:
+            import torch
+        except Exception as exc:
+            raise RuntimeError(f"BoxMOT tracker {self.tracker_name} requires PyTorch.") from exc
+
+        reid_weights = Path("osnet_x0_25_msmt17.pt")
+        if self.tracker_name == "botsort":
+            return BotSort(
+                reid_weights,
+                torch.device("cpu"),
+                False,
+                track_high_thresh=track_thresh,
+                track_low_thresh=max(0.03, min(track_thresh * 0.5, 0.25)),
+                new_track_thresh=track_thresh,
+                track_buffer=track_buffer,
+                frame_rate=frame_rate,
+                with_reid=False,
+                per_class=True,
+                nr_classes=2,
+            )
+
         return classes[self.tracker_name](
-            device="cpu",
+            reid_weights,
+            torch.device("cpu"),
             half=False,
             per_class=True,
             nr_classes=2,
