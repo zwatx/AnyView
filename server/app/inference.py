@@ -64,6 +64,423 @@ def _normalize_detection_label(label: object) -> str:
     return value or "robot"
 
 
+def _alliance(label: object) -> str | None:
+    value = str(label or "").strip().lower()
+    if "red" in value:
+        return "red"
+    if "blue" in value:
+        return "blue"
+    return None
+
+
+def _iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    ax1, ay1, ax2, ay2 = a
+    bx1, by1, bx2, by2 = b
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+    inter = iw * ih
+    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
+    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+    union = area_a + area_b - inter
+    return inter / union if union else 0.0
+
+
+def _intersection_over_min_area(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    ax1, ay1, ax2, ay2 = a
+    bx1, by1, bx2, by2 = b
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+    inter = iw * ih
+    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
+    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+    smallest = min(area_a, area_b)
+    return inter / smallest if smallest else 0.0
+
+
+def _find_cross_alliance_overlap_suppressions(
+    detections: list[Detection],
+    det_track_ids: dict[int, int],
+    protected_detections: list[tuple[Detection, int, str]],
+    *,
+    iou_threshold: float = 0.5,
+    containment_threshold: float = 0.8,
+) -> dict[int, dict[str, object]]:
+    suppressed: dict[int, dict[str, object]] = {}
+    for det in detections:
+        if det_track_ids.get(id(det)) is not None:
+            continue
+        alliance = _alliance(det.label)
+        if alliance is None:
+            continue
+        best_match: dict[str, object] | None = None
+        for protected_det, protected_track_id, protected_reason in protected_detections:
+            protected_alliance = _alliance(protected_det.label)
+            if protected_alliance is None or protected_alliance == alliance:
+                continue
+            overlap_iou = _iou(det.bbox, protected_det.bbox)
+            overlap_containment = _intersection_over_min_area(det.bbox, protected_det.bbox)
+            if overlap_iou < iou_threshold and overlap_containment < containment_threshold:
+                continue
+            candidate = {
+                "reason": "suppressed_cross_alliance_overlap",
+                "protected_track_id": protected_track_id,
+                "protected_source": protected_reason,
+                "overlap_iou": round(overlap_iou, 4),
+                "overlap_containment": round(overlap_containment, 4),
+            }
+            if best_match is None or (
+                overlap_iou,
+                overlap_containment,
+            ) > (
+                float(best_match["overlap_iou"]),
+                float(best_match["overlap_containment"]),
+            ):
+                best_match = candidate
+        if best_match is not None:
+            suppressed[id(det)] = best_match
+    return suppressed
+
+
+def _suppress_same_alliance_duplicate_detections(
+    detections: list[Detection],
+    *,
+    iou_threshold: float = 0.42,
+    containment_threshold: float = 0.72,
+    center_distance_ratio: float = 0.55,
+) -> list[Detection]:
+    kept: list[tuple[int, Detection]] = []
+    for index, det in sorted(enumerate(detections), key=lambda item: item[1].confidence, reverse=True):
+        alliance = _alliance(det.label)
+        if alliance is None:
+            kept.append((index, det))
+            continue
+        duplicate = False
+        x1, y1, x2, y2 = det.bbox
+        det_diag = max(1.0, ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5)
+        det_cx = (x1 + x2) / 2.0
+        det_cy = (y1 + y2) / 2.0
+        for _, existing in kept:
+            if _alliance(existing.label) != alliance:
+                continue
+            ex1, ey1, ex2, ey2 = existing.bbox
+            existing_diag = max(1.0, ((ex2 - ex1) ** 2 + (ey2 - ey1) ** 2) ** 0.5)
+            existing_cx = (ex1 + ex2) / 2.0
+            existing_cy = (ey1 + ey2) / 2.0
+            center_dist = ((det_cx - existing_cx) ** 2 + (det_cy - existing_cy) ** 2) ** 0.5
+            if (
+                _iou(det.bbox, existing.bbox) >= iou_threshold
+                or _intersection_over_min_area(det.bbox, existing.bbox) >= containment_threshold
+                or center_dist <= min(det_diag, existing_diag) * center_distance_ratio
+            ):
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append((index, det))
+    return [det for _, det in sorted(kept, key=lambda item: item[0])]
+
+
+def _suppress_cross_alliance_duplicate_detections_by_track_support(
+    detections: list[Detection],
+    protected_detections: list[tuple[Detection, int, str]] | None,
+    *,
+    iou_threshold: float = 0.45,
+    containment_threshold: float = 0.75,
+    supported_distance: float = 0.14,
+    unsupported_distance: float = 0.24,
+    support_margin: float = 0.08,
+) -> list[Detection]:
+    if not protected_detections:
+        return detections
+
+    def support_distance(det: Detection) -> float | None:
+        alliance = _alliance(det.label)
+        if alliance is None or det.field_x is None or det.field_y is None:
+            return None
+        best: float | None = None
+        for protected, _, _ in protected_detections:
+            if _alliance(protected.label) != alliance:
+                continue
+            if protected.field_x is None or protected.field_y is None:
+                continue
+            dist = ((protected.field_x - det.field_x) ** 2 + (protected.field_y - det.field_y) ** 2) ** 0.5
+            best = dist if best is None else min(best, dist)
+        return best
+
+    suppressed: set[int] = set()
+    for left_index, left in enumerate(detections):
+        if left_index in suppressed:
+            continue
+        left_alliance = _alliance(left.label)
+        if left_alliance is None:
+            continue
+        for right_index in range(left_index + 1, len(detections)):
+            if right_index in suppressed:
+                continue
+            right = detections[right_index]
+            right_alliance = _alliance(right.label)
+            if right_alliance is None or right_alliance == left_alliance:
+                continue
+            overlap_iou = _iou(left.bbox, right.bbox)
+            overlap_containment = _intersection_over_min_area(left.bbox, right.bbox)
+            if overlap_iou < iou_threshold and overlap_containment < containment_threshold:
+                continue
+
+            left_dist = support_distance(left)
+            right_dist = support_distance(right)
+            left_supported = left_dist is not None and left_dist <= supported_distance
+            right_supported = right_dist is not None and right_dist <= supported_distance
+            left_unsupported = left_dist is None or left_dist >= unsupported_distance
+            right_unsupported = right_dist is None or right_dist >= unsupported_distance
+
+            suppress_index: int | None = None
+            if left_supported and right_unsupported:
+                suppress_index = right_index
+            elif right_supported and left_unsupported:
+                suppress_index = left_index
+            elif left_dist is not None and right_dist is not None:
+                if left_dist + support_margin < right_dist:
+                    suppress_index = right_index
+                elif right_dist + support_margin < left_dist:
+                    suppress_index = left_index
+
+            if suppress_index is not None:
+                suppressed.add(suppress_index)
+                if suppress_index == left_index:
+                    break
+
+    return [det for index, det in enumerate(detections) if index not in suppressed]
+
+
+def _source_rank(reason: str | None) -> int:
+    if reason == "tracked_detection":
+        return 2
+    if reason == "coasted_motion_prediction":
+        return 1
+    return 0
+
+
+def _find_cross_alliance_field_conflicts(
+    frame_entries: list[dict[str, object]],
+    *,
+    distance_threshold: float = 0.015,
+) -> dict[int, dict[str, object]]:
+    suppressed: dict[int, dict[str, object]] = {}
+    for left_index, left in enumerate(frame_entries):
+        if suppressed.get(left_index):
+            continue
+        left_track_id = left.get("track_id")
+        left_alliance = _alliance(left.get("label"))
+        left_x = left.get("field_x")
+        left_y = left.get("field_y")
+        if not left_track_id or left_alliance is None or left_x is None or left_y is None:
+            continue
+        for right_index in range(left_index + 1, len(frame_entries)):
+            if suppressed.get(right_index):
+                continue
+            right = frame_entries[right_index]
+            right_track_id = right.get("track_id")
+            right_alliance = _alliance(right.get("label"))
+            right_x = right.get("field_x")
+            right_y = right.get("field_y")
+            if not right_track_id or right_alliance is None or right_alliance == left_alliance:
+                continue
+            if right_x is None or right_y is None:
+                continue
+            field_distance = ((float(left_x) - float(right_x)) ** 2 + (float(left_y) - float(right_y)) ** 2) ** 0.5
+            if field_distance >= distance_threshold:
+                continue
+
+            left_reason = ((left.get("tracking_debug") or {}) if isinstance(left.get("tracking_debug"), dict) else {}).get("reason")
+            right_reason = ((right.get("tracking_debug") or {}) if isinstance(right.get("tracking_debug"), dict) else {}).get("reason")
+            left_priority = (
+                _source_rank("tracked_detection" if left_reason is None else str(left_reason)),
+                float(left.get("confidence") or 0.0),
+            )
+            right_priority = (
+                _source_rank("tracked_detection" if right_reason is None else str(right_reason)),
+                float(right.get("confidence") or 0.0),
+            )
+            suppress_index = right_index if left_priority >= right_priority else left_index
+            keep_index = left_index if suppress_index == right_index else right_index
+            keep_entry = frame_entries[keep_index]
+            suppressed[suppress_index] = {
+                "reason": "suppressed_cross_alliance_field_conflict",
+                "protected_track_id": keep_entry.get("robot_id"),
+                "protected_source": ((keep_entry.get("tracking_debug") or {}) if isinstance(keep_entry.get("tracking_debug"), dict) else {}).get("reason") or "tracked_detection",
+                "field_distance": round(field_distance, 4),
+            }
+            if suppress_index == left_index:
+                break
+    return suppressed
+
+
+def _find_same_alliance_output_conflicts(
+    frame_entries: list[dict[str, object]],
+    *,
+    iou_threshold: float = 0.45,
+    containment_threshold: float = 0.7,
+    field_distance_threshold: float = 0.06,
+) -> dict[int, dict[str, object]]:
+    suppressed: dict[int, dict[str, object]] = {}
+    for left_index, left in enumerate(frame_entries):
+        if suppressed.get(left_index):
+            continue
+        left_track_id = left.get("track_id")
+        left_robot_id = left.get("robot_id")
+        left_alliance = _alliance(left.get("label"))
+        left_x = left.get("field_x")
+        left_y = left.get("field_y")
+        if not left_track_id or left_robot_id is None or left_alliance is None or left_x is None or left_y is None:
+            continue
+        for right_index in range(left_index + 1, len(frame_entries)):
+            if suppressed.get(right_index):
+                continue
+            right = frame_entries[right_index]
+            right_track_id = right.get("track_id")
+            right_robot_id = right.get("robot_id")
+            right_alliance = _alliance(right.get("label"))
+            right_x = right.get("field_x")
+            right_y = right.get("field_y")
+            if not right_track_id or right_robot_id is None or right_alliance != left_alliance:
+                continue
+            if right_x is None or right_y is None:
+                continue
+            if right_robot_id == left_robot_id:
+                continue
+
+            overlap_iou = _iou(tuple(float(v) for v in left["bbox"]), tuple(float(v) for v in right["bbox"]))  # type: ignore[arg-type]
+            overlap_containment = _intersection_over_min_area(
+                tuple(float(v) for v in left["bbox"]),  # type: ignore[arg-type]
+                tuple(float(v) for v in right["bbox"]),  # type: ignore[arg-type]
+            )
+            if overlap_iou < iou_threshold and overlap_containment < containment_threshold:
+                continue
+            field_distance = ((float(left_x) - float(right_x)) ** 2 + (float(left_y) - float(right_y)) ** 2) ** 0.5
+            if field_distance > field_distance_threshold:
+                continue
+
+            left_reason = ((left.get("tracking_debug") or {}) if isinstance(left.get("tracking_debug"), dict) else {}).get("reason")
+            right_reason = ((right.get("tracking_debug") or {}) if isinstance(right.get("tracking_debug"), dict) else {}).get("reason")
+            left_priority = (
+                _source_rank("tracked_detection" if left_reason is None else str(left_reason)),
+                float(left.get("confidence") or 0.0),
+            )
+            right_priority = (
+                _source_rank("tracked_detection" if right_reason is None else str(right_reason)),
+                float(right.get("confidence") or 0.0),
+            )
+            suppress_index = right_index if left_priority >= right_priority else left_index
+            keep_index = left_index if suppress_index == right_index else right_index
+            keep_entry = frame_entries[keep_index]
+            suppressed[suppress_index] = {
+                "reason": "suppressed_same_alliance_output_conflict",
+                "protected_track_id": keep_entry.get("robot_id"),
+                "protected_source": ((keep_entry.get("tracking_debug") or {}) if isinstance(keep_entry.get("tracking_debug"), dict) else {}).get("reason") or "tracked_detection",
+                "overlap_iou": round(overlap_iou, 4),
+                "overlap_containment": round(overlap_containment, 4),
+                "field_distance": round(field_distance, 4),
+            }
+            if suppress_index == left_index:
+                break
+    return suppressed
+
+
+def _repair_transient_field_jumps(
+    frames: list[dict[str, object]],
+    track_points: list[dict[str, object]] | None = None,
+    *,
+    max_speed_norm_per_second: float = 0.65,
+    jump_slack: float = 0.035,
+    return_window_seconds: float = 0.75,
+    error_threshold: float = 0.075,
+) -> int:
+    by_track: dict[str, list[dict[str, object]]] = {}
+    for frame_index, frame in enumerate(frames):
+        frame_ts = float(frame.get("video_ts") or 0.0)
+        for det_index, det in enumerate(frame.get("detections", []) if isinstance(frame.get("detections"), list) else []):
+            if not isinstance(det, dict):
+                continue
+            track_id = det.get("track_id")
+            x = det.get("field_x")
+            y = det.get("field_y")
+            if not track_id or x is None or y is None:
+                continue
+            by_track.setdefault(str(track_id), []).append({
+                "frame_index": frame_index,
+                "det_index": det_index,
+                "video_ts": frame_ts,
+                "field_x": float(x),
+                "field_y": float(y),
+            })
+
+    track_points_by_key = {
+        (str(point.get("track_id")), int(point.get("frame_index"))): point
+        for point in (track_points or [])
+        if point.get("track_id") is not None and point.get("frame_index") is not None
+    }
+
+    repaired = 0
+    for track_id, points in by_track.items():
+        for index in range(1, len(points) - 1):
+            prev = points[index - 1]
+            cur = points[index]
+            next_point = None
+            for candidate in points[index + 1:]:
+                if float(candidate["video_ts"]) - float(cur["video_ts"]) > return_window_seconds:
+                    break
+                next_point = candidate
+                prev_next_dt = max(1e-3, float(candidate["video_ts"]) - float(prev["video_ts"]))
+                prev_next_dist = (
+                    (float(candidate["field_x"]) - float(prev["field_x"])) ** 2
+                    + (float(candidate["field_y"]) - float(prev["field_y"])) ** 2
+                ) ** 0.5
+                if prev_next_dist <= max_speed_norm_per_second * prev_next_dt + jump_slack:
+                    break
+            if next_point is None:
+                continue
+
+            prev_dt = max(1e-3, float(cur["video_ts"]) - float(prev["video_ts"]))
+            next_dt = max(1e-3, float(next_point["video_ts"]) - float(cur["video_ts"]))
+            prev_jump = ((float(cur["field_x"]) - float(prev["field_x"])) ** 2 + (float(cur["field_y"]) - float(prev["field_y"])) ** 2) ** 0.5
+            next_jump = ((float(next_point["field_x"]) - float(cur["field_x"])) ** 2 + (float(next_point["field_y"]) - float(cur["field_y"])) ** 2) ** 0.5
+            prev_next_dt = max(1e-3, float(next_point["video_ts"]) - float(prev["video_ts"]))
+            prev_next_dist = (
+                (float(next_point["field_x"]) - float(prev["field_x"])) ** 2
+                + (float(next_point["field_y"]) - float(prev["field_y"])) ** 2
+            ) ** 0.5
+            snapped_back = (
+                prev_jump > max_speed_norm_per_second * prev_dt + jump_slack
+                and next_jump > max_speed_norm_per_second * next_dt + jump_slack
+                and prev_next_dist <= max_speed_norm_per_second * prev_next_dt + jump_slack
+            )
+            if not snapped_back:
+                continue
+
+            alpha = (float(cur["video_ts"]) - float(prev["video_ts"])) / prev_next_dt
+            expected_x = float(prev["field_x"]) + (float(next_point["field_x"]) - float(prev["field_x"])) * alpha
+            expected_y = float(prev["field_y"]) + (float(next_point["field_y"]) - float(prev["field_y"])) * alpha
+            expected_error = ((float(cur["field_x"]) - expected_x) ** 2 + (float(cur["field_y"]) - expected_y) ** 2) ** 0.5
+            if expected_error < error_threshold:
+                continue
+
+            det = frames[int(cur["frame_index"])]["detections"][int(cur["det_index"])]  # type: ignore[index]
+            det["field_x"] = round(expected_x, 4)
+            det["field_y"] = round(expected_y, 4)
+            debug = det.get("tracking_debug") if isinstance(det.get("tracking_debug"), dict) else {}
+            det["tracking_debug"] = {**debug, "repaired": "transient_field_jump"}
+            point_key = (track_id, int(frames[int(cur["frame_index"])]["frame_index"]))  # type: ignore[index]
+            point = track_points_by_key.get(point_key)
+            if point is not None:
+                point["field_x"] = expected_x
+                point["field_y"] = expected_y
+            cur["field_x"] = expected_x
+            cur["field_y"] = expected_y
+            repaired += 1
+    return repaired
+
+
 def _prediction_to_detections(prediction: dict[str, Any]) -> list[Detection]:
     detections: list[Detection] = []
     for item in prediction.get("predictions", []) or []:
@@ -110,7 +527,14 @@ def _load_calibration_matrix(calibration_id: str | None) -> np.ndarray | None:
     return h if h.shape == (3, 3) else None
 
 
-def _project_detection_to_field(det: Detection, h: np.ndarray | None, video_width: float, video_height: float) -> None:
+def _project_detection_to_field(
+    det: Detection,
+    h: np.ndarray | None,
+    video_width: float,
+    video_height: float,
+    *,
+    outside_margin: float = 0.025,
+) -> None:
     if h is None or video_width <= 0 or video_height <= 0:
         return
     x1, y1, x2, y2 = det.bbox
@@ -122,9 +546,18 @@ def _project_detection_to_field(det: Detection, h: np.ndarray | None, video_widt
         return
     fx = (h[0, 0] * px + h[0, 1] * py + h[0, 2]) / denom
     fy = (h[1, 0] * px + h[1, 1] * py + h[1, 2]) / denom
-    if np.isfinite(fx) and np.isfinite(fy):
-        det.field_x = float(max(0.0, min(1.0, fx)))
-        det.field_y = float(max(0.0, min(1.0, fy)))
+    if not np.isfinite(fx) or not np.isfinite(fy):
+        return
+    if fx < -outside_margin or fx > 1.0 + outside_margin or fy < -outside_margin or fy > 1.0 + outside_margin:
+        det.field_x = None
+        det.field_y = None
+        return
+    if fx < 0.0 or fx > 1.0 or fy < 0.0 or fy > 1.0:
+        det.field_x = None
+        det.field_y = None
+        return
+    det.field_x = float(max(0.0, min(1.0, fx)))
+    det.field_y = float(max(0.0, min(1.0, fy)))
 
 
 def _write_video_clip(
@@ -368,34 +801,37 @@ def run_video_inference(
                 match_duration_seconds=float(match_duration_seconds or DEFAULT_MATCH_DURATION_SECONDS),
             )
         except Exception as exc:
-            cap.release()
             with tx() as conn:
+                params["match_bounds_detection_error"] = str(exc)
+                params["match_bounds_detection"] = None
                 conn.execute(
-                    "UPDATE inference_jobs SET status = 'failed', error = ?, updated_at = ? WHERE job_id = ?",
-                    (str(exc), utcnow(), job_id),
+                    "UPDATE inference_jobs SET params_json = ?, updated_at = ? WHERE job_id = ?",
+                    (dumps(params), utcnow(), job_id),
                 )
                 _append_job_log(conn, job_id, "err", f"Match-bound detection failed: {exc}")
-            raise
-        bounds_metadata = bounds.to_dict()
-        match_start_video_ts = float(bounds.start_video_ts)
-        match_end_video_ts = float(bounds.end_video_ts) if bounds.end_video_ts is not None else None
-        match_start_frame = int(bounds.start_frame)
-        match_end_frame = int(bounds.end_frame) if bounds.end_frame is not None else None
-        params["match_start_video_ts"] = match_start_video_ts
-        params["match_end_video_ts"] = match_end_video_ts
-        params["match_duration_seconds"] = float(match_duration_seconds or DEFAULT_MATCH_DURATION_SECONDS)
-        params["match_bounds_detection"] = bounds_metadata
-        with tx() as conn:
-            conn.execute(
-                "UPDATE inference_jobs SET params_json = ?, updated_at = ? WHERE job_id = ?",
-                (dumps(params), utcnow(), job_id),
-            )
-            _append_job_log(
-                conn,
-                job_id,
-                "ok",
-                f"Detected match start at {match_start_video_ts:.2f}s; stopping at {match_end_video_ts:.2f}s; icon confidence {bounds.confidence:.2f}",
-            )
+                _append_job_log(conn, job_id, "warn", "Falling back to full-video inference because match start could not be detected")
+            detect_match_bounds = False
+        if detect_match_bounds:
+            bounds_metadata = bounds.to_dict()
+            match_start_video_ts = float(bounds.start_video_ts)
+            match_end_video_ts = float(bounds.end_video_ts) if bounds.end_video_ts is not None else None
+            match_start_frame = int(bounds.start_frame)
+            match_end_frame = int(bounds.end_frame) if bounds.end_frame is not None else None
+            params["match_start_video_ts"] = match_start_video_ts
+            params["match_end_video_ts"] = match_end_video_ts
+            params["match_duration_seconds"] = float(match_duration_seconds or DEFAULT_MATCH_DURATION_SECONDS)
+            params["match_bounds_detection"] = bounds_metadata
+            with tx() as conn:
+                conn.execute(
+                    "UPDATE inference_jobs SET params_json = ?, updated_at = ? WHERE job_id = ?",
+                    (dumps(params), utcnow(), job_id),
+                )
+                _append_job_log(
+                    conn,
+                    job_id,
+                    "ok",
+                    f"Detected match start at {match_start_video_ts:.2f}s; stopping at {match_end_video_ts:.2f}s; icon confidence {bounds.confidence:.2f}",
+                )
 
     with tx() as conn:
         _append_job_log(conn, job_id, "info", "Inference started")
@@ -484,44 +920,55 @@ def run_video_inference(
         match_ts = max(0.0, video_ts - match_start_video_ts) if detect_match_bounds else video_ts
         for det in detections:
             _project_detection_to_field(det, homography, video_width, video_height)
+        previous_track_predictions: list[tuple[Detection, int, str]] = []
+        for track in getattr(tracker, "tracks", {}).values():
+            if getattr(track, "state", "active") == "retired":
+                continue
+            predicted = tracker.predicted_detection(track, frame_index) if hasattr(tracker, "predicted_detection") else track.detection
+            previous_track_predictions.append((predicted, track.track_id, "previous_track_prediction"))
+        detections = _suppress_cross_alliance_duplicate_detections_by_track_support(detections, previous_track_predictions)
+        detections = _suppress_same_alliance_duplicate_detections(detections)
         tracks = tracker.update(frame_index, detections, frame)
         det_track_ids = {id(track.detection): track.track_id for track in tracks}
         current_detection_ids = {id(det) for det in detections}
+        coasted_predictions: dict[int, Detection] = {}
+        protected_detections: list[tuple[Detection, int, str]] = []
+        for track in tracks:
+            if id(track.detection) in current_detection_ids:
+                protected_detections.append((track.detection, track.track_id, "tracked_detection"))
+                continue
+            if track.state != "coasting":
+                continue
+            predicted = tracker.predicted_detection(track, frame_index) if hasattr(tracker, "predicted_detection") else track.detection
+            coasted_predictions[track.track_id] = predicted
+            protected_detections.append((predicted, track.track_id, "coasted_motion_prediction"))
+        suppressed_detections = _find_cross_alliance_overlap_suppressions(
+            detections,
+            det_track_ids,
+            protected_detections,
+        )
         tentative_reasons = {
             id(item.detection): item.reason
             for item in getattr(tracker, "tentative_detections", [])
         }
         while len(track_events) < len(getattr(tracker, "events", [])):
             track_events.append(getattr(tracker, "events")[len(track_events)])
+        for metadata in suppressed_detections.values():
+            track_events.append({
+                "event_type": str(metadata["reason"]),
+                "track_id": metadata["protected_track_id"],
+                "frame_index": frame_index,
+                "protected_source": metadata["protected_source"],
+                "overlap_iou": metadata["overlap_iou"],
+                "overlap_containment": metadata["overlap_containment"],
+            })
 
-        frame_dets = []
+        frame_entries: list[dict[str, object]] = []
         for det in detections:
+            if id(det) in suppressed_detections:
+                continue
             robot_id = det_track_ids.get(id(det))
-            if robot_id is not None:
-                full_track_id = f"{job_id}_{robot_id}"
-                summary = track_summaries.setdefault(robot_id, {
-                    "track_id": full_track_id,
-                    "job_id": job_id,
-                    "match_key": match_key,
-                    "alliance": det.label.lower(),
-                    "start_frame": frame_index,
-                    "end_frame": frame_index,
-                    "lost_count": 0,
-                    "reacquired_count": 0,
-                })
-                summary["end_frame"] = frame_index
-                summary["alliance"] = det.label.lower()
-                track_points.append({
-                    "track_id": full_track_id,
-                    "frame_index": frame_index,
-                    "video_ts": video_ts,
-                    "match_ts": match_ts,
-                    "bbox": [round(v, 1) for v in det.bbox],
-                    "field_x": det.field_x,
-                    "field_y": det.field_y,
-                    "confidence": det.confidence,
-                })
-            frame_dets.append({
+            frame_entries.append({
                 "bbox": [round(v, 1) for v in det.bbox],
                 "confidence": round(det.confidence, 4),
                 "label": det.label,
@@ -531,37 +978,26 @@ def run_video_inference(
                 "field_y": round(det.field_y, 4) if det.field_y is not None else None,
                 "match_ts": round(match_ts, 4),
                 "tracking_debug": {"reason": tentative_reasons[id(det)]} if id(det) in tentative_reasons else None,
+                "_track_point": {
+                    "track_id": f"{job_id}_{robot_id}",
+                    "frame_index": frame_index,
+                    "video_ts": video_ts,
+                    "match_ts": match_ts,
+                    "bbox": [round(v, 1) for v in det.bbox],
+                    "field_x": det.field_x,
+                    "field_y": det.field_y,
+                    "confidence": det.confidence,
+                } if robot_id is not None else None,
             })
 
         for track in tracks:
             if track.state != "coasting" or id(track.detection) in current_detection_ids:
                 continue
-            predicted = tracker.predicted_detection(track, frame_index) if hasattr(tracker, "predicted_detection") else track.detection
+            predicted = coasted_predictions.get(track.track_id)
+            if predicted is None:
+                predicted = tracker.predicted_detection(track, frame_index) if hasattr(tracker, "predicted_detection") else track.detection
             full_track_id = f"{job_id}_{track.track_id}"
-            summary = track_summaries.setdefault(track.track_id, {
-                "track_id": full_track_id,
-                "job_id": job_id,
-                "match_key": match_key,
-                "alliance": predicted.label.lower(),
-                "start_frame": frame_index,
-                "end_frame": frame_index,
-                "lost_count": 0,
-                "reacquired_count": 0,
-            })
-            summary["end_frame"] = frame_index
-            summary["alliance"] = predicted.label.lower()
-            summary["lost_count"] = int(summary.get("lost_count", 0)) + 1
-            track_points.append({
-                "track_id": full_track_id,
-                "frame_index": frame_index,
-                "video_ts": video_ts,
-                "match_ts": match_ts,
-                "bbox": [round(v, 1) for v in predicted.bbox],
-                "field_x": predicted.field_x,
-                "field_y": predicted.field_y,
-                "confidence": 0.0,
-            })
-            frame_dets.append({
+            frame_entries.append({
                 "bbox": [round(v, 1) for v in predicted.bbox],
                 "confidence": 0.0,
                 "label": predicted.label,
@@ -571,7 +1007,69 @@ def run_video_inference(
                 "field_y": round(predicted.field_y, 4) if predicted.field_y is not None else None,
                 "match_ts": round(match_ts, 4),
                 "tracking_debug": {"reason": "coasted_motion_prediction"},
+                "_track_point": {
+                    "track_id": full_track_id,
+                    "frame_index": frame_index,
+                    "video_ts": video_ts,
+                    "match_ts": match_ts,
+                    "bbox": [round(v, 1) for v in predicted.bbox],
+                    "field_x": predicted.field_x,
+                    "field_y": predicted.field_y,
+                    "confidence": 0.0,
+                },
             })
+        suppressed_field_conflicts = _find_cross_alliance_field_conflicts(frame_entries)
+        suppressed_same_alliance_conflicts = _find_same_alliance_output_conflicts(frame_entries)
+        for metadata in suppressed_field_conflicts.values():
+            track_events.append({
+                "event_type": str(metadata["reason"]),
+                "track_id": metadata["protected_track_id"],
+                "frame_index": frame_index,
+                "protected_source": metadata["protected_source"],
+                "field_distance": metadata["field_distance"],
+            })
+        for metadata in suppressed_same_alliance_conflicts.values():
+            track_events.append({
+                "event_type": str(metadata["reason"]),
+                "track_id": metadata["protected_track_id"],
+                "frame_index": frame_index,
+                "protected_source": metadata["protected_source"],
+                "overlap_iou": metadata["overlap_iou"],
+                "overlap_containment": metadata["overlap_containment"],
+                "field_distance": metadata["field_distance"],
+            })
+
+        frame_dets = []
+        for entry_index, entry in enumerate(frame_entries):
+            if entry_index in suppressed_field_conflicts or entry_index in suppressed_same_alliance_conflicts:
+                continue
+            robot_id = entry.get("robot_id")
+            if robot_id is not None:
+                full_track_id = f"{job_id}_{robot_id}"
+                summary = track_summaries.setdefault(robot_id, {
+                    "track_id": full_track_id,
+                    "job_id": job_id,
+                    "match_key": match_key,
+                    "alliance": str(entry["label"]).lower(),
+                    "start_frame": frame_index,
+                    "end_frame": frame_index,
+                    "lost_count": 0,
+                    "reacquired_count": 0,
+                })
+                summary["end_frame"] = frame_index
+                summary["alliance"] = str(entry["label"]).lower()
+                if ((entry.get("tracking_debug") or {}) if isinstance(entry.get("tracking_debug"), dict) else {}).get("reason") == "coasted_motion_prediction":
+                    summary["lost_count"] = int(summary.get("lost_count", 0)) + 1
+                track_point = entry.get("_track_point")
+                if isinstance(track_point, dict):
+                    track_points.append(track_point)
+
+            frame_dets.append({
+                key: value
+                for key, value in entry.items()
+                if not str(key).startswith("_")
+            })
+
         total_detections += len(frame_dets)
 
         all_frames.append({
@@ -688,6 +1186,15 @@ def run_video_inference(
         video_height = int(probe_cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         probe_cap.release()
 
+    repaired_field_jumps = _repair_transient_field_jumps(all_frames, track_points)
+    if repaired_field_jumps:
+        track_events.append({
+            "event_type": "repaired_transient_field_jumps",
+            "track_id": None,
+            "frame_index": None,
+            "count": repaired_field_jumps,
+        })
+
     detection_data = {
         "job_id": job_id,
         "video_path": str(source),
@@ -698,6 +1205,7 @@ def run_video_inference(
         "frames_processed": processed,
         "total_detections": total_detections,
         "total_tracks": len(track_summaries),
+        "repaired_field_jumps": repaired_field_jumps,
         "confidence_threshold": confidence,
         "iou_threshold": iou_threshold,
         "tracker": tracker_name,
@@ -799,6 +1307,7 @@ def run_video_inference(
         params["frames_processed"] = processed
         params["total_detections"] = total_detections
         params["total_tracks"] = len(track_summaries)
+        params["repaired_field_jumps"] = repaired_field_jumps
         params["detections_path"] = str(detections_path)
         params["source_video_path"] = str(source_copy_path)
         if detect_match_bounds:
