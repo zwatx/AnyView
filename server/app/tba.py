@@ -11,11 +11,13 @@ from .db import dumps, loads, one, rows, tx, utcnow
 def get_tba_settings() -> dict[str, object]:
     auth_row = one("SELECT value_json FROM app_settings WHERE key = 'tba.auth_key'")
     options_row = one("SELECT value_json FROM app_settings WHERE key = 'tba.options'")
+    event_keys_row = one("SELECT value_json FROM app_settings WHERE key = 'tba.configured_event_keys'")
     last_test_row = one("SELECT value_json FROM app_settings WHERE key = 'tba.last_test'")
     last_sync_row = one("SELECT value_json FROM app_settings WHERE key = 'tba.last_sync'")
     return {
         "auth_key": loads(auth_row["value_json"]) if auth_row else None,
         "options": loads(options_row["value_json"], {}) if options_row else {},
+        "configured_event_keys": loads(event_keys_row["value_json"], []) if event_keys_row else [],
         "last_test": loads(last_test_row["value_json"]) if last_test_row else None,
         "last_sync": loads(last_sync_row["value_json"]) if last_sync_row else None,
     }
@@ -42,6 +44,28 @@ def _tba_get(path: str, auth_key: str) -> httpx.Response:
     )
 
 
+def normalize_event_keys(event_keys: object, year: int | None = None) -> list[str]:
+    if isinstance(event_keys, str):
+        raw_keys = event_keys.replace(",", "\n").splitlines()
+    elif isinstance(event_keys, list):
+        raw_keys = event_keys
+    else:
+        raw_keys = []
+
+    normalized: list[str] = []
+    seen = set()
+    for value in raw_keys:
+        key = str(value or "").strip().lower()
+        if not key:
+            continue
+        if year and not key[:4].isdigit():
+            key = f"{year}{key}"
+        if key not in seen:
+            normalized.append(key)
+            seen.add(key)
+    return normalized
+
+
 def test_tba_connection(auth_key: str | None = None) -> dict[str, object]:
     if not auth_key:
         tba = get_tba_settings()
@@ -66,19 +90,31 @@ def test_tba_connection(auth_key: str | None = None) -> dict[str, object]:
         return {"ok": False, "message": str(exc)}
 
 
-def sync_tba_events(year: int = 2026, include_details: bool = True, detail_limit: int = 20) -> dict[str, object]:
+def sync_tba_events(
+    year: int = 2026,
+    include_details: bool = True,
+    detail_limit: int = 20,
+    event_keys: object = None,
+) -> dict[str, object]:
     tba = get_tba_settings()
     auth_key = tba.get("auth_key")
     if not auth_key:
         return {"ok": False, "message": "No TBA auth key configured"}
+    configured_event_keys = normalize_event_keys(event_keys if event_keys is not None else tba.get("configured_event_keys"), year)
+    if not configured_event_keys:
+        return {"ok": False, "message": "Configure at least one TBA event key before syncing"}
+    set_setting("tba.configured_event_keys", configured_event_keys)
     try:
         resp = _tba_get(f"/events/{year}/simple", auth_key)
         if resp.status_code != 200:
             return {"ok": False, "message": f"TBA returned {resp.status_code}"}
         events_data = resp.json()
+        configured_set = set(configured_event_keys)
+        selected_events = [ev for ev in events_data if ev.get("key") in configured_set]
+        missing_event_keys = [key for key in configured_event_keys if not any(ev.get("key") == key for ev in selected_events)]
         now = utcnow()
         with tx() as conn:
-            for ev in events_data:
+            for ev in selected_events:
                 conn.execute(
                     """
                     INSERT INTO events (event_key, name, city, venue, start_date, end_date, status, official, updated_at)
@@ -96,28 +132,31 @@ def sync_tba_events(year: int = 2026, include_details: bool = True, detail_limit
                 )
         detail_results = []
         if include_details:
-            # The yearly event list only contains event metadata. Hydrate recent
-            # or missing event details so the app has teams and matches to render.
+            # The yearly event list only contains event metadata. Hydrate only
+            # configured events so the app stays focused on the user's schedule.
             candidates = rows(
                 """
                 SELECT e.event_key, e.start_date
                 FROM events e
-                WHERE e.event_key LIKE ?
+                WHERE e.event_key IN ({placeholders})
                   AND (
                     NOT EXISTS (SELECT 1 FROM matches m WHERE m.event_key = e.event_key)
                     OR NOT EXISTS (SELECT 1 FROM event_teams et WHERE et.event_key = e.event_key)
                   )
                 ORDER BY COALESCE(e.start_date, '') DESC
                 LIMIT ?
-                """,
-                (f"{year}%", max(1, min(int(detail_limit or 20), 100))),
+                """.format(placeholders=",".join("?" for _ in configured_event_keys)),
+                (*configured_event_keys, max(1, min(int(detail_limit or 20), 100))),
             )
             for event in candidates:
                 detail = sync_tba_event_detail(event["event_key"])
                 detail_results.append(detail)
         result = {
             "ok": True,
-            "events": len(events_data),
+            "events": len(selected_events),
+            "available_events": len(events_data),
+            "configured_events": len(configured_event_keys),
+            "missing_event_keys": missing_event_keys,
             "year": year,
             "details_synced": sum(1 for item in detail_results if item.get("ok")),
             "teams": sum(int(item.get("teams") or 0) for item in detail_results if item.get("ok")),

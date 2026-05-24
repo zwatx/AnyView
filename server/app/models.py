@@ -11,6 +11,7 @@ class TbaSyncIn(BaseModel):
     year: int = 2026
     include_details: bool = True
     detail_limit: int = 20
+    event_keys: list[str] | str | None = None
 
 
 class TbaTestIn(BaseModel):
@@ -19,6 +20,7 @@ class TbaTestIn(BaseModel):
 
 class AppSettingsIn(BaseModel):
     tba: dict | None = None
+    tba_event_keys: list[str] | str | None = None
     inference: dict | None = None
 
 
