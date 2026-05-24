@@ -94,6 +94,7 @@ class HybridRobotTracker:
         bbox_motion_weight: float = 0.002,
         active_bbox_jitter: float = 24.0,
         max_bbox_speed_per_second: float = 650.0,
+        coast_prediction_seconds: float = 0.1,
     ) -> None:
         self.high_confidence = high_confidence
         self.low_confidence = low_confidence
@@ -113,6 +114,7 @@ class HybridRobotTracker:
         self.bbox_motion_weight = bbox_motion_weight
         self.active_bbox_jitter = active_bbox_jitter
         self.max_bbox_speed_per_second = max_bbox_speed_per_second
+        self.coast_prediction_seconds = max(0.0, coast_prediction_seconds)
         self._red_ids: list[int] = [3, 2, 1]
         self._blue_ids: list[int] = [6, 5, 4]
         self.tracks: dict[int, Track] = {}
@@ -155,6 +157,8 @@ class HybridRobotTracker:
         if frame_delta > self.reacquire_frames:
             return track.anchor_field_x, track.anchor_field_y
         dt = max(0.0, frame_delta / self.fps)
+        if frame_delta <= self.coast_frames:
+            dt = min(dt, self.coast_prediction_seconds)
         return (
             max(0.0, min(1.0, track.detection.field_x + track.field_vx * dt)),
             max(0.0, min(1.0, track.detection.field_y + track.field_vy * dt)),
