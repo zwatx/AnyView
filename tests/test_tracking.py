@@ -213,6 +213,21 @@ def test_coasting_track_exposes_motion_prediction():
     assert predicted.confidence == 0.01
 
 
+def test_coasted_field_prediction_is_damped_to_avoid_visible_spikes():
+    tracker = HybridRobotTracker(fps=20, coast_seconds=0.75, coast_prediction_seconds=0.1)
+
+    first = tracker.update(0, [det("red", 0.40, 0.50)])
+    track_id = first[0].track_id
+    tracker.update(1, [det("red", 0.42, 0.50)])
+
+    tracks = tracker.update(11, [])
+    track = next(track for track in tracks if track.track_id == track_id)
+    predicted = tracker.predicted_detection(track, 11)
+
+    assert track.state == "coasting"
+    assert round(predicted.field_x, 3) == 0.434
+
+
 def test_raw_motion_must_agree_before_close_overlap_switch():
     tracker = HybridRobotTracker(fps=20, active_field_jitter=0.08)
 
