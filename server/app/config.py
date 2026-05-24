@@ -19,14 +19,8 @@ class Settings:
     output_dir: Path = data_dir / "outputs"
     db_path: Path = data_dir / "app.sqlite3"
     model_path: Path = base_dir / "server" / "best.onnx"
-    rfdetr_small_path: Path = Path(os.getenv(
-        "RFDETR_SMALL_CHECKPOINT",
-        "~/Downloads/checkpoint_best_total.pth",
-    )).expanduser()
-    rfdetr_large_path: Path = Path(os.getenv(
-        "RFDETR_LARGE_CHECKPOINT",
-        "~/Downloads/large_best_ema.pth",
-    )).expanduser()
+    rfdetr_small_path: Path = base_dir / "server" / "rfdetr-small.pth"
+    rfdetr_large_path: Path = base_dir / "server" / "rfdetr-large.pth"
     roboflow_workspace: str = os.getenv("ROBOFLOW_WORKSPACE", "zawatx")
     roboflow_model_id: str = os.getenv("ROBOFLOW_MODEL_ID", "vigil-dataset-26s5n/7")
     tba_base_url: str = "https://www.thebluealliance.com/api/v3"
