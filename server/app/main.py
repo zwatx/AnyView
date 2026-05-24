@@ -4,6 +4,8 @@ import shutil
 import subprocess
 import threading
 import time
+import re
+from datetime import date
 from pathlib import Path
 from uuid import uuid4
 
@@ -19,7 +21,7 @@ from .inference import run_video_inference
 from .models import AppSettingsIn, CalibrationIn, JobRequestIn, LocalVideoInferenceIn, TbaSettingsIn, TbaSyncIn, TbaTestIn, TrackAssignmentIn, WatchBotIn
 from .outbox import enqueue_change
 from .sync import run_sync, sync_status
-from .tba import get_tba_settings, set_setting, sync_tba_event_detail, sync_tba_events, test_tba_connection
+from .tba import get_tba_settings, normalize_event_keys, set_setting, sync_tba_event_detail, sync_tba_events, test_tba_connection
 
 
 app = FastAPI(title=settings.app_name)
@@ -50,6 +52,18 @@ def _bool_param(value: object, default: bool = False) -> bool:
         if normalized in {"0", "false", "no", "off", ""}:
             return False
     return bool(value)
+
+
+def _slugify_filename(value: str, fallback: str = "video") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", (value or "").strip()).strip("-._")
+    return cleaned[:80] or fallback
+
+
+def _clean_external_error(exc: Exception) -> str:
+    message = re.sub(r"\x1b\[[0-9;]*m", "", str(exc)).strip()
+    if "Failed to resolve" in message or "nodename nor servname provided" in message:
+        return "Could not reach YouTube because DNS lookup failed. Check internet/DNS, then retry the job."
+    return message
 
 
 def _compute_homography(image_points: list[list[float]], field_points: list[list[float]]) -> dict[str, object]:
@@ -109,7 +123,7 @@ def _setting(key: str, fallback: object = None) -> object:
 
 def _default_inference_settings() -> dict[str, object]:
     return {
-        "default_model_id": "roboflow-local",
+        "default_model_id": "rfdetr-large-local",
         "confidence": 0.5,
         "iou_threshold": 0.55,
         "max_width": 960,
@@ -127,6 +141,14 @@ def _storage_targets() -> dict[str, dict[str, object]]:
 
 
 def _build_offline_snapshot() -> dict[str, object]:
+    configured_event_keys = normalize_event_keys(get_tba_settings().get("configured_event_keys"), date.today().year)
+    event_filter = ""
+    event_params: tuple[str, ...] = ()
+    if configured_event_keys:
+        event_filter = f" WHERE event_key IN ({','.join('?' for _ in configured_event_keys)})"
+        event_params = tuple(configured_event_keys)
+    else:
+        event_filter = " WHERE 1 = 0"
     job_list = rows("SELECT * FROM inference_jobs ORDER BY started_at DESC LIMIT 200")
     for job in job_list:
         job["params"] = loads(job.get("params_json", "{}"), {})
@@ -137,12 +159,23 @@ def _build_offline_snapshot() -> dict[str, object]:
         calibration["homography"] = loads(calibration.get("homography_json"), None)
 
     return {
-        "events": rows("SELECT * FROM events ORDER BY start_date DESC"),
+        "events": rows(f"SELECT * FROM events{event_filter} ORDER BY start_date DESC", event_params),
+        "configured_event_keys": configured_event_keys,
         "teams": rows("SELECT * FROM teams ORDER BY team_number LIMIT 500"),
         "matches": rows(
-            "SELECT m.*, (SELECT COUNT(*) > 0 FROM match_videos mv WHERE mv.match_key = m.match_key) as has_video FROM matches m ORDER BY m.event_key, m.comp_level, m.match_number"
+            f"SELECT m.*, (SELECT COUNT(*) > 0 FROM match_videos mv WHERE mv.match_key = m.match_key) as has_video FROM matches m{event_filter} ORDER BY m.event_key, m.comp_level, m.match_number",
+            event_params,
         ),
-        "match_alliances": rows("SELECT * FROM match_alliances ORDER BY match_key, alliance, station"),
+        "match_alliances": rows(
+            f"""
+            SELECT ma.*
+            FROM match_alliances ma
+            JOIN matches m ON m.match_key = ma.match_key
+            {event_filter}
+            ORDER BY ma.match_key, ma.alliance, ma.station
+            """,
+            event_params,
+        ),
         "calibrations": calibration_list,
         "jobs": job_list,
         "watch_bots": rows("SELECT * FROM watch_bots ORDER BY name"),
@@ -173,12 +206,43 @@ def _invalidate_offline_snapshot() -> None:
         _offline_snapshot_cache["expires_at"] = 0.0
 
 
+def _resume_pending_youtube_jobs() -> None:
+    pending_jobs = rows(
+        """
+        SELECT j.job_id, j.event_key, j.match_key, j.model_id, j.source_type, j.source_ref, j.params_json,
+               r.source_url, r.upload_path, r.calibration_id
+        FROM inference_jobs j
+        LEFT JOIN job_requests r ON r.request_id = j.job_id
+        WHERE j.source_type = 'youtube' AND j.status = 'queued'
+        ORDER BY j.started_at DESC
+        """
+    )
+    for job in pending_jobs:
+        params = loads(job.get("params_json", "{}"), {})
+        source_url = job.get("source_ref") if str(job.get("source_ref") or "").startswith("http") else None
+        source_url = job.get("source_url") or params.get("original_source_url") or source_url
+        if not source_url:
+            continue
+        payload = JobRequestIn(
+            source_type="youtube",
+            event_key=job.get("event_key"),
+            match_key=job.get("match_key"),
+            source_url=source_url,
+            upload_path=job.get("upload_path"),
+            calibration_id=job.get("calibration_id") or params.get("calibration_id"),
+            model_id=job.get("model_id"),
+            params=params,
+        )
+        _start_youtube_job(job["job_id"], payload)
+
+
 @app.on_event("startup")
 def on_startup() -> None:
     settings.upload_dir.mkdir(parents=True, exist_ok=True)
     settings.work_dir.mkdir(parents=True, exist_ok=True)
     settings.output_dir.mkdir(parents=True, exist_ok=True)
     init_db()
+    _resume_pending_youtube_jobs()
 
 
 # ─── Health ───────────────────────────────────────────────────
@@ -245,8 +309,11 @@ def update_settings(payload: AppSettingsIn) -> dict[str, object]:
         options = {key: value for key, value in payload.tba.items() if key != "auth_key"}
         if options:
             set_setting("tba.options", options)
+    if payload.tba_event_keys is not None:
+        set_setting("tba.configured_event_keys", normalize_event_keys(payload.tba_event_keys, date.today().year))
     if payload.inference:
         set_setting("inference.defaults", payload.inference)
+    _invalidate_offline_snapshot()
     return get_settings()
 
 
@@ -289,7 +356,7 @@ def tba_test(payload: TbaTestIn) -> dict[str, object]:
 
 @app.post("/api/tba/sync")
 def tba_sync(payload: TbaSyncIn) -> dict[str, object]:
-    result = sync_tba_events(payload.year, payload.include_details, payload.detail_limit)
+    result = sync_tba_events(payload.year, payload.include_details, payload.detail_limit, payload.event_keys)
     _invalidate_offline_snapshot()
     return result
 
@@ -305,7 +372,14 @@ def tba_event_sync(event_key: str) -> dict[str, object]:
 
 @app.get("/api/events")
 def list_events() -> list[dict]:
-    return rows("SELECT * FROM events ORDER BY start_date DESC")
+    configured_event_keys = normalize_event_keys(get_tba_settings().get("configured_event_keys"), date.today().year)
+    if not configured_event_keys:
+        return []
+    placeholders = ",".join("?" for _ in configured_event_keys)
+    return rows(
+        f"SELECT * FROM events WHERE event_key IN ({placeholders}) ORDER BY start_date DESC",
+        tuple(configured_event_keys),
+    )
 
 
 @app.get("/api/events/{event_key}/matches")
@@ -435,11 +509,220 @@ def _run_queued_video_job(job_id: str, payload: JobRequestIn) -> None:
             _append_job_log(conn, job_id, "err", f"Job failed: {exc}")
 
 
+def _download_youtube_video(
+    job_id: str,
+    source_url: str,
+    inference_max_width: int | None,
+    inference_max_fps: float | None,
+) -> tuple[Path, Path, dict[str, object]]:
+    try:
+        import yt_dlp
+    except Exception as exc:
+        raise RuntimeError("yt-dlp is required for YouTube jobs. Run `pip install -r requirements.txt`.") from exc
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg is required for YouTube jobs and video transcoding.")
+
+    job_work_dir = settings.work_dir / job_id
+    job_work_dir.mkdir(parents=True, exist_ok=True)
+    high_quality_path = job_work_dir / "source_hq.mp4"
+    low_quality_path = job_work_dir / "source_lq.mp4"
+
+    outtmpl = str(job_work_dir / "downloaded.%(ext)s")
+    ydl_opts = {
+        "format": (
+            "bestvideo[height=1080][ext=mp4]/"
+            "bestvideo[height=1080]/"
+            "bestvideo[height=720][ext=mp4]/"
+            "bestvideo[height=720]/"
+            "bestvideo[height<=1080][height>=720][ext=mp4]/"
+            "bestvideo[height<=1080][height>=720]/"
+            "bestvideo[height<=1080][ext=mp4]/"
+            "bestvideo[height<=1080]/"
+            "bestvideo[ext=mp4]/"
+            "bestvideo/best[ext=mp4]/best"
+        ),
+        "outtmpl": outtmpl,
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "merge_output_format": "mp4",
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(source_url, download=True)
+        downloaded = Path(ydl.prepare_filename(info))
+
+    if downloaded.suffix.lower() != ".mp4":
+        alt = downloaded.with_suffix(".mp4")
+        if alt.exists():
+            downloaded = alt
+    if not downloaded.exists():
+        candidates = sorted(job_work_dir.glob("downloaded.*"))
+        if not candidates:
+            raise FileNotFoundError("yt-dlp did not produce a downloadable video file.")
+        downloaded = candidates[0]
+
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-i",
+            str(downloaded),
+            "-an",
+            "-c:v",
+            "copy",
+            str(high_quality_path),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    vf_parts: list[str] = []
+    if inference_max_width and inference_max_width > 0:
+        vf_parts.append(f"scale='min({inference_max_width},iw)':-2")
+    if inference_max_fps and inference_max_fps > 0:
+        vf_parts.append(f"fps={inference_max_fps:g}")
+    command = [ffmpeg, "-y", "-i", str(high_quality_path), "-an"]
+    if vf_parts:
+        command.extend(["-vf", ",".join(vf_parts)])
+    command.extend(
+        [
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "28",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(low_quality_path),
+        ]
+    )
+    subprocess.run(command, check=True, capture_output=True, text=True)
+
+    selected_height = info.get("height")
+    selected_width = info.get("width")
+    requested_formats = info.get("requested_formats") or []
+    if (not selected_height or not selected_width) and requested_formats:
+        for fmt in requested_formats:
+            if not isinstance(fmt, dict):
+                continue
+            selected_height = selected_height or fmt.get("height")
+            selected_width = selected_width or fmt.get("width")
+            if selected_height and selected_width:
+                break
+    metadata = {
+        "title": info.get("title"),
+        "width": int(selected_width) if selected_width else None,
+        "height": int(selected_height) if selected_height else None,
+        "format_id": info.get("format_id"),
+    }
+    return high_quality_path, low_quality_path, metadata
+
+
+def _run_youtube_job(job_id: str, payload: JobRequestIn) -> None:
+    from .inference import _append_job_log
+
+    source_url = (payload.source_url or "").strip()
+    if not source_url:
+        with tx() as conn:
+            conn.execute(
+                "UPDATE inference_jobs SET status = 'failed', error = ?, updated_at = ? WHERE job_id = ?",
+                ("missing YouTube URL", utcnow(), job_id),
+            )
+            _append_job_log(conn, job_id, "err", "Job failed: missing YouTube URL")
+        return
+
+    raw_max_width = payload.params.get("max_width")
+    raw_max_fps = payload.params.get("max_fps")
+    inference_max_width = int(raw_max_width) if raw_max_width not in (None, "") else None
+    inference_max_fps = float(raw_max_fps) if raw_max_fps not in (None, "") else None
+
+    with tx() as conn:
+        conn.execute(
+            "UPDATE inference_jobs SET status = 'processing', progress = 0.02, error = NULL, updated_at = ? WHERE job_id = ?",
+            (utcnow(), job_id),
+        )
+        conn.execute(
+            "UPDATE job_requests SET status = 'downloading', updated_at = ? WHERE request_id = ?",
+            (utcnow(), job_id),
+        )
+        _append_job_log(conn, job_id, "info", f"Downloading YouTube video from {source_url}")
+
+    try:
+        high_quality_path, low_quality_path, source_metadata = _download_youtube_video(job_id, source_url, inference_max_width, inference_max_fps)
+        payload.upload_path = str(low_quality_path)
+        payload.params = {
+            **payload.params,
+            "source_video_path": str(high_quality_path),
+            "original_source_url": source_url,
+            "source_video_title": source_metadata.get("title"),
+            "source_video_width": source_metadata.get("width"),
+            "source_video_height": source_metadata.get("height"),
+            "source_video_format_id": source_metadata.get("format_id"),
+        }
+        with tx() as conn:
+            conn.execute(
+                "UPDATE inference_jobs SET source_ref = ?, params_json = ?, progress = 0.08, updated_at = ? WHERE job_id = ?",
+                (str(high_quality_path), dumps(payload.params), utcnow(), job_id),
+            )
+            conn.execute(
+                "UPDATE job_requests SET upload_path = ?, status = 'downloaded', params_json = ?, updated_at = ? WHERE request_id = ?",
+                (str(low_quality_path), dumps(payload.params), utcnow(), job_id),
+            )
+            _append_job_log(
+                conn,
+                job_id,
+                "ok",
+                f"Downloaded source video to {_slugify_filename(high_quality_path.name)}"
+                + (
+                    f" at {source_metadata['width']}x{source_metadata['height']}"
+                    if source_metadata.get("width") and source_metadata.get("height")
+                    else ""
+                )
+                + f" and prepared inference copy {_slugify_filename(low_quality_path.name)}",
+            )
+    except Exception as exc:
+        error_message = _clean_external_error(exc)
+        with tx() as conn:
+            conn.execute(
+                "UPDATE inference_jobs SET status = 'failed', error = ?, updated_at = ? WHERE job_id = ?",
+                (error_message, utcnow(), job_id),
+            )
+            conn.execute(
+                "UPDATE job_requests SET status = 'failed', updated_at = ? WHERE request_id = ?",
+                (utcnow(), job_id),
+            )
+            _append_job_log(conn, job_id, "err", f"YouTube ingest failed: {error_message}")
+        return
+
+    _run_queued_video_job(job_id, payload)
+    with tx() as conn:
+        conn.execute(
+            "UPDATE job_requests SET status = ?, updated_at = ? WHERE request_id = ?",
+            ("complete", utcnow(), job_id),
+        )
+
+
 def _start_local_video_job(job_id: str, payload: JobRequestIn) -> None:
     thread = threading.Thread(
         target=_run_queued_video_job,
         args=(job_id, payload),
         name=f"inference-{job_id}",
+        daemon=True,
+    )
+    thread.start()
+
+
+def _start_youtube_job(job_id: str, payload: JobRequestIn) -> None:
+    thread = threading.Thread(
+        target=_run_youtube_job,
+        args=(job_id, payload),
+        name=f"youtube-{job_id}",
         daemon=True,
     )
     thread.start()
@@ -509,6 +792,9 @@ def create_job(payload: JobRequestIn) -> dict[str, object]:
         )
     if payload.upload_path:
         _start_local_video_job(job_id, payload)
+    elif payload.source_type == "youtube" and payload.source_url:
+        _queue_remote_job_request(job_id, payload, now)
+        _start_youtube_job(job_id, payload)
     else:
         _queue_remote_job_request(job_id, payload, now)
     _invalidate_offline_snapshot()
@@ -530,10 +816,19 @@ def retry_job(job_id: str) -> dict[str, object]:
         _append_job_log(conn, job_id, "info", f"Retry queued with status queued")
     params = loads(job.get("params_json", "{}"), {})
     upload_path = job.get("source_ref") or params.get("video_path")
+    if job.get("source_type") == "youtube" and str(upload_path or "").startswith("http"):
+        upload_path = None
+    source_url = params.get("original_source_url")
+    if not source_url and job.get("source_type") == "youtube":
+        source_url = job.get("source_ref") if str(job.get("source_ref") or "").startswith("http") else None
+        if not source_url:
+            request_row = one("SELECT source_url FROM job_requests WHERE request_id = ?", (job_id,))
+            source_url = request_row.get("source_url") if request_row else None
     payload = JobRequestIn(
         source_type=job.get("source_type", "upload"),
         event_key=job.get("event_key"),
         match_key=job.get("match_key"),
+        source_url=source_url,
         upload_path=upload_path,
         calibration_id=params.get("calibration_id"),
         model_id=job.get("model_id"),
@@ -541,6 +836,8 @@ def retry_job(job_id: str) -> dict[str, object]:
     )
     if upload_path:
         _start_local_video_job(job_id, payload)
+    elif payload.source_type == "youtube" and payload.source_url:
+        _start_youtube_job(job_id, payload)
     _invalidate_offline_snapshot()
     return {"ok": True, "job_id": job_id}
 
