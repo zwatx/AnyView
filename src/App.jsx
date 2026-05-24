@@ -1024,6 +1024,14 @@ function matchSearchTokens(match) {
   if (level === "f") tokens.push("f", `f${number}`, number === "1" ? "final" : "");
   return tokens.map(normalizeSearchToken).filter(Boolean);
 }
+function formatEventSearchLabel(event) {
+  if (!event?.id) return "No event selected";
+  return `${event.code || event.id} · ${event.name || event.id}`;
+}
+function formatMatchSearchLabel(match) {
+  if (!match?.id) return "Pair later from TBA schedule";
+  return `${match.label} · ${(match.red || []).join(",")} vs ${(match.blue || []).join(",")}`;
+}
 
 // expose
 Object.assign(window, {
@@ -1132,6 +1140,12 @@ function hasTopDownForMatch(match) {
   return !!match.calibrated || JOBS.some(job => job.status === "complete" && (job.match === match.id || job.match === match.key) && hasJobCalibration(job));
 }
 
+function youtubeEmbedUrl(videoKey) {
+  const key = String(videoKey || "").trim();
+  if (!key) return "";
+  return `https://www.youtube-nocookie.com/embed/${encodeURIComponent(key)}?rel=0&modestbranding=1`;
+}
+
 function getTrackingTarget(id) {
   const job = JOBS.find(j => j.id === id);
   const match = job
@@ -1172,16 +1186,6 @@ function Sparkline({ data, w = 60, h = 18 }) {
 function PhaseBadge({ phase }) {
   const label = REBUILT_CUMULATIVE.find(seg => seg.id === phase)?.name || phase;
   return <span className="phase">{label}</span>;
-}
-
-function SmallRebuiltTimeline({ width = 50 }) {
-  return (
-    <div className="timeline rebuilt-mini" style={{ width }}>
-      {REBUILT_CUMULATIVE.map(seg => (
-        <div key={seg.id} className={`seg ${seg.id}`} style={{ width: `${(seg.duration / REBUILT_TIMING.total) * 100}%` }}/>
-      ))}
-    </div>
-  );
 }
 
 function Tabs({ items, value, onChange }) {
@@ -1332,7 +1336,7 @@ const FIELD_BOUNDS = { x0: 1049, y0: 171, x1: 6942, y1: 3068 }; // playing surfa
 const FIELD_OVERALL_W = FIELD_IMG_W;
 const FIELD_OVERALL_H = FIELD_IMG_H;
 
-function FieldSchematic({ children, showLabels = true, accent }) {
+function FieldSchematic({ children, showLabels = true, accent, vertical = false }) {
   const [theme, setTheme] = React.useState(document.body.dataset.theme || "dark");
   React.useEffect(() => {
     const obs = new MutationObserver(() => setTheme(document.body.dataset.theme || "dark"));
@@ -1340,35 +1344,55 @@ function FieldSchematic({ children, showLabels = true, accent }) {
     return () => obs.disconnect();
   }, []);
   const src = theme === "light" ? "/assets/field-2026-light.png" : "/assets/field-2026-dark.png";
+  const verticalCrop = {
+    x: 0,
+    y: Math.max(0, FIELD_BOUNDS.x0 - 260),
+    w: FIELD_IMG_H,
+    h: Math.min(FIELD_IMG_W, (FIELD_BOUNDS.x1 - FIELD_BOUNDS.x0) + 780),
+  };
+  const viewW = vertical ? verticalCrop.w : FIELD_IMG_W;
+  const viewH = vertical ? verticalCrop.h : FIELD_IMG_H;
+  const fieldContent = (
+    <>
+      {/* Carpet texture */}
+      <defs>
+        <pattern id="carpet" width="60" height="60" patternUnits="userSpaceOnUse">
+          <rect width="60" height="60" fill="var(--field-carpet)"/>
+          <circle cx="10" cy="10" r="2" fill="oklch(1 0 0 / 0.025)"/>
+          <circle cx="40" cy="40" r="2" fill="oklch(0 0 0 / 0.05)"/>
+        </pattern>
+      </defs>
+      <rect x={FIELD_BOUNDS.x0} y={FIELD_BOUNDS.y0}
+            width={FIELD_BOUNDS.x1 - FIELD_BOUNDS.x0}
+            height={FIELD_BOUNDS.y1 - FIELD_BOUNDS.y0}
+            fill="url(#carpet)"/>
+
+      {/* Field render */}
+      <image href={src} x="0" y="0" width={FIELD_IMG_W} height={FIELD_IMG_H} preserveAspectRatio="xMidYMid meet"/>
+
+      {showLabels && (
+        <g fontFamily="Geist Mono" fontSize="46" fill="var(--field-line)" opacity="0.55">
+          <text x={FIELD_BOUNDS.x0 + 40} y={FIELD_BOUNDS.y0 + 64}>RED</text>
+          <text x={FIELD_BOUNDS.x1 - 40} y={FIELD_BOUNDS.y0 + 64} textAnchor="end">BLUE</text>
+        </g>
+      )}
+
+      {children}
+    </>
+  );
 
   return (
-    <div className="field-wrap" style={{ position: "relative", width: "100%", aspectRatio: `${FIELD_IMG_W} / ${FIELD_IMG_H}` }}>
-      <svg viewBox={`0 0 ${FIELD_IMG_W} ${FIELD_IMG_H}`} className="field-svg" preserveAspectRatio="xMidYMid meet"
+    <div className="field-wrap" style={{ position: "relative", width: "100%", aspectRatio: `${viewW} / ${viewH}` }}>
+      <svg
+        viewBox={vertical ? `${verticalCrop.x} ${verticalCrop.y} ${verticalCrop.w} ${verticalCrop.h}` : `0 0 ${viewW} ${viewH}`}
+        className="field-svg"
+        preserveAspectRatio="xMidYMid meet"
            style={{ background: "var(--field-carpet)", borderRadius: 6, border: "1px solid var(--border)" }}>
-        {/* Carpet texture */}
-        <defs>
-          <pattern id="carpet" width="60" height="60" patternUnits="userSpaceOnUse">
-            <rect width="60" height="60" fill="var(--field-carpet)"/>
-            <circle cx="10" cy="10" r="2" fill="oklch(1 0 0 / 0.025)"/>
-            <circle cx="40" cy="40" r="2" fill="oklch(0 0 0 / 0.05)"/>
-          </pattern>
-        </defs>
-        <rect x={FIELD_BOUNDS.x0} y={FIELD_BOUNDS.y0}
-              width={FIELD_BOUNDS.x1 - FIELD_BOUNDS.x0}
-              height={FIELD_BOUNDS.y1 - FIELD_BOUNDS.y0}
-              fill="url(#carpet)"/>
-
-        {/* Field render */}
-        <image href={src} x="0" y="0" width={FIELD_IMG_W} height={FIELD_IMG_H} preserveAspectRatio="xMidYMid meet"/>
-
-        {showLabels && (
-          <g fontFamily="Geist Mono" fontSize="46" fill="var(--field-line)" opacity="0.55">
-            <text x={FIELD_BOUNDS.x0 + 40} y={FIELD_BOUNDS.y0 + 64}>RED</text>
-            <text x={FIELD_BOUNDS.x1 - 40} y={FIELD_BOUNDS.y0 + 64} textAnchor="end">BLUE</text>
+        {vertical ? (
+          <g transform={`translate(${FIELD_IMG_H} 0) rotate(90)`}>
+            {fieldContent}
           </g>
-        )}
-
-        {children}
+        ) : fieldContent}
       </svg>
     </div>
   );
@@ -1391,9 +1415,15 @@ function fieldNormFromSvg(x, y) {
 
 // Robot pip rendered as an SVG group, positioned by normalized coords.
 // `size` is the pip size in image-space units (the SVG viewBox).
-function RobotPip({ x, y, team, alliance, heading = 0, trail = [], faded = false, size = 110, showLabel = true }) {
+function RobotPip({ x, y, team, alliance, heading = 0, trail = [], faded = false, size = 110, showLabel = true, labelScale = 1, calloutLabel = false }) {
   const { cx, cy } = fcoord(x, y);
   const color = alliance === "red" ? "var(--red)" : alliance === "blue" ? "var(--blue)" : "var(--accent)";
+  const calloutDir = alliance === "blue" ? 1 : -1;
+  const calloutX = calloutDir * size * 2.2;
+  const calloutY = -size * 0.62;
+  const calloutWidth = size * 2.6;
+  const calloutHeight = size * 1.0;
+  const calloutTextY = calloutY + calloutHeight / 2 + size * 0.11;
   const trailSegments = [];
   for (let i = 1; i < trail.length; i += 1) {
     const a = trail[i - 1];
@@ -1435,10 +1465,49 @@ function RobotPip({ x, y, team, alliance, heading = 0, trail = [], faded = false
       <g transform={`translate(${cx} ${cy})`}>
         <rect x={-size/2} y={-size/2} width={size} height={size} rx={size * 0.14}
               fill={color} stroke="white" strokeOpacity="0.85" strokeWidth={size * 0.07}/>
-        {showLabel && (
+        {showLabel && !calloutLabel && (
           <text x="0" y={size * 0.18} textAnchor="middle"
-                fontSize={size * 0.46} fontFamily="Geist Mono"
+                fontSize={size * 0.46 * labelScale} fontFamily="Geist Mono"
                 fontWeight="600" fill="white">{team}</text>
+        )}
+        {showLabel && calloutLabel && (
+          <g>
+            <line
+              x1={calloutDir * size * 0.58}
+              y1={0}
+              x2={calloutX - calloutDir * calloutWidth * 0.52}
+              y2={calloutY + calloutHeight * 0.5}
+              stroke={color}
+              strokeWidth={size * 0.06}
+              strokeLinecap="round"
+              strokeOpacity="0.9"
+            />
+            <rect
+              x={calloutX - calloutWidth / 2}
+              y={calloutY}
+              width={calloutWidth}
+              height={calloutHeight}
+              rx={size * 0.16}
+              fill="oklch(0.12 0.004 245 / 0.92)"
+              stroke={color}
+              strokeWidth={size * 0.055}
+            />
+            <g transform={`translate(${calloutX} ${calloutTextY})`}>
+              <text
+                x="0"
+                y="0"
+                textAnchor="middle"
+                dominantBaseline="central"
+                alignmentBaseline="middle"
+                fontSize={size * 0.48 * labelScale}
+                fontFamily="Geist Mono"
+                fontWeight="800"
+                fill="white"
+              >
+                {team}
+              </text>
+            </g>
+          </g>
         )}
       </g>
     </g>
@@ -1506,6 +1575,78 @@ let backendSnapshotRefresh = () => {
 
 function requestBackendSnapshotRefresh() {
   backendSnapshotRefresh();
+}
+
+function youtubeWatchUrl(videoKey) {
+  const key = String(videoKey || "").trim();
+  if (!key) return "";
+  return `https://www.youtube.com/watch?v=${encodeURIComponent(key)}`;
+}
+
+function latestCalibrationForEvent(eventId) {
+  const eventKey = String(eventId || "");
+  if (!eventKey) return null;
+  return CALIBRATIONS
+    .filter(calibration => !calibration?.draft && calibration.event_id === eventKey && calibration.id)
+    .slice()
+    .sort((a, b) => {
+      const bTime = Date.parse(b.created || b.updated || "") || 0;
+      const aTime = Date.parse(a.created || a.updated || "") || 0;
+      return bTime - aTime || String(b.id).localeCompare(String(a.id));
+    })[0] || null;
+}
+
+async function startYoutubeTrackingJobForMatch(match) {
+  const video = match?.youtubeVideos?.find(item => item?.type === "youtube" && item?.key) || match?.youtubeVideos?.[0];
+  const sourceUrl = youtubeWatchUrl(video?.key);
+  if (!match?.id || !sourceUrl) {
+    throw new Error("This match does not have a YouTube video to track.");
+  }
+
+  const settingsRes = await fetch("/api/settings");
+  const settingsData = settingsRes.ok ? await settingsRes.json() : {};
+  const defaults = settingsData.inference || settingsData.inference_defaults || {};
+  const modelId = defaults.default_model_id || LOCAL_RF_DETR_LARGE_ID;
+  const modelInfo = settingsData.model || {};
+  const modelPath = modelId === LOCAL_RF_DETR_LARGE_ID
+    ? modelInfo.rfdetr_large_path || null
+    : modelId === LOCAL_RF_DETR_SMALL_ID
+      ? modelInfo.rfdetr_small_path || null
+      : null;
+  const calibration = latestCalibrationForEvent(match.event_id);
+  const calibrationId = calibration?.id || null;
+
+  const res = await fetch("/api/jobs", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      source_type: "youtube",
+      event_key: match.event_id || null,
+      match_key: match.id,
+      source_url: sourceUrl,
+      upload_path: null,
+      calibration_id: calibrationId,
+      model_id: modelId,
+      params: {
+        model_path: modelPath,
+        confidence: typeof defaults.confidence === "number" ? defaults.confidence : 0.5,
+        iou_threshold: typeof defaults.iou_threshold === "number" ? defaults.iou_threshold : 0.55,
+        max_fps: typeof defaults.max_fps === "number" ? defaults.max_fps : 20,
+        max_width: typeof defaults.max_width === "number" ? defaults.max_width : 960,
+        tracker: defaults.tracker || "frc-anchor-hybrid",
+        detect_match_bounds: true,
+        auto_pair_schedule: true,
+        write_annotated_mp4: true,
+        save_raw_detections_json: false,
+        calibration_mode: calibrationId ? "existing" : "none",
+        calibration_id: calibrationId,
+      },
+    }),
+  });
+  if (!res.ok) throw new Error(`Queue failed (${res.status})`);
+  const queued = await res.json();
+  if (!queued?.job_id) throw new Error("Queue succeeded but did not return a job id.");
+  return queued.job_id;
 }
 
 
@@ -1730,7 +1871,6 @@ function HomeWide({ live, navigate }) {
           <th style={{ width: 100 }}>Score</th>
           <th style={{ width: 110 }}>Tracking</th>
           <th style={{ width: 90 }}>Calibration</th>
-          <th style={{ width: 60 }}>Phases</th>
           <th style={{ width: 50 }}/>
         </tr></thead>
         <tbody>
@@ -1746,9 +1886,6 @@ function HomeWide({ live, navigate }) {
                 <td><ScoreCell r={m.rScore} b={m.bScore}/></td>
                 <td>{m.tracked ? <Pill kind="ok">tracked</Pill> : <Pill kind="warn">untracked</Pill>}</td>
                 <td>{m.calibrated ? <span className="mono muted">cal_insmi…</span> : <span className="dash">—</span>}</td>
-                <td>
-                  <SmallRebuiltTimeline/>
-                </td>
                 <td className="muted"><Icon name="chevr" size={11}/></td>
               </tr>
             );
@@ -1869,15 +2006,40 @@ function EventDetailView({ id, navigate }) {
   const all = matchesOf(id);
   const [tab, setTab] = React.useState("matches");
   const [matchFilter, setMatchFilter] = React.useState("all");
+  const [teamFilter, setTeamFilter] = React.useState("");
+  const [sortDirection, setSortDirection] = React.useState("asc");
   const [syncingEvent, setSyncingEvent] = React.useState(false);
+  const [startingMatchId, setStartingMatchId] = React.useState("");
   if (!ev) return <Empty title="Event not found"/>;
 
-  const filtered = all.filter(m => {
-    if (matchFilter === "tracked") return m.tracked;
-    if (matchFilter === "untracked") return m.played && !m.tracked;
-    if (matchFilter === "upcoming") return !m.played;
-    return true;
-  });
+  const jobForMatch = (match) => JOBS.find(job => job.match === match.id || job.match === match.key);
+  const teamQuery = teamFilter.trim();
+  const matchSortValue = (match) => {
+    const levelOrder = { qm: 10, ef: 20, qf: 30, sf: 40, f: 50 };
+    return [
+      levelOrder[match.level] ?? 90,
+      Number(match.set_number || 0),
+      Number(match.number || 0),
+    ];
+  };
+  const filtered = all
+    .filter(m => {
+      if (matchFilter === "tracked") return m.tracked;
+      if (matchFilter === "untracked") return m.played && !m.tracked;
+      if (matchFilter === "upcoming") return !m.played;
+      return true;
+    })
+    .filter(m => {
+      if (!teamQuery) return true;
+      return [...m.red, ...m.blue].some(team => String(team).includes(teamQuery));
+    })
+    .slice()
+    .sort((a, b) => {
+      const aValue = matchSortValue(a);
+      const bValue = matchSortValue(b);
+      const result = aValue[0] - bValue[0] || aValue[1] - bValue[1] || aValue[2] - bValue[2];
+      return sortDirection === "asc" ? result : -result;
+    });
 
   const eventTeams = [...new Set(all.flatMap(m => [...m.red, ...m.blue]))].sort((a,b) => a-b);
   const resyncEvent = async () => {
@@ -1895,6 +2057,19 @@ function EventDetailView({ id, navigate }) {
       toast.error("Event sync failed", { description: String(error.message || error) });
     } finally {
       setSyncingEvent(false);
+    }
+  };
+  const startMatchTracking = async (match) => {
+    if (startingMatchId) return;
+    setStartingMatchId(match.id);
+    try {
+      await startYoutubeTrackingJobForMatch(match);
+      toast.success("Tracking job queued", { description: `${match.label} is downloading from YouTube.` });
+      requestBackendSnapshotRefresh();
+    } catch (error) {
+      toast.error("Could not start tracking", { description: String(error.message || error) });
+    } finally {
+      setStartingMatchId("");
     }
   };
 
@@ -1947,9 +2122,17 @@ function EventDetailView({ id, navigate }) {
               { id: "upcoming", label: "Upcoming", count: all.filter(m=>!m.played).length },
             ]}/>
             <span className="grow"/>
-            <input className="input" placeholder="Filter by team #" style={{ width: 140 }}/>
-            <button className="btn sm"><Icon name="filter" size={12}/> Phase</button>
-            <button className="btn sm"><Icon name="sort" size={12}/> Match #</button>
+            <input
+              className="input"
+              value={teamFilter}
+              onChange={e => setTeamFilter(e.target.value.replace(/[^\d]/g, ""))}
+              placeholder="Filter by team #"
+              style={{ width: 140 }}
+              aria-label="Filter event matches by team number"
+            />
+            <button className="btn sm" onClick={() => setSortDirection(value => value === "asc" ? "desc" : "asc")}>
+              <Icon name="sort" size={12}/> Match # {sortDirection === "asc" ? "↑" : "↓"}
+            </button>
           </div>
           <div className="view-body">
             <table className="tbl">
@@ -1959,34 +2142,66 @@ function EventDetailView({ id, navigate }) {
                 <th>Red alliance</th>
                 <th>Blue alliance</th>
                 <th style={{ width: 100 }}>Score</th>
-                <th style={{ width: 110 }}>Tracking</th>
-                <th style={{ width: 100 }}>Video</th>
-                <th style={{ width: 60 }}>Phases</th>
+                <th style={{ width: 160 }}>Tracking</th>
+                <th style={{ width: 120 }}>Video</th>
                 <th style={{ width: 40 }}/>
               </tr></thead>
               <tbody>
-                {filtered.map(m => (
+                {filtered.map(m => {
+                  const matchJob = jobForMatch(m);
+                  const hasMatchJob = !!matchJob || startingMatchId === m.id;
+                  const canStartFromYoutube = !hasMatchJob && !m.tracked && m.played && m.youtubeVideos?.length;
+                  const isStarting = startingMatchId === m.id;
+                  return (
                   <tr key={m.id} onClick={() => navigate({ view: "match", id: m.id })}>
                     <td><span className="mono">{m.label}</span></td>
                     <td className="muted mono">{m.time}</td>
                     <td><AllianceRow alliance="red" teams={m.red}/></td>
                     <td><AllianceRow alliance="blue" teams={m.blue}/></td>
                     <td>{m.played ? <ScoreCell r={m.rScore} b={m.bScore}/> : <span className="dash">—</span>}</td>
-                    <td>{m.tracked ? <Pill kind="ok">tracked</Pill> :
-                          m.played ? <Pill kind="warn">untracked</Pill> :
-                                     <Pill kind="gray">scheduled</Pill>}</td>
                     <td>
-                      {m.tracked
-                        ? <span className="muted" style={{ display: "inline-flex", gap: 4, alignItems: "center" }}><Icon name="play" size={10}/> mp4 + youtube</span>
-                        : m.played ? <span className="muted" style={{ display: "inline-flex", gap: 4, alignItems: "center" }}><Icon name="link" size={10}/> youtube</span>
-                                   : <span className="dash">—</span>}
+                      {isStarting ? (
+                        <Pill kind="warn">queueing</Pill>
+                      ) : matchJob ? (
+                        <div className="job-progress compact-progress">
+                          <StatusPill status={matchJob.status}/>
+                          <Meter value={matchJob.progress || 0} tone={matchJob.status==="failed"?"err":matchJob.status==="complete"?"ok":""} width={54}/>
+                          <span className="pct">{Math.round((matchJob.progress || 0) * 100)}%</span>
+                        </div>
+                      ) : m.tracked ? <Pill kind="ok">tracked</Pill> :
+                        m.played ? <Pill kind="warn">untracked</Pill> :
+                                   <Pill kind="gray">scheduled</Pill>}
                     </td>
                     <td>
-                      <SmallRebuiltTimeline/>
+                      {canStartFromYoutube ? (
+                        <button
+                          className="btn sm"
+                          disabled={!!startingMatchId}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            startMatchTracking(m);
+                          }}
+                        >
+                          <Icon name={isStarting ? "spinner" : "link"} size={10}/> {isStarting ? "Starting..." : "Start"}
+                        </button>
+                      ) : matchJob
+                        ? <button
+                            className="btn sm ghost"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              navigate({ view: "job", id: matchJob.id });
+                            }}
+                          >
+                            <Icon name="job" size={10}/> Job
+                          </button>
+                        : m.tracked
+                          ? <span className="muted" style={{ display: "inline-flex", gap: 4, alignItems: "center" }}><Icon name="play" size={10}/> mp4 + youtube</span>
+                          : m.played ? <span className="muted" style={{ display: "inline-flex", gap: 4, alignItems: "center" }}><Icon name="link" size={10}/> youtube</span>
+                                   : <span className="dash">—</span>}
                     </td>
                     <td className="muted"><Icon name="chevr" size={11}/></td>
                   </tr>
-                ))}
+                );})}
               </tbody>
             </table>
           </div>
@@ -2146,13 +2361,152 @@ function MatchDetailView({ id, navigate }) {
   const m = getMatch(id);
   if (!m) return <Empty title="Match not found"/>;
   const ev = getEvent(m.event_id);
+  const sourceJob = JOBS.find(job => job.status === "complete" && (job.match === m.id || job.match === m.key));
+  const trackingJob = JOBS.find(job => job.status === "complete" && hasJobCalibration(job) && (job.match === m.id || job.match === m.key));
+  const videoSrc = sourceJob ? `/api/jobs/${encodeURIComponent(sourceJob.id)}/source-video` : null;
+  const youtubeSrc = !videoSrc ? youtubeEmbedUrl(m.youtubeVideos?.[0]?.key) : "";
+  const { data: detData, loading: detLoading } = useDetections(sourceJob?.id || null);
+  const videoRef = React.useRef(null);
+  const [videoTime, setVideoTime] = React.useState(0);
+  const [videoDuration, setVideoDuration] = React.useState(REBUILT_TIMING.total);
+  const [playing, setPlaying] = React.useState(false);
+  const [calibrationDetails, setCalibrationDetails] = React.useState(null);
+  const [tracks, setTracks] = React.useState([]);
+  const [startingTracking, setStartingTracking] = React.useState(false);
   const robots = DETECTIONS[m.id] || [];
-  const redRobots = robots.filter(r => r.alliance === "red");
-  const blueRobots = robots.filter(r => r.alliance === "blue");
   const hasTopDown = hasTopDownForMatch(m);
-  const avgCoverage = robots.length
-    ? Math.round(robots.reduce((sum, r) => sum + (0.35 + (r.robot_id % 17) / 40), 0) / robots.length * 100)
-    : 0;
+  const vw = detData?.video_width || 1280;
+  const vh = detData?.video_height || 720;
+  const projectedFrames = React.useMemo(
+    () => detData ? rebuildProjectedFieldFrames(detData.frames, calibrationDetails, vw, vh) : [],
+    [detData, calibrationDetails, vw, vh],
+  );
+  const trackedFrames = React.useMemo(
+    () => projectedFrames.length
+      ? buildMotionTrackedFrames(projectedFrames, vw, vh, [], calibrationDetails?.section_of_interest || null)
+      : [],
+    [projectedFrames, vw, vh, calibrationDetails],
+  );
+  const trackAssignments = React.useMemo(() => {
+    const byId = new Map();
+    for (const track of tracks) {
+      if (!track?.track_id || track.ignored) continue;
+      const shortId = String(track.track_id).replace(`${sourceJob?.id || ""}_`, "");
+      const team = TEAMS.find(t => t.key === track.team_key);
+      byId.set(shortId, {
+        ...track,
+        shortId,
+        teamNumber: team?.num || (track.team_key ? String(track.team_key).replace(/^frc/, "") : null),
+      });
+    }
+    return byId;
+  }, [tracks, sourceJob?.id]);
+  const autoRobots = React.useMemo(() => {
+    const fromFrames = buildTopDownRobotsFromFrames(trackedFrames, STRATEGY_AUTO_DURATION, STRATEGY_AUTO_DURATION, 0.3, trackAssignments);
+    if (fromFrames.length) return fromFrames;
+    return robots.map(robot => {
+      const path = (robot.path || []).slice(0, 30);
+      return { ...robot, path };
+    }).filter(robot => robot.path?.length);
+  }, [trackedFrames, trackAssignments, robots]);
+  const seekVideoTime = React.useCallback((nextTime) => {
+    const value = typeof nextTime === "function" ? nextTime(videoRef.current?.currentTime ?? videoTime) : nextTime;
+    const maxTime = Number.isFinite(videoDuration) && videoDuration > 0 ? videoDuration : REBUILT_TIMING.total;
+    const clamped = Math.min(maxTime, Math.max(0, value));
+    setVideoTime(clamped);
+    if (videoRef.current && Number.isFinite(clamped)) videoRef.current.currentTime = clamped;
+  }, [videoDuration, videoTime]);
+  const setVideoPlaying = React.useCallback((nextPlaying) => {
+    setPlaying(current => {
+      const value = typeof nextPlaying === "function" ? nextPlaying(current) : nextPlaying;
+      const v = videoRef.current;
+      if (v) {
+        if (value) v.play().catch(() => setPlaying(false));
+        else v.pause();
+      }
+      return value;
+    });
+  }, []);
+  const startTracking = async () => {
+    if (startingTracking) return;
+    setStartingTracking(true);
+    try {
+      await startYoutubeTrackingJobForMatch(m);
+      toast.success("Tracking job queued", { description: `${m.label} is downloading from YouTube.` });
+      requestBackendSnapshotRefresh();
+    } catch (error) {
+      toast.error("Could not start tracking", { description: String(error.message || error) });
+    } finally {
+      setStartingTracking(false);
+    }
+  };
+
+  React.useEffect(() => {
+    const calibrationId = trackingJob?.calibration_id || trackingJob?.calibration || sourceJob?.calibration_id || sourceJob?.calibration;
+    if (!calibrationId || calibrationId === "none") {
+      setCalibrationDetails(null);
+      return undefined;
+    }
+    let cancelled = false;
+    fetch(`/api/calibrations/${encodeURIComponent(calibrationId)}`)
+      .then(res => res.ok ? res.json() : Promise.reject(res.status))
+      .then(data => {
+        if (!cancelled) setCalibrationDetails(normalizeBackendCalibration(data));
+      })
+      .catch(() => {
+        if (!cancelled) setCalibrationDetails(null);
+      });
+    return () => { cancelled = true; };
+  }, [trackingJob?.calibration_id, trackingJob?.calibration, sourceJob?.calibration_id, sourceJob?.calibration]);
+
+  React.useEffect(() => {
+    if (!sourceJob?.id) {
+      setTracks([]);
+      return undefined;
+    }
+    let cancelled = false;
+    fetch(`/api/jobs/${encodeURIComponent(sourceJob.id)}/tracks`)
+      .then(res => res.ok ? res.json() : Promise.reject(res.status))
+      .then(data => {
+        if (!cancelled) setTracks(data.tracks || []);
+      })
+      .catch(() => {
+        if (!cancelled) setTracks([]);
+      });
+    return () => { cancelled = true; };
+  }, [sourceJob?.id]);
+
+  React.useEffect(() => {
+    const v = videoRef.current;
+    if (!v) return undefined;
+    let rafId = 0;
+    const syncTime = () => {
+      setVideoTime(v.currentTime);
+      if (!v.paused && !v.ended) rafId = requestAnimationFrame(syncTime);
+    };
+    const onPlay = () => setPlaying(true);
+    const onPause = () => {
+      setPlaying(false);
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+      setVideoTime(v.currentTime);
+    };
+    const onLoadedMetadata = () => {
+      if (Number.isFinite(v.duration) && v.duration > 0) setVideoDuration(v.duration);
+    };
+    v.addEventListener("timeupdate", syncTime);
+    v.addEventListener("play", onPlay);
+    v.addEventListener("pause", onPause);
+    v.addEventListener("loadedmetadata", onLoadedMetadata);
+    onLoadedMetadata();
+    return () => {
+      cancelAnimationFrame(rafId);
+      v.removeEventListener("timeupdate", syncTime);
+      v.removeEventListener("play", onPlay);
+      v.removeEventListener("pause", onPause);
+      v.removeEventListener("loadedmetadata", onLoadedMetadata);
+    };
+  }, [videoSrc]);
 
   return (
     <>
@@ -2180,8 +2534,13 @@ function MatchDetailView({ id, navigate }) {
             <Icon name="flag" size={12}/> Strategy
           </button>
           {!m.tracked && m.played && (
-            <button className="btn primary" onClick={()=>navigate({view:"jobs", new: true, match: m.id})}>
-              <Icon name="plus" size={12}/> Run tracking
+            <button
+              className="btn primary"
+              disabled={startingTracking}
+              onClick={m.youtubeVideos?.length ? startTracking : ()=>navigate({view:"jobs", new: true, match: m.id})}
+              title={m.youtubeVideos?.length ? "Start tracking from the match YouTube video" : "No YouTube video available"}
+            >
+              <Icon name={startingTracking ? "spinner" : "plus"} size={12}/> {startingTracking ? "Starting..." : "Run tracking"}
             </button>
           )}
         </div>
@@ -2236,11 +2595,49 @@ function MatchDetailView({ id, navigate }) {
         </div>
       </div>
 
-      <div className="view-body" style={{ padding: 12 }}>
-        <div className="match-detail-grid">
+      <div className="view-body match-detail-body">
+        <div className="match-review-grid">
+          <div className="match-video-focus">
+            <div className="match-video-stage">
+              {videoSrc ? (
+                <video
+                  ref={videoRef}
+                  key={videoSrc}
+                  src={videoSrc}
+                  preload="metadata"
+                  muted
+                  playsInline
+                  onClick={() => setVideoPlaying(p => !p)}
+                />
+              ) : youtubeSrc ? (
+                <iframe
+                  title={`${m.label} match video`}
+                  src={youtubeSrc}
+                  allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                  allowFullScreen
+                />
+              ) : (
+                <InferenceRequiredState
+                  title={detLoading ? "Loading match video..." : "Video unavailable"}
+                  detail={sourceJob ? "The source video is still loading." : "Run or open a completed tracking job to attach source video to this match."}
+                />
+              )}
+            </div>
+            <PhaseTimeline
+              t={videoTime}
+              setT={seekVideoTime}
+              m={m}
+              playing={playing}
+              setPlaying={setVideoPlaying}
+              duration={videoDuration}
+              step={5}
+              variant="player"
+            />
+          </div>
+
           <div className="panel match-field-panel">
             <div className="hd">
-              Top-down preview
+              Auto path preview
               <span className="tail">
                 <button className="btn sm ghost" onClick={()=>navigate({view:"tracking", id:m.id})}>
                   Expand <Icon name="open" size={10}/>
@@ -2248,102 +2645,25 @@ function MatchDetailView({ id, navigate }) {
               </span>
             </div>
             <div className="match-field-stage">
-              <FieldSchematic>
-                {robots.map(r => {
-                  const last = r.path[r.path.length-1];
-                  const trail = r.path.slice(-30);
-                  return <RobotPip key={r.robot_id} {...last} team={r.team} alliance={r.alliance} trail={trail}/>;
+              <FieldSchematic vertical>
+                {autoRobots.map((r, idx) => {
+                  const trail = (r.path || []).filter(point => (point.video_ts ?? 0) <= STRATEGY_AUTO_DURATION);
+                  const start = trail[0] || r.path?.[0];
+                  if (!start) return null;
+                  return (
+                    <RobotPip
+                      key={r.robot_id || r.team || idx}
+                      {...start}
+                      team={r.team}
+                      alliance={r.alliance}
+                      trail={trail}
+                      size={230}
+                      labelScale={2}
+                      calloutLabel
+                    />
+                  );
                 })}
               </FieldSchematic>
-            </div>
-            <div className="match-field-summary">
-              <div className="match-summary-card">
-                <span className="l">Tracked robots</span>
-                <span className="v">{robots.length}/6</span>
-                <span className="d">alliance paths visible</span>
-              </div>
-              <div className="match-summary-card">
-                <span className="l">Avg coverage</span>
-                <span className="v">{avgCoverage}%</span>
-                <span className="d">across full field</span>
-              </div>
-              <div className="match-summary-card">
-                <span className="l">Red paths</span>
-                <span className="v red">{redRobots.length}</span>
-                <span className="d">{m.red.join(" · ")}</span>
-              </div>
-              <div className="match-summary-card">
-                <span className="l">Blue paths</span>
-                <span className="v blue">{blueRobots.length}</span>
-                <span className="d">{m.blue.join(" · ")}</span>
-              </div>
-              <div className="match-timeline-card">
-                <div className="row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
-                  <span className="l">Match phases</span>
-                  <span className="mono muted">{REBUILT_TIMING.total}s</span>
-                </div>
-                <SmallRebuiltTimeline width="100%"/>
-                <div className="match-phase-key">
-                  <span><i className="auto"/>auto 0-20</span>
-                  <span><i className="switch"/>S/T 20-33</span>
-                  <span><i className="tele"/>shifts 33-133</span>
-                  <span><i className="end"/>endgame 133-163</span>
-                </div>
-              </div>
-              <div className="match-notes-card">
-                <span className="l">Review notes</span>
-                <div className="match-note-list">
-                  <span>{m.played ? `${m.rScore > m.bScore ? "Red" : "Blue"} wins by ${Math.abs((m.rScore||0)-(m.bScore||0))}.` : "TBA result not posted yet."}</span>
-                  <span>{m.tracked ? "Remote inference results available." : "Run tracking to populate robot paths."}</span>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div className="col" style={{ gap: 12 }}>
-            <div className="panel">
-              <div className="hd">Tracking data
-                <span className="tail muted mono">{m.tracked ? "remote job" : "not generated"}</span>
-              </div>
-              <InferenceRequiredState title="No tracking data yet" detail="TBA supplies schedule and scores. Robot paths, confidence, detections, and field metrics appear after remote inference finishes."/>
-            </div>
-
-            <div className="panel">
-              <div className="hd">Phase breakdown</div>
-              <table className="tbl">
-                <thead><tr><th>Phase</th><th>Length</th><th>Detections</th><th>Avg speed</th></tr></thead>
-                <tbody>
-                  <tr><td><PhaseBadge phase="auto"/></td><td className="mono">0–20s</td><td className="mono">2,860</td><td className="mono">1.8 m/s</td></tr>
-                  <tr><td><PhaseBadge phase="transition"/></td><td className="mono">20–33s</td><td className="mono">1,904</td><td className="mono">1.6 m/s</td></tr>
-                  <tr><td><PhaseBadge phase="shift1"/></td><td className="mono">33–58s</td><td className="mono">3,642</td><td className="mono">2.4 m/s</td></tr>
-                  <tr><td><PhaseBadge phase="shift2"/></td><td className="mono">58–83s</td><td className="mono">3,712</td><td className="mono">2.6 m/s</td></tr>
-                  <tr><td><PhaseBadge phase="shift3"/></td><td className="mono">83–108s</td><td className="mono">3,504</td><td className="mono">2.3 m/s</td></tr>
-                  <tr><td><PhaseBadge phase="shift4"/></td><td className="mono">108–133s</td><td className="mono">3,468</td><td className="mono">2.2 m/s</td></tr>
-                  <tr><td><PhaseBadge phase="endgame"/></td><td className="mono">133–163s</td><td className="mono">2,804</td><td className="mono">1.1 m/s</td></tr>
-                </tbody>
-              </table>
-            </div>
-
-            <div className="panel">
-              <div className="hd">Per-robot</div>
-              <table className="tbl">
-                <thead><tr><th>Team</th><th>Frames</th><th>Avg conf.</th><th>Field coverage</th></tr></thead>
-                <tbody>
-                  {robots.map(r => (
-                    <tr key={r.robot_id}>
-                      <td><TeamChip num={r.team} alliance={r.alliance}/></td>
-                      <td className="mono">{r.path.length * 24}</td>
-                      <td className="mono">{(0.78 + (r.robot_id%9)/100).toFixed(2)}</td>
-                      <td>
-                        <div className="cellbar">
-                          <Meter value={0.35 + (r.robot_id%17)/40} width={50}/>
-                          <span className="v">{Math.round((0.35 + (r.robot_id%17)/40)*100)}%</span>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
             </div>
           </div>
         </div>
@@ -2716,7 +3036,7 @@ function NewJobForm({ navigate, route }) {
   const [autoPair, setAutoPair] = React.useState(true);
   const [writeAnnotated, setWriteAnnotated] = React.useState(true);
   const [saveRaw, setSaveRaw] = React.useState(false);
-  const [modelId, setModelId] = React.useState("roboflow-local");
+  const [modelId, setModelId] = React.useState(LOCAL_RF_DETR_LARGE_ID);
   const [modelInfo, setModelInfo] = React.useState(null);
   const [conf, setConf] = React.useState(0.5);
   const [iou, setIou] = React.useState(0.55);
@@ -2726,10 +3046,44 @@ function NewJobForm({ navigate, route }) {
   const [selectedFile, setSelectedFile] = React.useState(null);
   const [sourceUrl, setSourceUrl] = React.useState("");
   const [queueState, setQueueState] = React.useState({ busy: false, error: "" });
+  const [eventQuery, setEventQuery] = React.useState("");
+  const [matchQuery, setMatchQuery] = React.useState("");
+  const [eventSearchOpen, setEventSearchOpen] = React.useState(false);
+  const [matchSearchOpen, setMatchSearchOpen] = React.useState(false);
   const fileInputRef = React.useRef(null);
   const ev = getEvent(eventId);
   const eventMatches = matchesOf(eventId);
+  const match = eventMatches.find(item => item.id === matchId) || null;
   const hasCalibrations = CALIBRATIONS.some(c => !c.draft);
+  const eventOptions = React.useMemo(() => {
+    const query = normalizeSearchToken(eventQuery);
+    const fallback = [{ id: "", code: "", name: "No event selected" }];
+    if (!query || eventQuery === formatEventSearchLabel(ev)) return [...fallback, ...EVENTS.slice(0, 8)];
+    return [
+      ...fallback.filter(item => formatEventSearchLabel(item).toLowerCase().includes(eventQuery.trim().toLowerCase())),
+      ...EVENTS
+        .filter(item => (
+          eventSearchTokens(item).some(token => token.includes(query))
+          || formatEventSearchLabel(item).toLowerCase().includes(eventQuery.trim().toLowerCase())
+        ))
+        .slice(0, 8),
+    ];
+  }, [ev, eventQuery]);
+  const matchOptions = React.useMemo(() => {
+    if (!eventId) return [];
+    const fallback = [{ id: "", label: "", red: [], blue: [], key: "pair-later" }];
+    const query = normalizeSearchToken(matchQuery);
+    if (!query || matchQuery === formatMatchSearchLabel(match)) return [...fallback, ...eventMatches.slice(0, 12)];
+    return [
+      ...fallback.filter(item => formatMatchSearchLabel(item).toLowerCase().includes(matchQuery.trim().toLowerCase())),
+      ...eventMatches
+        .filter(item => (
+          matchSearchTokens(item).some(token => token.includes(query))
+          || formatMatchSearchLabel(item).toLowerCase().includes(matchQuery.trim().toLowerCase())
+        ))
+        .slice(0, 12),
+    ];
+  }, [eventId, eventMatches, match, matchQuery]);
   React.useEffect(() => {
     let cancelled = false;
     fetch("/api/settings")
@@ -2756,10 +3110,26 @@ function NewJobForm({ navigate, route }) {
   React.useEffect(() => {
     if (matchId && !eventMatches.some(m => m.id === matchId)) setMatchId("");
   }, [eventMatches, matchId]);
+  React.useEffect(() => {
+    setEventQuery(formatEventSearchLabel(ev));
+  }, [ev?.id, eventId]);
+  React.useEffect(() => {
+    setMatchQuery(formatMatchSearchLabel(match));
+  }, [match?.id, eventId]);
   const pickFile = (file) => {
     if (!file) return;
     setSelectedFile(file);
     setQueueState({ busy: false, error: "" });
+  };
+  const commitEventSearch = (picked) => {
+    const next = picked || (eventQuery !== formatEventSearchLabel(ev) ? eventOptions[0] : ev);
+    setEventId(next?.id || "");
+    setEventSearchOpen(false);
+  };
+  const commitMatchSearch = (picked) => {
+    const next = picked || (matchQuery !== formatMatchSearchLabel(match) ? matchOptions[0] : match);
+    setMatchId(next?.id || "");
+    setMatchSearchOpen(false);
   };
   const queueJob = async () => {
     setQueueState({ busy: true, error: "" });
@@ -2909,7 +3279,6 @@ function NewJobForm({ navigate, route }) {
                   <span className="l">YouTube URL</span>
                   <input className="input" value={sourceUrl} onChange={e=>setSourceUrl(e.target.value)} placeholder="https://youtu.be/…"/>
                 </label>
-                <Checkbox checked={detect} onChange={setDetect}>Auto-detect match start &amp; stop (trim to play)</Checkbox>
               </div>
             )}
             {source === "watch" && (
@@ -2926,25 +3295,100 @@ function NewJobForm({ navigate, route }) {
         </div>
 
         {/* Match & event linking */}
-        <div className="panel">
+        <div className="panel job-match-event-panel">
           <div className="hd">2 · Match &amp; event</div>
-          <div style={{ padding: 14, display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
-            <label className="field">
+          <div className="job-match-event-grid" style={{ padding: 14 }}>
+            <label className="field job-search-field">
               <span className="l">Event</span>
-              <select className="input" value={eventId} onChange={e=>setEventId(e.target.value)}>
-                <option value="">— no event selected —</option>
-                {EVENTS.map(e => <option key={e.id} value={e.id}>{e.code} — {e.name}</option>)}
-              </select>
+              <div className="job-search-select">
+                <Icon name="events" size={12}/>
+                <input
+                  className="input"
+                  value={eventQuery}
+                  onFocus={() => setEventSearchOpen(true)}
+                  onChange={e => {
+                    setEventQuery(e.target.value);
+                    setEventSearchOpen(true);
+                  }}
+                  onKeyDown={e => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      commitEventSearch();
+                    } else if (e.key === "Escape") {
+                      setEventSearchOpen(false);
+                      setEventQuery(formatEventSearchLabel(ev));
+                    }
+                  }}
+                  onBlur={() => {
+                    setEventSearchOpen(false);
+                    setEventQuery(formatEventSearchLabel(ev));
+                  }}
+                  placeholder="Event code or name"
+                  aria-label="Search events"
+                />
+                {eventSearchOpen && (
+                  <div className="job-search-menu">
+                    {eventOptions.length ? eventOptions.map(item => (
+                      <button
+                        key={item.id || "none"}
+                        type="button"
+                        onMouseDown={e => e.preventDefault()}
+                        onClick={() => commitEventSearch(item)}
+                      >
+                        <span>{formatEventSearchLabel(item)}</span>
+                        <span className="mono muted">{item.id || "none"}</span>
+                      </button>
+                    )) : <div className="job-search-empty">No events</div>}
+                  </div>
+                )}
+              </div>
               <span className="help">{ev ? `${ev.matches_played}/${ev.matches_total} matches played · ${ev.tracked} tracked` : "Queue without event metadata and pair it later"}</span>
             </label>
-            <label className="field">
+            <label className="field job-search-field">
               <span className="l">Match (optional)</span>
-              <select className="input" value={matchId} onChange={e=>setMatchId(e.target.value)} disabled={!eventId}>
-                <option value="">{eventId ? "— pair later from TBA schedule —" : "— select an event first —"}</option>
-                {eventMatches.map(m => (
-                  <option key={m.id} value={m.id}>{m.label} · R: {m.red.join(", ")} · B: {m.blue.join(", ")}</option>
-                ))}
-              </select>
+              <div className="job-search-select">
+                <Icon name="match" size={12}/>
+                <input
+                  className="input"
+                  value={matchQuery}
+                  disabled={!eventId}
+                  onFocus={() => { if (eventId) setMatchSearchOpen(true); }}
+                  onChange={e => {
+                    setMatchQuery(e.target.value);
+                    if (eventId) setMatchSearchOpen(true);
+                  }}
+                  onKeyDown={e => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      commitMatchSearch();
+                    } else if (e.key === "Escape") {
+                      setMatchSearchOpen(false);
+                      setMatchQuery(formatMatchSearchLabel(match));
+                    }
+                  }}
+                  onBlur={() => {
+                    setMatchSearchOpen(false);
+                    setMatchQuery(formatMatchSearchLabel(match));
+                  }}
+                  placeholder={eventId ? "q1, sf, f" : "Select an event first"}
+                  aria-label="Search matches"
+                />
+                {matchSearchOpen && eventId && (
+                  <div className="job-search-menu">
+                    {matchOptions.length ? matchOptions.map(item => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onMouseDown={e => e.preventDefault()}
+                        onClick={() => commitMatchSearch(item)}
+                      >
+                        <span>{formatMatchSearchLabel(item)}</span>
+                        <span className="mono muted">{item.id ? (item.key || item.id) : "later"}</span>
+                      </button>
+                    )) : <div className="job-search-empty">No matches</div>}
+                  </div>
+                )}
+              </div>
               <span className="help">Used to label teams in detections &amp; aggregate by team</span>
             </label>
           </div>
@@ -3560,12 +4004,13 @@ function useDetections(jobId) {
 
 function normalizeDetectionTimeline(data) {
   if (!data?.frames?.length) return data;
-  const hasMatchTime = data.frames.some(frame => Number.isFinite(Number(frame.match_ts)));
-  if (!hasMatchTime) return data;
+  const repairedFrames = repairTransientAllianceFlips(data.frames);
+  const hasMatchTime = repairedFrames.some(frame => Number.isFinite(Number(frame.match_ts)));
+  if (!hasMatchTime) return { ...data, frames: repairedFrames };
   return {
     ...data,
     timeline_basis: "match_ts",
-    frames: data.frames.map(frame => {
+    frames: repairedFrames.map(frame => {
       const matchTs = Number(frame.match_ts);
       if (!Number.isFinite(matchTs)) return frame;
       return {
@@ -3660,6 +4105,164 @@ function suppressOverlappingDetections(dets) {
   });
 }
 
+function allianceOfLabel(label) {
+  const value = String(label || "").toLowerCase();
+  if (value.includes("red")) return "red";
+  if (value.includes("blue")) return "blue";
+  return "";
+}
+
+function cloneDetectionFrames(frames) {
+  return (frames || []).map(frame => ({
+    ...frame,
+    detections: (frame.detections || []).map(det => ({
+      ...det,
+      bbox: Array.isArray(det.bbox) ? [...det.bbox] : det.bbox,
+      tracking_debug: det.tracking_debug ? { ...det.tracking_debug } : det.tracking_debug,
+    })),
+  }));
+}
+
+function linkTemporalDetectionTracks(frames, options = {}) {
+  const maxGapFrames = options.maxGapFrames ?? 6;
+  const tracks = [];
+
+  frames.forEach((frame, frameIndex) => {
+    const detections = frame.detections || [];
+    const candidates = [];
+
+    detections.forEach((det, detIndex) => {
+      const detCenterPoint = detCenter(det);
+      const detDiag = Math.hypot(
+        Math.max(0, det.bbox[2] - det.bbox[0]),
+        Math.max(0, det.bbox[3] - det.bbox[1]),
+      );
+      tracks.forEach((track, trackIndex) => {
+        const last = track.entries[track.entries.length - 1];
+        const gap = frameIndex - last.frameIndex;
+        if (gap < 1 || gap > maxGapFrames) return;
+        const lastCenter = detCenter(last.det);
+        const lastDiag = Math.hypot(
+          Math.max(0, last.det.bbox[2] - last.det.bbox[0]),
+          Math.max(0, last.det.bbox[3] - last.det.bbox[1]),
+        );
+        const centerDistance = Math.hypot(detCenterPoint.cx - lastCenter.cx, detCenterPoint.cy - lastCenter.cy);
+        const iou = bboxIou(det.bbox, last.det.bbox);
+        const distanceGate = Math.max(28, Math.max(detDiag, lastDiag) * 0.95 + gap * 10);
+        if (iou < 0.08 && centerDistance > distanceGate) return;
+        const score = iou * 5 - (centerDistance / Math.max(1, distanceGate)) - gap * 0.08;
+        if (score <= 0) return;
+        candidates.push({ trackIndex, detIndex, score });
+      });
+    });
+
+    candidates.sort((a, b) => b.score - a.score);
+    const usedTracks = new Set();
+    const usedDetections = new Set();
+
+    for (const candidate of candidates) {
+      if (usedTracks.has(candidate.trackIndex) || usedDetections.has(candidate.detIndex)) continue;
+      tracks[candidate.trackIndex].entries.push({
+        frameIndex,
+        detIndex: candidate.detIndex,
+        det: detections[candidate.detIndex],
+      });
+      usedTracks.add(candidate.trackIndex);
+      usedDetections.add(candidate.detIndex);
+    }
+
+    detections.forEach((det, detIndex) => {
+      if (usedDetections.has(detIndex)) return;
+      tracks.push({
+        entries: [{ frameIndex, detIndex, det }],
+      });
+    });
+  });
+
+  return tracks;
+}
+
+function repairTransientAllianceFlips(frames, options = {}) {
+  const repairedFrames = cloneDetectionFrames(frames);
+  if (!repairedFrames.length) return repairedFrames;
+
+  const maxFlipFrames = options.maxFlipFrames ?? 8;
+  const lowConfidenceThreshold = options.lowConfidenceThreshold ?? 0.72;
+  const confidenceMargin = options.confidenceMargin ?? 0.08;
+  const minStableFrames = options.minStableFrames ?? 3;
+  const tracks = linkTemporalDetectionTracks(repairedFrames, options.trackLinking);
+
+  const averageConfidence = (run) => run.entries.reduce((sum, entry) => sum + Number(entry.det?.confidence || 0), 0) / Math.max(1, run.entries.length);
+  const relabelRun = (run, label) => {
+    for (const entry of run.entries) {
+      entry.det.label = label;
+      entry.det._strategyRelabeled = true;
+      entry.det.tracking_debug = {
+        ...(entry.det.tracking_debug || {}),
+        reason: "transient_alliance_flip_repaired",
+        repaired_label: label,
+      };
+    }
+  };
+
+  for (const track of tracks) {
+    const runs = [];
+    for (const entry of track.entries) {
+      const label = allianceOfLabel(entry.det?.label);
+      if (!label) continue;
+      const previous = runs[runs.length - 1];
+      if (
+        previous
+        && previous.label === label
+        && entry.frameIndex - previous.entries[previous.entries.length - 1].frameIndex <= 2
+      ) {
+        previous.entries.push(entry);
+      } else {
+        runs.push({ label, entries: [entry] });
+      }
+    }
+
+    for (let index = 0; index < runs.length; index += 1) {
+      const run = runs[index];
+      if (run.entries.length > maxFlipFrames) continue;
+      const runMaxConfidence = Math.max(...run.entries.map(entry => Number(entry.det?.confidence || 0)));
+      if (runMaxConfidence > lowConfidenceThreshold) continue;
+
+      const previous = runs[index - 1] || null;
+      const next = runs[index + 1] || null;
+      const runAvgConfidence = averageConfidence(run);
+      let targetLabel = "";
+
+      if (
+        previous
+        && next
+        && previous.label === next.label
+        && previous.label !== run.label
+        && (previous.entries.length >= minStableFrames || next.entries.length >= minStableFrames)
+      ) {
+        targetLabel = previous.label;
+      } else {
+        const candidates = [previous, next]
+          .filter(Boolean)
+          .filter(candidate => candidate.label !== run.label && candidate.entries.length >= minStableFrames)
+          .map(candidate => ({
+            run: candidate,
+            avgConfidence: averageConfidence(candidate),
+          }))
+          .sort((a, b) => b.avgConfidence - a.avgConfidence || b.run.entries.length - a.run.entries.length);
+        const best = candidates[0];
+        if (best && best.avgConfidence >= runAvgConfidence + confidenceMargin) {
+          targetLabel = best.run.label;
+        }
+      }
+
+      if (targetLabel) relabelRun(run, targetLabel);
+    }
+  }
+
+  return repairedFrames;
+}
+
 function smoothStep(t) {
   return t * t * (3 - 2 * t);
 }
@@ -3723,6 +4326,7 @@ function normalizeProjectedFieldPoint(det, edgeMargin = 0.003) {
   const x = Number(det?.field_x);
   const y = Number(det?.field_y);
   if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  if (x < -edgeMargin || x > 1 + edgeMargin || y < -edgeMargin || y > 1 + edgeMargin) return null;
   const clampedX = Math.max(edgeMargin, Math.min(1 - edgeMargin, x));
   const clampedY = Math.max(edgeMargin, Math.min(1 - edgeMargin, y));
   return {
@@ -3741,13 +4345,18 @@ function isEdgeProjectedFieldPoint(det, edgeMargin = 0.003) {
 
 function rebuildProjectedFieldFrames(frames, calibration, vw = 1280, vh = 720) {
   const homography = calibration?.homography || calibration?.matrix || calibration;
-  if (!frames?.length || !homography) return frames || [];
-  return frames.map(frame => ({
+  const repairedFrames = repairTransientAllianceFlips(frames || []);
+  if (!repairedFrames.length || !homography) return repairedFrames;
+  return repairedFrames.map(frame => ({
     ...frame,
     detections: (frame.detections || []).map(det => {
       if (!det?.bbox || !isEdgeProjectedFieldPoint(det)) return det;
       const projected = projectBoxAnchorToField(det, homography, vw, vh);
-      if (!projected) return det;
+      if (!projected) {
+        const normalized = normalizeProjectedFieldPoint(det);
+        if (!normalized) return { ...det, field_x: null, field_y: null, _invalidFieldProjection: true };
+        return { ...det, ...normalized };
+      }
       return {
         ...det,
         field_x: projected.field_x,
@@ -3860,22 +4469,15 @@ function buildMotionTrackedFrames(frames, vw = 1280, vh = 720, ignoreZones = [],
   const maxFieldSpeedNormPerSecond = options.maxFieldSpeedNormPerSecond ?? 0.42;
   const fieldJumpSlack = options.fieldJumpSlack ?? 0.035;
 
-  const allianceOf = (label) => {
-    const value = String(label || "").toLowerCase();
-    if (value.includes("red")) return "red";
-    if (value.includes("blue")) return "blue";
-    return "";
-  };
-
   const validRobotIdForLabel = (id, label) => {
-    const alliance = allianceOf(label);
+    const alliance = allianceOfLabel(label);
     if (alliance === "red") return id >= 1 && id <= 3;
     if (alliance === "blue") return id >= 4 && id <= 6;
     return false;
   };
 
   const nextRobotIdForLabel = (label) => {
-    const alliance = allianceOf(label);
+    const alliance = allianceOfLabel(label);
     const ids = alliance === "blue" ? [4, 5, 6] : alliance === "red" ? [1, 2, 3] : [];
     return ids.find(id => !tracks.has(id)) || null;
   };
@@ -3906,7 +4508,7 @@ function buildMotionTrackedFrames(frames, vw = 1280, vh = 720, ignoreZones = [],
     if (det.field_x == null || det.field_y == null) return null;
     let best = null;
     for (const track of activeTracks) {
-      if (allianceOf(track.label) !== allianceOf(det.label)) continue;
+      if (allianceOfLabel(track.label) !== allianceOfLabel(det.label)) continue;
       if (track.field_x == null || track.field_y == null) continue;
       const dist = Math.hypot(Number(track.field_x) - Number(det.field_x), Number(track.field_y) - Number(det.field_y));
       if (!best || dist < best.dist) best = { track, dist };
@@ -3931,7 +4533,7 @@ function buildMotionTrackedFrames(frames, vw = 1280, vh = 720, ignoreZones = [],
       let best = null;
       let bestScore = -Infinity;
       for (const track of activeTracks) {
-        if (usedTrackIds.has(track.id) || allianceOf(track.label) !== allianceOf(det.label)) continue;
+        if (usedTrackIds.has(track.id) || allianceOfLabel(track.label) !== allianceOfLabel(det.label)) continue;
         if (persistedId && track.id !== persistedId) continue;
         const dt = Math.max(0, frameTime - track.lastFrameTime);
         const fieldDist = fieldMotionDistance(track, det, dt);
@@ -4029,6 +4631,7 @@ function buildMotionTrackedFrames(frames, vw = 1280, vh = 720, ignoreZones = [],
           _predicted: missingFor > 0,
           field_x: predictedFieldX,
           field_y: predictedFieldY,
+          tracking_debug: missingFor > 0 ? { reason: "coasted_motion_prediction" } : undefined,
         };
       }));
 
@@ -6609,6 +7212,7 @@ function normalizeBackendCalibration(cal) {
     homography: cal.homography,
     rms: cal.rms_error ?? cal.rms ?? null,
     created: cal.created_at || cal.created || "local",
+    updated: cal.updated_at || cal.updated || cal.created_at || cal.created || "local",
     snapshot: "backend",
     verified: !!cal.verified,
     used_by: cal.used_by || 0,
@@ -6633,6 +7237,8 @@ function CalibrationEditorView({ id, navigate }) {
   const [mode, setMode] = React.useState("pick"); // pick | preview
   const [cameraLabel, setCameraLabel] = React.useState(cal?.camera || "default");
   const [eventKey, setEventKey] = React.useState(cal?.event_id || EVENTS[0]?.id || "");
+  const [eventQuery, setEventQuery] = React.useState("");
+  const [eventSearchOpen, setEventSearchOpen] = React.useState(false);
   const [videoSrc, setVideoSrc] = React.useState("");
   const [videoPath, setVideoPath] = React.useState("");
   const [videoTime, setVideoTime] = React.useState(0);
@@ -6643,6 +7249,30 @@ function CalibrationEditorView({ id, navigate }) {
   const [deleting, setDeleting] = React.useState(false);
   const solve = React.useMemo(() => computeHomography(points), [points]);
   const rms = solve.rms;
+  const selectedEvent = getEvent(eventKey) || null;
+  const formatCalibrationEventSearchLabel = (event) => {
+    if (!event?.id) return "Unassigned event";
+    return formatEventSearchLabel(event);
+  };
+  const calibrationEventOptions = React.useMemo(() => {
+    const query = normalizeSearchToken(eventQuery);
+    const unassigned = { id: "", code: "", name: "Unassigned event" };
+    if (!query || eventQuery === formatCalibrationEventSearchLabel(selectedEvent)) return [unassigned, ...EVENTS.slice(0, 8)];
+    return [
+      ...[unassigned].filter(item => formatCalibrationEventSearchLabel(item).toLowerCase().includes(eventQuery.trim().toLowerCase())),
+      ...EVENTS
+        .filter(item => (
+          eventSearchTokens(item).some(token => token.includes(query))
+          || formatCalibrationEventSearchLabel(item).toLowerCase().includes(eventQuery.trim().toLowerCase())
+        ))
+        .slice(0, 8),
+    ];
+  }, [eventQuery, selectedEvent]);
+  const commitCalibrationEventSearch = (picked) => {
+    const next = picked || (eventQuery !== formatCalibrationEventSearchLabel(selectedEvent) ? calibrationEventOptions[0] : selectedEvent);
+    setEventKey(next?.id || "");
+    setEventSearchOpen(false);
+  };
 
   React.useEffect(() => {
     if (isNew) return;
@@ -6665,6 +7295,10 @@ function CalibrationEditorView({ id, navigate }) {
       .catch(() => {});
     return () => { cancelled = true; };
   }, [id, isNew]);
+
+  React.useEffect(() => {
+    setEventQuery(formatCalibrationEventSearchLabel(selectedEvent));
+  }, [selectedEvent?.id, eventKey]);
 
   function addOrUpdatePoint(nextPending = pending) {
     if (!nextPending.img || !nextPending.field) return;
@@ -6821,10 +7455,48 @@ function CalibrationEditorView({ id, navigate }) {
       </div>
 
       <div className="filterbar" style={{ borderTop: 0 }}>
-        <select className="input" value={eventKey} onChange={(e)=>setEventKey(e.target.value)} style={{ width: 220 }}>
-          <option value="">Unassigned event</option>
-          {EVENTS.map(ev => <option key={ev.id} value={ev.id}>{ev.code || ev.id} · {ev.name}</option>)}
-        </select>
+        <div className="job-search-select calibration-event-search">
+          <Icon name="events" size={12}/>
+          <input
+            className="input"
+            value={eventQuery}
+            onFocus={() => setEventSearchOpen(true)}
+            onChange={e => {
+              setEventQuery(e.target.value);
+              setEventSearchOpen(true);
+            }}
+            onKeyDown={e => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                commitCalibrationEventSearch();
+              } else if (e.key === "Escape") {
+                setEventSearchOpen(false);
+                setEventQuery(formatCalibrationEventSearchLabel(selectedEvent));
+              }
+            }}
+            onBlur={() => {
+              setEventSearchOpen(false);
+              setEventQuery(formatCalibrationEventSearchLabel(selectedEvent));
+            }}
+            placeholder="Event code or name"
+            aria-label="Search calibration event"
+          />
+          {eventSearchOpen && (
+            <div className="job-search-menu">
+              {calibrationEventOptions.length ? calibrationEventOptions.map(item => (
+                <button
+                  key={item.id || "none"}
+                  type="button"
+                  onMouseDown={e => e.preventDefault()}
+                  onClick={() => commitCalibrationEventSearch(item)}
+                >
+                  <span>{formatCalibrationEventSearchLabel(item)}</span>
+                  <span className="mono muted">{item.id || "none"}</span>
+                </button>
+              )) : <div className="job-search-empty">No events</div>}
+            </div>
+          )}
+        </div>
         <input className="input" value={cameraLabel} onChange={(e)=>setCameraLabel(e.target.value)} placeholder="Camera label" style={{ width: 240 }}/>
         <span className="grow"/>
         <span className="muted mono">pending: video {pending.img ? "set" : "empty"} · field {pending.field ? "set" : "empty"}</span>
@@ -7143,13 +7815,14 @@ function SettingsView() {
     pull_youtube_urls: true,
     pull_rankings_opr_dpr: false,
   });
+  const [tbaEventKeys, setTbaEventKeys] = React.useState("");
   const [inferenceDefaults, setInferenceDefaults] = React.useState({
     confidence: 0.5,
     iou_threshold: 0.55,
     max_width: 960,
     max_fps: 20,
     tracker: "frc-anchor-hybrid",
-    default_model_id: "roboflow-local",
+    default_model_id: LOCAL_RF_DETR_LARGE_ID,
   });
   const [modelInfo, setModelInfo] = React.useState({ model_path: "data/cache/models/model.onnx", model_exists: false });
   const [tbaState, setTbaState] = React.useState({
@@ -7173,6 +7846,7 @@ function SettingsView() {
       lastSync: data.tba?.last_sync || null,
     }));
     setTbaOptions((prev) => ({ ...prev, ...(data.tba?.options || {}) }));
+    setTbaEventKeys((data.tba?.configured_event_keys || []).join("\n"));
     setInferenceDefaults((prev) => ({ ...prev, ...(data.inference || data.inference_defaults || {}) }));
     setStorageRows(normalizeStorageRows(data.storage));
     setModelInfo((prev) => ({ ...prev, ...(data.model || {}) }));
@@ -7215,7 +7889,7 @@ function SettingsView() {
       return false;
     }
     const data = await res.json();
-    setTbaState((prev) => ({ ...prev, configured: !!data.tba?.tba_key_configured }));
+    setTbaState((prev) => ({ ...prev, configured: data.ok ? true : prev.configured, lastTest: data }));
     setTbaKey("");
     toast.success("TBA key saved locally");
     return true;
@@ -7247,16 +7921,28 @@ function SettingsView() {
     }
     setTbaState((prev) => ({ ...prev, syncing: true }));
     try {
+      const settingsRes = await fetch("/api/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tba: tbaOptions, tba_event_keys: tbaEventKeys }),
+      });
+      if (!settingsRes.ok) throw new Error(`settings ${settingsRes.status}`);
       const res = await fetch("/api/tba/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ year: new Date().getFullYear(), include_details: true, detail_limit: 20 }),
+        body: JSON.stringify({
+          year: new Date().getFullYear(),
+          include_details: true,
+          detail_limit: 20,
+          event_keys: tbaEventKeys,
+        }),
       });
       const data = await res.json();
       setTbaState((prev) => ({ ...prev, syncing: false, lastSync: data, configured: data.ok ? true : prev.configured }));
       if (data.ok) {
         const detailText = data.details_synced ? ` · ${data.matches || 0} matches · ${data.teams || 0} teams` : "";
-        toast.success("TBA sync complete", { description: `${data.events} events pulled for ${data.year}${detailText}` });
+        const missingText = data.missing_event_keys?.length ? ` · missing: ${data.missing_event_keys.join(", ")}` : "";
+        toast.success("TBA sync complete", { description: `${data.events} configured events pulled for ${data.year}${detailText}${missingText}` });
         requestBackendSnapshotRefresh();
       } else {
         toast.error("TBA sync failed", { description: data.message || "Check the auth key" });
@@ -7273,7 +7959,7 @@ function SettingsView() {
       const res = await fetch("/api/settings", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ tba: tbaOptions, inference: inferenceDefaults }),
+        body: JSON.stringify({ tba: tbaOptions, tba_event_keys: tbaEventKeys, inference: inferenceDefaults }),
       });
       if (!res.ok) throw new Error(`settings ${res.status}`);
       await reloadSettings();
@@ -7310,7 +7996,7 @@ function SettingsView() {
 
   const tbaConnected = tbaState.lastTest?.ok || tbaState.configured;
   const lastSyncText = tbaState.lastSync?.ok
-    ? `last sync ${new Date(tbaState.lastSync.synced_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} · ${tbaState.lastSync.events} events cached`
+    ? `last sync ${new Date(tbaState.lastSync.synced_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} · ${tbaState.lastSync.events} configured events cached`
     : tbaState.lastTest?.message || "No successful TBA sync yet";
 
   return (
@@ -7359,6 +8045,17 @@ function SettingsView() {
               <div className="row" style={{ gap: 14, marginTop: 4 }}>
                 <Checkbox checked={tbaOptions.auto_create_match_slots} onChange={(value)=>setTbaOptions(prev => ({ ...prev, auto_create_match_slots: value }))}>Auto-create match slots from schedule when an event is added</Checkbox>
               </div>
+              <label className="field">
+                <span className="l">Configured events</span>
+                <textarea
+                  className="input"
+                  value={tbaEventKeys}
+                  rows={4}
+                  placeholder="2026insmi&#10;2026mibatav&#10;2026week0"
+                  onChange={(event) => setTbaEventKeys(event.target.value)}
+                />
+                <span className="help">One TBA event key per line, or comma-separated. Resync pulls only these events from TBA.</span>
+              </label>
               <div className="row" style={{ gap: 14 }}>
                 <Checkbox checked={tbaOptions.pull_youtube_urls} onChange={(value)=>setTbaOptions(prev => ({ ...prev, pull_youtube_urls: value }))}>Pull YouTube URLs from <span className="mono">match.youtube_videos</span> for tracking</Checkbox>
               </div>
@@ -7379,7 +8076,7 @@ function SettingsView() {
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
                 <label className="field">
                   <span className="l">Default model</span>
-                  <select className="input" value={inferenceDefaults.default_model_id || "roboflow-local"} onChange={(e)=>setInferenceDefaults(prev => ({ ...prev, default_model_id: e.target.value }))}>
+                  <select className="input" value={inferenceDefaults.default_model_id || LOCAL_RF_DETR_LARGE_ID} onChange={(e)=>setInferenceDefaults(prev => ({ ...prev, default_model_id: e.target.value }))}>
                     {MODEL_OPTIONS.map((model) => <option key={model.id} value={model.id}>{model.id}</option>)}
                   </select>
                 </label>
@@ -7408,7 +8105,7 @@ function SettingsView() {
             <div style={{ padding: 14, display: "grid", gridTemplateColumns: "1fr 1fr", gap: 14 }}>
               <label className="field">
                 <span className="l">Default model</span>
-                <select className="input" value={inferenceDefaults.default_model_id || "roboflow-local"} onChange={(e)=>setInferenceDefaults(prev => ({ ...prev, default_model_id: e.target.value }))}>
+                <select className="input" value={inferenceDefaults.default_model_id || LOCAL_RF_DETR_LARGE_ID} onChange={(e)=>setInferenceDefaults(prev => ({ ...prev, default_model_id: e.target.value }))}>
                   {MODEL_OPTIONS.map((model) => <option key={model.id} value={model.id}>{model.label}</option>)}
                 </select>
               </label>
@@ -7692,13 +8389,20 @@ function AppShell() {
 }
 
 function applyBackendSnapshot(snapshot) {
-  const events = snapshot.events || [];
+  const configuredEventKeys = new Set(snapshot.configured_event_keys || []);
+  const shouldKeepEvent = (eventKey) => !configuredEventKeys.size || configuredEventKeys.has(eventKey);
+  const events = (snapshot.events || []).filter(event => shouldKeepEvent(event.event_key));
   const teams = snapshot.teams || [];
-  const matches = snapshot.matches || [];
+  const matches = (snapshot.matches || []).filter(match => shouldKeepEvent(match.event_key));
   const matchAlliances = snapshot.match_alliances || [];
   const jobs = snapshot.jobs || [];
   const calibrations = snapshot.calibrations || [];
   const watchBots = snapshot.watch_bots || [];
+  const completedJobMatchKeys = new Set(
+    jobs
+      .filter(job => normalizeJobStatus(job.status) === "complete" && job.match_key)
+      .map(job => job.match_key)
+  );
 
   const teamCountsByEvent = {};
   for (const team of teams) {
@@ -7707,10 +8411,13 @@ function applyBackendSnapshot(snapshot) {
   }
   const matchCountsByEvent = {};
   const playedCountsByEvent = {};
+  const trackedCountsByEvent = {};
   for (const match of matches) {
     matchCountsByEvent[match.event_key] = (matchCountsByEvent[match.event_key] || 0) + 1;
     if (match.status === "played") playedCountsByEvent[match.event_key] = (playedCountsByEvent[match.event_key] || 0) + 1;
+    if (completedJobMatchKeys.has(match.match_key)) trackedCountsByEvent[match.event_key] = (trackedCountsByEvent[match.event_key] || 0) + 1;
   }
+  const calibratedEvents = new Set(calibrations.map(calibration => calibration.event_key || calibration.event_id).filter(Boolean));
 
   EVENTS = events.map((event) => ({
     id: event.event_key,
@@ -7723,8 +8430,8 @@ function applyBackendSnapshot(snapshot) {
     teams: teamCountsByEvent[event.event_key] || 0,
     matches_total: matchCountsByEvent[event.event_key] || 0,
     matches_played: playedCountsByEvent[event.event_key] || 0,
-    tracked: 0,
-    calibrated: false,
+    tracked: trackedCountsByEvent[event.event_key] || 0,
+    calibrated: calibratedEvents.has(event.event_key),
     status: event.status || "unknown",
     official: !!event.official,
   }));
@@ -7764,6 +8471,16 @@ function applyBackendSnapshot(snapshot) {
     if (match.comp_level === "f") return `F ${match.match_number}`;
     return `${prefix} ${match.set_number}-${match.match_number}`;
   };
+  const videosForMatch = (match) => {
+    if (Array.isArray(match.youtube_videos)) return match.youtube_videos;
+    if (Array.isArray(match.videos)) return match.videos;
+    try {
+      const raw = match.raw_tba_json ? JSON.parse(match.raw_tba_json) : null;
+      return Array.isArray(raw?.videos) ? raw.videos : [];
+    } catch {
+      return [];
+    }
+  };
 
   MATCHES = matches
     .slice()
@@ -7796,15 +8513,30 @@ function applyBackendSnapshot(snapshot) {
       rScore: match.red_score,
       bScore: match.blue_score,
       played: match.status === "played",
-      tracked: false,
+      tracked: completedJobMatchKeys.has(match.match_key),
       calibrated: false,
       duration: 0,
       auto_end: 20,
       teleop_end: 133,
       end_end: 163,
       has_video: !!match.has_video,
+      youtubeVideos: videosForMatch(match).filter(video => video?.type === "youtube" && video?.key),
     };
   });
+
+  const teamMatchCounts = {};
+  const teamTrackedCounts = {};
+  for (const match of MATCHES) {
+    for (const team of [...match.red, ...match.blue]) {
+      teamMatchCounts[team] = (teamMatchCounts[team] || 0) + 1;
+      if (match.tracked) teamTrackedCounts[team] = (teamTrackedCounts[team] || 0) + 1;
+    }
+  }
+  TEAMS = TEAMS.map(team => ({
+    ...team,
+    tracked: teamTrackedCounts[team.num] || 0,
+    matches: teamMatchCounts[team.num] || 0,
+  }));
 
   JOBS = jobs.map((job) => {
     const id = job.job_id || job.request_id;
