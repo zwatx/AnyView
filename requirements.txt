@@ -9,3 +9,4 @@ onnxruntime>=1.15.1,<1.22
 inference==1.2.9
 rfdetr>=1.6,<1.7
 boxmot>=17.0,<19.0
+yt-dlp>=2025.3.31
