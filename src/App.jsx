@@ -1704,12 +1704,17 @@ function HomeView({ navigate, variant, onVariantChange }) {
 }
 
 function HomeSplit({ live, upcoming, recentJobs, recentMatches, navigate }) {
+  const topTeams = TEAMS.filter(team => Number(team.tracked || 0) > 0).slice(0, 6);
+  const showUpcoming = upcoming.length > 0;
+  const showJobs = recentJobs.length > 0;
+  const showRecentMatches = recentMatches.length > 0;
+  const showTopTeams = topTeams.length > 0;
+  const jobsWide = showJobs && (!showUpcoming || recentJobs.some(job => String(job.filename || "").length > 48));
   return (
-    <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.6fr) minmax(0, 1fr)", gap: 12 }}>
-      <div className="col" style={{ gap: 12 }}>
+    <div className="home-dashboard-grid">
         {/* Live event */}
         {live && (
-          <div className="panel">
+          <div className="panel home-panel-wide">
             <div className="hd">
               <Pill kind="err">live</Pill>
               <span style={{ fontWeight: 600 }}>{live.name}</span>
@@ -1750,7 +1755,8 @@ function HomeSplit({ live, upcoming, recentJobs, recentMatches, navigate }) {
         )}
 
         {/* Upcoming events */}
-        <div className="panel">
+        {showUpcoming && (
+        <div className={`panel ${upcoming.length > 2 ? "home-panel-wide" : ""}`}>
           <div className="hd">Upcoming events <span className="tail muted">next 30 days</span></div>
           <table className="tbl home-jobs-table">
             <thead><tr>
@@ -1772,10 +1778,10 @@ function HomeSplit({ live, upcoming, recentJobs, recentMatches, navigate }) {
             </tbody>
           </table>
         </div>
-      </div>
+        )}
 
-      <div className="col" style={{ gap: 12 }}>
-        <div className="panel">
+        {showJobs && (
+        <div className={`panel home-panel-jobs ${jobsWide ? "home-panel-wide" : ""}`}>
           <div className="hd">Active jobs
             <span className="tail">
               <button className="btn sm ghost" onClick={()=>navigate({view:"jobs"})}>All jobs <Icon name="chevr" size={10}/></button>
@@ -1787,11 +1793,11 @@ function HomeSplit({ live, upcoming, recentJobs, recentMatches, navigate }) {
               {recentJobs.map(j => (
                 <tr key={j.id} onClick={() => navigate({ view: "job", id: j.id })}>
                   <td>
-                    <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                    <div className="home-job-source">
                       <Icon name={j.source === "youtube" ? "link" : "upload"} size={12}/>
-                      <span className="truncate" style={{ flex: 1 }} title={j.filename}>{j.filename}</span>
+                      <span className="truncate" title={j.filename}>{j.filename}</span>
                     </div>
-                    <div className="muted mono" style={{ fontSize: 10.5, marginTop: 1 }}>{j.match.toUpperCase()} · {j.id}</div>
+                    <div className="muted mono home-job-meta">{j.match.toUpperCase()} · {j.id}</div>
                   </td>
                   <td><StatusPill status={j.status}/></td>
                   <td>
@@ -1805,7 +1811,9 @@ function HomeSplit({ live, upcoming, recentJobs, recentMatches, navigate }) {
             </tbody>
           </table>
         </div>
+        )}
 
+        {showRecentMatches && (
         <div className="panel">
           <div className="hd">Recently tracked
             <span className="tail muted">last 6 matches</span>
@@ -1826,13 +1834,15 @@ function HomeSplit({ live, upcoming, recentJobs, recentMatches, navigate }) {
             </tbody>
           </table>
         </div>
+        )}
 
+        {showTopTeams && (
         <div className="panel">
           <div className="hd">Top teams by data <span className="tail muted">tracked frames</span></div>
           <table className="tbl">
             <thead><tr><th style={{ width: 60 }}>#</th><th>Team</th><th style={{ width: 90 }}>Frames</th></tr></thead>
             <tbody>
-              {TEAMS.slice(0, 6).map(t => (
+              {topTeams.map(t => (
                 <tr key={t.num} onClick={() => navigate({ view: "team", id: t.num })}>
                   <td><span className="mono">{t.num}</span></td>
                   <td>{t.name}</td>
@@ -1842,7 +1852,7 @@ function HomeSplit({ live, upcoming, recentJobs, recentMatches, navigate }) {
             </tbody>
           </table>
         </div>
-      </div>
+        )}
     </div>
   );
 }
@@ -2357,7 +2367,7 @@ function MatchesView({ navigate }) {
 }
 
 // ─── Match detail ────────────────────────────────────────────
-function MatchDetailView({ id, navigate }) {
+function MatchDetailView({ id, navigate, route = {} }) {
   const m = getMatch(id);
   if (!m) return <Empty title="Match not found"/>;
   const ev = getEvent(m.event_id);
@@ -2366,6 +2376,7 @@ function MatchDetailView({ id, navigate }) {
   const videoSrc = sourceJob ? `/api/jobs/${encodeURIComponent(sourceJob.id)}/source-video` : null;
   const youtubeSrc = !videoSrc ? youtubeEmbedUrl(m.youtubeVideos?.[0]?.key) : "";
   const { data: detData, loading: detLoading } = useDetections(sourceJob?.id || null);
+  const { events: trackEvents, loading: trackEventsLoading } = useTrackEvents(sourceJob?.id || null);
   const videoRef = React.useRef(null);
   const [videoTime, setVideoTime] = React.useState(0);
   const [videoDuration, setVideoDuration] = React.useState(REBUILT_TIMING.total);
@@ -2373,6 +2384,9 @@ function MatchDetailView({ id, navigate }) {
   const [calibrationDetails, setCalibrationDetails] = React.useState(null);
   const [tracks, setTracks] = React.useState([]);
   const [startingTracking, setStartingTracking] = React.useState(false);
+  const [diagnosticsMode, setDiagnosticsMode] = React.useState(false);
+  const [selectedDiagnosticFrame, setSelectedDiagnosticFrame] = React.useState(null);
+  const showLocalCrumbs = route.localCrumbs === true;
   const robots = DETECTIONS[m.id] || [];
   const hasTopDown = hasTopDownForMatch(m);
   const vw = detData?.video_width || 1280;
@@ -2409,6 +2423,60 @@ function MatchDetailView({ id, navigate }) {
       return { ...robot, path };
     }).filter(robot => robot.path?.length);
   }, [trackedFrames, trackAssignments, robots]);
+  const diagnosticsFieldTime = React.useMemo(() => {
+    const frames = detData?.frames || [];
+    if (!frames.length) return videoTime;
+    let best = frames[0];
+    for (const frame of frames) {
+      const sourceTs = Number.isFinite(Number(frame.source_video_ts)) ? Number(frame.source_video_ts) : Number(frame.video_ts || 0);
+      if (sourceTs > videoTime) break;
+      best = frame;
+    }
+    return Number.isFinite(Number(best?.video_ts)) ? Number(best.video_ts) : videoTime;
+  }, [detData?.frames, videoTime]);
+  const diagnosticsRobots = React.useMemo(
+    () => buildTopDownRobotsFromFrames(trackedFrames, diagnosticsFieldTime, 3.5, 0, trackAssignments),
+    [trackedFrames, diagnosticsFieldTime, trackAssignments],
+  );
+  const diagnosticsGroups = React.useMemo(() => {
+    if (!trackEvents.length) return [];
+    const frameSourceTs = new Map((detData?.frames || []).map(frame => [
+      Number(frame.frame_index),
+      Number.isFinite(Number(frame.source_video_ts)) ? Number(frame.source_video_ts) : Number(frame.video_ts || 0),
+    ]));
+    const groups = new Map();
+    for (const event of trackEvents) {
+      const frameIndex = Number.isFinite(event.frame_index) ? event.frame_index : -1;
+      const sourceVideoTs = frameSourceTs.get(frameIndex) ?? event.video_ts ?? 0;
+      const entry = {
+        ...event,
+        sourceVideoTs,
+        summary: diagnosticEventSummary(event, trackAssignments),
+        teamNumber: event.short_track_id ? trackAssignments.get(String(event.short_track_id))?.teamNumber : null,
+        tone: diagnosticEventTone(event.event_type),
+        label: diagnosticEventLabel(event.event_type),
+      };
+      const key = `${frameIndex}`;
+      if (!groups.has(key)) {
+        groups.set(key, {
+          frameIndex,
+          sourceVideoTs,
+          events: [],
+        });
+      }
+      groups.get(key).events.push(entry);
+    }
+    return [...groups.values()]
+      .sort((a, b) => a.sourceVideoTs - b.sourceVideoTs || a.frameIndex - b.frameIndex)
+      .map(group => ({
+        ...group,
+        events: group.events.sort((a, b) => {
+          const aBlocked = String(a.event_type || "").includes("blocked") || String(a.event_type || "").includes("suppressed");
+          const bBlocked = String(b.event_type || "").includes("blocked") || String(b.event_type || "").includes("suppressed");
+          return Number(bBlocked) - Number(aBlocked);
+        }),
+      }));
+  }, [trackEvents, detData?.frames, trackAssignments]);
   const seekVideoTime = React.useCallback((nextTime) => {
     const value = typeof nextTime === "function" ? nextTime(videoRef.current?.currentTime ?? videoTime) : nextTime;
     const maxTime = Number.isFinite(videoDuration) && videoDuration > 0 ? videoDuration : REBUILT_TIMING.total;
@@ -2427,6 +2495,11 @@ function MatchDetailView({ id, navigate }) {
       return value;
     });
   }, []);
+  const jumpToDiagnosticFrame = React.useCallback((group) => {
+    setSelectedDiagnosticFrame(group.frameIndex);
+    setVideoPlaying(false);
+    seekVideoTime(group.sourceVideoTs ?? 0);
+  }, [seekVideoTime, setVideoPlaying]);
   const startTracking = async () => {
     if (startingTracking) return;
     setStartingTracking(true);
@@ -2512,11 +2585,13 @@ function MatchDetailView({ id, navigate }) {
     <>
       <div className="view-head">
         <div>
-          <CrumbBar crumbs={[
-            { label: "Events", onClick: ()=>navigate({view:"events"}) },
-            { label: ev?.code, onClick: ()=>navigate({view:"event", id: ev?.id}) },
-            { label: m.label },
-          ]}/>
+          {showLocalCrumbs && (
+            <CrumbBar crumbs={[
+              { label: "Events", onClick: ()=>navigate({view:"events"}) },
+              { label: ev?.code, onClick: ()=>navigate({view:"event", id: ev?.id}) },
+              { label: m.label },
+            ]}/>
+          )}
           <h1 style={{ marginTop: 4 }}>{m.label} · {ev?.name}</h1>
           <div className="lede">{m.time} · {m.duration}s · {m.tracked ? "tracked" : "not tracked"}</div>
         </div>
@@ -2637,8 +2712,13 @@ function MatchDetailView({ id, navigate }) {
 
           <div className="panel match-field-panel">
             <div className="hd">
-              Auto path preview
+              {diagnosticsMode ? "Tracker diagnostics" : "Auto path preview"}
               <span className="tail">
+                {!!diagnosticsGroups.length && (
+                  <button className="btn sm ghost" onClick={()=>setDiagnosticsMode(v => !v)}>
+                    {diagnosticsMode ? "Show auto" : "Diagnostics"}
+                  </button>
+                )}
                 <button className="btn sm ghost" onClick={()=>navigate({view:"tracking", id:m.id})}>
                   Expand <Icon name="open" size={10}/>
                 </button>
@@ -2646,8 +2726,10 @@ function MatchDetailView({ id, navigate }) {
             </div>
             <div className="match-field-stage">
               <FieldSchematic vertical>
-                {autoRobots.map((r, idx) => {
-                  const trail = (r.path || []).filter(point => (point.video_ts ?? 0) <= STRATEGY_AUTO_DURATION);
+                {(diagnosticsMode ? diagnosticsRobots : autoRobots).map((r, idx) => {
+                  const trail = diagnosticsMode
+                    ? (r.path || [])
+                    : (r.path || []).filter(point => (point.video_ts ?? 0) <= STRATEGY_AUTO_DURATION);
                   const start = trail[0] || r.path?.[0];
                   if (!start) return null;
                   return (
@@ -2665,8 +2747,81 @@ function MatchDetailView({ id, navigate }) {
                 })}
               </FieldSchematic>
             </div>
+            {diagnosticsMode && (
+              <div style={{ padding: "0 14px 14px", display: "flex", flexDirection: "column", gap: 8 }}>
+                <div className="row" style={{ justifyContent: "space-between", fontSize: 11, color: "var(--text-2)" }}>
+                  <span>Synced to player time</span>
+                  <span className="mono">{fmtTime(videoTime)}</span>
+                </div>
+                <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                  {selectedDiagnosticFrame != null && (
+                    <span className="chip">Frame {selectedDiagnosticFrame}</span>
+                  )}
+                  <span className="chip">{diagnosticsRobots.length} robots visible</span>
+                  <span className="chip">{diagnosticsGroups.length} debug frames</span>
+                </div>
+              </div>
+            )}
           </div>
         </div>
+
+        {!!diagnosticsGroups.length && (
+          <div className="panel" style={{ marginTop: 14 }}>
+            <div className="hd">
+              Tracker debug timeline
+              <span className="tail mono muted">{trackEventsLoading ? "loading..." : `${diagnosticsGroups.length} frames`}</span>
+            </div>
+            <div style={{ padding: 12, display: "grid", gap: 8, maxHeight: 380, overflow: "auto" }}>
+              {diagnosticsGroups.map(group => {
+                const active = selectedDiagnosticFrame === group.frameIndex;
+                return (
+                  <button
+                    key={`${group.frameIndex}-${group.sourceVideoTs}`}
+                    className="btn ghost"
+                    onClick={()=>jumpToDiagnosticFrame(group)}
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "94px 1fr",
+                      gap: 12,
+                      alignItems: "start",
+                      textAlign: "left",
+                      border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
+                      background: active ? "var(--accent-bg)" : "var(--panel)",
+                      padding: 10,
+                      height: "auto",
+                      justifyContent: "stretch",
+                    }}
+                  >
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                      <span className="mono" style={{ fontWeight: 700 }}>{fmtTime(group.sourceVideoTs)}</span>
+                      <span className="muted mono" style={{ fontSize: 11 }}>frame {group.frameIndex}</span>
+                    </div>
+                    <div style={{ display: "grid", gap: 6 }}>
+                      {group.events.map((event, eventIndex) => (
+                        <div key={`${group.frameIndex}-${eventIndex}`} style={{ display: "flex", gap: 8, alignItems: "flex-start", flexWrap: "wrap" }}>
+                          <span style={{
+                            fontSize: 11,
+                            fontWeight: 700,
+                            padding: "3px 7px",
+                            borderRadius: 999,
+                            background: event.tone.bg,
+                            color: event.tone.fg,
+                            whiteSpace: "nowrap",
+                          }}>
+                            {event.label}
+                          </span>
+                          {event.teamNumber && <span className="chip">#{event.teamNumber}</span>}
+                          {event.short_track_id && !event.teamNumber && <span className="chip">track {event.short_track_id}</span>}
+                          <span style={{ fontSize: 12, color: "var(--text-2)" }}>{event.summary || "Tracker decision recorded"}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
     </>
   );
@@ -3696,22 +3851,22 @@ function JobDetailView({ id, navigate }) {
 
   return (
     <>
-      <div className="view-head">
-        <div>
+      <div className="view-head job-detail-head">
+        <div className="job-detail-title">
           <CrumbBar crumbs={[
             { label: "Jobs", onClick: ()=>navigate({view:"jobs"}) },
             { label: j.id },
           ]}/>
-          <h1 style={{ marginTop: 4, display: "flex", gap: 12, alignItems: "baseline" }}>
+          <h1 className="job-detail-title-line">
             <span className="mono">{j.id}</span>
-            <span style={{ fontSize: 14, color: "var(--text-2)", fontWeight: 400 }}>{j.filename}</span>
+            <span className="job-detail-filename" title={j.filename}>{j.filename}</span>
           </h1>
           <div className="lede row" style={{ gap: 8 }}>
             <StatusPill status={j.status}/>
             <span className="muted">Started {j.started ?? "—"} · {j.model}</span>
           </div>
         </div>
-        <div className="tail">
+        <div className="tail job-detail-actions">
           {j.status === "processing" && <button className="btn"><Icon name="pause_sm" size={12}/> Pause</button>}
           {j.status === "queued"     && <button className="btn" disabled={!!actionBusy} onClick={() => runJobAction("cancel")}><Icon name="x" size={12}/> {actionBusy === "cancel" ? "Canceling..." : "Cancel"}</button>}
           {j.status === "queued"     && <button className="btn primary" disabled={!!actionBusy} onClick={() => runJobAction("retry")}><Icon name="reload" size={12}/> {actionBusy === "retry" ? "Starting..." : "Run now"}</button>}
@@ -3736,9 +3891,9 @@ function JobDetailView({ id, navigate }) {
       </div>
 
       <div className="view-body" style={{ padding: 12 }}>
-        <div style={{ display: "grid", gridTemplateColumns: "1.4fr 1fr", gap: 12 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "1.4fr 1fr", gap: 12, alignItems: "start" }}>
           {/* Left: live preview */}
-          <div className="panel" style={{ display: "flex", flexDirection: "column" }}>
+          <div className="panel" style={{ display: "flex", flexDirection: "column", alignSelf: "start" }}>
             <div className="hd">
               Live preview frame {Math.round(j.duration_done * j.fps).toLocaleString()}
               <span className="tail">
@@ -4025,6 +4180,80 @@ function normalizeDetectionTimeline(data) {
       };
     }),
   };
+}
+
+function normalizeTrackEvents(data) {
+  return (data?.events || []).map(event => ({
+    ...event,
+    frame_index: Number.isFinite(Number(event.frame_index)) ? Number(event.frame_index) : null,
+    video_ts: Number.isFinite(Number(event.video_ts)) ? Number(event.video_ts) : null,
+    short_track_id: event.short_track_id == null ? null : String(event.short_track_id),
+    details: event.details && typeof event.details === "object" ? event.details : {},
+  }));
+}
+
+function useTrackEvents(jobId) {
+  const [events, setEvents] = React.useState([]);
+  const [loading, setLoading] = React.useState(false);
+  React.useEffect(() => {
+    if (!jobId) {
+      setEvents([]);
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    fetch(`/api/jobs/${encodeURIComponent(jobId)}/track-events`)
+      .then(r => r.ok ? r.json() : Promise.reject(r.status))
+      .then(d => { if (!cancelled) setEvents(normalizeTrackEvents(d)); })
+      .catch(() => { if (!cancelled) setEvents([]); })
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
+  }, [jobId]);
+  return { events, loading };
+}
+
+function diagnosticEventTone(eventType) {
+  if (String(eventType || "").includes("reacquired")) return { bg: "var(--ok-bg)", fg: "var(--ok)" };
+  if (String(eventType || "").includes("suppressed") || String(eventType || "").includes("blocked")) return { bg: "var(--warn-bg)", fg: "var(--warn)" };
+  if (eventType === "repaired_transient_field_jumps") return { bg: "var(--accent-bg)", fg: "var(--accent)" };
+  return { bg: "var(--panel-2)", fg: "var(--text-2)" };
+}
+
+function diagnosticEventLabel(eventType) {
+  const labels = {
+    blocked_long_jump: "Reacquire blocked",
+    blocked_lost_anchor_assignment: "Anchor assignment blocked",
+    blocked_overlap_swap: "Overlap swap blocked",
+    suppressed_cross_alliance_overlap: "Cross-alliance duplicate",
+    suppressed_cross_alliance_field_conflict: "Cross-alliance field conflict",
+    suppressed_same_alliance_output_conflict: "Same-alliance conflict",
+    reacquired_near_anchor: "Reacquired",
+    repaired_transient_field_jumps: "Field jump repaired",
+    tentative_unassigned: "Unassigned detection",
+    lost: "Track lost",
+    lost_anchor: "Anchor reserved",
+    retired: "Track retired",
+  };
+  return labels[eventType] || String(eventType || "tracking_event").replaceAll("_", " ");
+}
+
+function diagnosticEventSummary(event, trackAssignments) {
+  const details = event.details || {};
+  const bits = [];
+  if (details.reason) bits.push(String(details.reason).replaceAll("_", " "));
+  if (Number.isFinite(Number(details.field_distance))) bits.push(`field ${Number(details.field_distance).toFixed(3)}`);
+  if (Number.isFinite(Number(details.overlap_iou))) bits.push(`IoU ${Number(details.overlap_iou).toFixed(2)}`);
+  if (Number.isFinite(Number(details.overlap_containment))) bits.push(`contain ${Number(details.overlap_containment).toFixed(2)}`);
+  if (details.protected_source) bits.push(`kept ${String(details.protected_source).replaceAll("_", " ")}`);
+  if (Array.isArray(details.repaired_points) && details.repaired_points.length) bits.push(`${details.repaired_points.length} pts`);
+  if (Array.isArray(details.reserved_track_ids) && details.reserved_track_ids.length) {
+    const labels = details.reserved_track_ids.map(trackId => {
+      const assigned = trackAssignments?.get(String(trackId));
+      return assigned?.teamNumber ? String(assigned.teamNumber) : `#${trackId}`;
+    });
+    bits.push(`reserved ${labels.join(", ")}`);
+  }
+  return bits.join(" · ");
 }
 
 function findFrameAtTime(frames, videoTs) {
@@ -7809,6 +8038,8 @@ Object.assign(window, { CalibrationsView, CalibrationEditorView });
 function SettingsView() {
   const [tbaKey, setTbaKey] = React.useState("");
   const [storageRows, setStorageRows] = React.useState([]);
+  const [loadingStorage, setLoadingStorage] = React.useState(true);
+  const [storageBusy, setStorageBusy] = React.useState(null);
   const [savingSettings, setSavingSettings] = React.useState(false);
   const [tbaOptions, setTbaOptions] = React.useState({
     auto_create_match_slots: true,
@@ -7849,6 +8080,7 @@ function SettingsView() {
     setTbaEventKeys((data.tba?.configured_event_keys || []).join("\n"));
     setInferenceDefaults((prev) => ({ ...prev, ...(data.inference || data.inference_defaults || {}) }));
     setStorageRows(normalizeStorageRows(data.storage));
+    setLoadingStorage(false);
     setModelInfo((prev) => ({ ...prev, ...(data.model || {}) }));
   };
 
@@ -7866,7 +8098,10 @@ function SettingsView() {
       .then((data) => {
         if (cancelled) return;
       })
-      .catch((error) => toast.error("Could not load settings", { description: String(error.message || error) }));
+      .catch((error) => {
+        setLoadingStorage(false);
+        toast.error("Could not load settings", { description: String(error.message || error) });
+      });
     return () => {
       cancelled = true;
     };
@@ -7972,14 +8207,18 @@ function SettingsView() {
   };
 
   const storageAction = async (row) => {
+    if (storageBusy) return;
+    const action = row.mode === "open" ? "open" : "clean";
+    setStorageBusy(`${row.key}:${action}`);
     try {
-      const action = row.mode === "open" ? "open" : "clean";
       const res = await fetch(`/api/storage/${row.key}/${action}`, { method: "POST" });
       if (!res.ok) throw new Error(`${action} ${res.status}`);
       await reloadSettings();
       toast.success(row.mode === "open" ? "Opened folder" : "Storage cleaned", { description: row.label });
     } catch (error) {
       toast.error("Storage action failed", { description: String(error.message || error) });
+    } finally {
+      setStorageBusy(null);
     }
   };
 
@@ -7998,6 +8237,34 @@ function SettingsView() {
   const lastSyncText = tbaState.lastSync?.ok
     ? `last sync ${new Date(tbaState.lastSync.synced_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} · ${tbaState.lastSync.events} configured events cached`
     : tbaState.lastTest?.message || "No successful TBA sync yet";
+  const roboflowModel = `${modelInfo.roboflow_workspace || "zawatx"}/${modelInfo.roboflow_model_id || "vigil-dataset-26s5n/7"}`;
+  const modelRuntimeRows = MODEL_OPTIONS.map((model) => {
+    if (model.id === "roboflow-local") {
+      return { ...model, status: "available", kind: "ok", detail: roboflowModel };
+    }
+    if (model.id === LOCAL_RF_DETR_SMALL_ID) {
+      return {
+        ...model,
+        status: modelInfo.rfdetr_small_exists ? "available" : "missing",
+        kind: modelInfo.rfdetr_small_exists ? "ok" : "warn",
+        detail: modelInfo.rfdetr_small_path || "not configured",
+      };
+    }
+    if (model.id === LOCAL_RF_DETR_LARGE_ID) {
+      return {
+        ...model,
+        status: modelInfo.rfdetr_large_exists ? "available" : "missing",
+        kind: modelInfo.rfdetr_large_exists ? "ok" : "warn",
+        detail: modelInfo.rfdetr_large_path || "not configured",
+      };
+    }
+    return {
+      ...model,
+      status: modelInfo.model_exists ? "available" : "missing",
+      kind: modelInfo.model_exists ? "ok" : "warn",
+      detail: modelInfo.model_path || "not configured",
+    };
+  });
 
   return (
     <>
@@ -8071,13 +8338,13 @@ function SettingsView() {
             <div style={{ padding: 14, display: "grid", gap: 12 }}>
               <label className="field">
                 <span className="l">Roboflow model</span>
-                <input className="input" value={`${modelInfo.roboflow_workspace || "zawatx"}/${modelInfo.roboflow_model_id || "vigil-dataset-26s5n/7"}`} readOnly/>
+                <input className="input" value={roboflowModel} readOnly/>
               </label>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
                 <label className="field">
                   <span className="l">Default model</span>
                   <select className="input" value={inferenceDefaults.default_model_id || LOCAL_RF_DETR_LARGE_ID} onChange={(e)=>setInferenceDefaults(prev => ({ ...prev, default_model_id: e.target.value }))}>
-                    {MODEL_OPTIONS.map((model) => <option key={model.id} value={model.id}>{model.id}</option>)}
+                    {MODEL_OPTIONS.map((model) => <option key={model.id} value={model.id}>{model.label}</option>)}
                   </select>
                 </label>
                 <label className="field">
@@ -8088,13 +8355,16 @@ function SettingsView() {
                   </select>
                 </label>
               </div>
-              <div className="row" style={{ gap: 14 }}>
-                <Pill kind="ok">local video pipeline</Pill>
-                <span className="muted mono">{modelInfo.roboflow_workspace || "zawatx"}/{modelInfo.roboflow_model_id || "vigil-dataset-26s5n/7"}</span>
-                <Pill kind={modelInfo.rfdetr_small_exists ? "ok" : "warn"}>RF-DETR small .pth</Pill>
-                <span className="muted mono">{modelInfo.rfdetr_small_path || "not configured"}</span>
-                <Pill kind={modelInfo.rfdetr_large_exists ? "ok" : "warn"}>RF-DETR large .pth</Pill>
-                <span className="muted mono">{modelInfo.rfdetr_large_path || "not configured"}</span>
+              <div className="settings-model-runtimes">
+                {modelRuntimeRows.map((model) => (
+                  <div className="settings-model-runtime" key={model.id}>
+                    <Pill kind={model.kind}>{model.status}</Pill>
+                    <div className="settings-model-runtime-main">
+                      <span title={model.label}>{model.label}</span>
+                      <span className="muted mono truncate" title={model.detail}>{model.detail}</span>
+                    </div>
+                  </div>
+                ))}
               </div>
             </div>
           </div>
@@ -8150,14 +8420,32 @@ function SettingsView() {
             <table className="tbl">
               <thead><tr><th>Path</th><th style={{ width: 100 }}>Size</th><th style={{ width: 120 }}>Files</th><th style={{ width: 130 }}>Action</th></tr></thead>
               <tbody>
-                {storageRows.map(row => (
-                  <tr key={row.key}>
-                    <td><span className="mono">{row.label}</span></td>
-                    <td className="mono">{formatBytes(row.bytes)}</td>
-                    <td className="mono">{row.files}</td>
-                    <td><button className="btn sm" onClick={() => storageAction(row)}>{row.mode !== "open" && <Icon name="trash" size={11}/>} {row.mode === "clear" ? "Clear" : row.mode === "clean" ? "Clean" : "Open"}</button></td>
-                  </tr>
-                ))}
+                {loadingStorage ? (
+                  <tr><td colSpan={4} className="muted">Scanning storage...</td></tr>
+                ) : storageRows.length ? storageRows.map(row => {
+                  const action = row.mode === "open" ? "open" : "clean";
+                  const busy = storageBusy === `${row.key}:${action}`;
+                  return (
+                    <tr key={row.key}>
+                      <td>
+                        <span className="mono" title={row.path || row.label}>{row.label}</span>
+                        {!row.exists && <span className="muted" style={{ marginLeft: 8 }}>will be created</span>}
+                      </td>
+                      <td className="mono">{formatBytes(row.bytes)}</td>
+                      <td className="mono" title={`${row.files || 0} files, ${row.directories || 0} folders`}>
+                        {row.files || 0}
+                      </td>
+                      <td>
+                        <button className="btn sm" disabled={!!storageBusy} onClick={() => storageAction(row)}>
+                          {busy ? <Icon name="spinner" size={11}/> : row.mode !== "open" && <Icon name="trash" size={11}/>}
+                          {busy ? (action === "open" ? "Opening" : "Cleaning") : row.mode === "clear" ? "Clear" : row.mode === "clean" ? "Clean" : "Open"}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                }) : (
+                  <tr><td colSpan={4} className="muted">No storage targets configured.</td></tr>
+                )}
               </tbody>
             </table>
           </div>
@@ -8219,7 +8507,11 @@ function routeFromLocation(location) {
   const [section, id, child] = parts;
   if (!section) return { view: "home" };
   if (section === "events") return id ? { view: "event", id } : { view: "events" };
-  if (section === "matches") return id ? { view: "match", id } : { view: "matches" };
+  if (section === "matches") {
+    return id
+      ? { view: "match", id, localCrumbs: q.get("localCrumbs") === "1" }
+      : { view: "matches" };
+  }
   if (section === "teams") return id ? { view: "team", id: Number(id) || id } : { view: "teams" };
   if (section === "jobs") {
     if (id === "new") return { view: "jobs", new: true, event: q.get("event") || "", match: q.get("match") || "" };
@@ -8264,7 +8556,7 @@ function urlForRoute(route) {
     case "events": return "/events";
     case "event": return `/events/${enc(route.id)}`;
     case "matches": return "/matches";
-    case "match": return `/matches/${enc(route.id)}`;
+    case "match": return appendQuery(`/matches/${enc(route.id)}`, { localCrumbs: route.localCrumbs ? "1" : undefined });
     case "teams": return "/teams";
     case "team": return `/teams/${enc(route.id)}`;
     case "jobs":
@@ -8348,7 +8640,7 @@ function AppShell() {
 
   return (
     <div className="shell">
-      <Sidebar route={route} navigate={navigate} dataVersion={backendData.version || 0}/>
+      <Sidebar route={route} navigate={navigate} dataVersion={backendData.version || 0} backendData={backendData} syncStatus={syncStatus}/>
       <div className="work">
         <Topbar route={route} navigate={navigate} onOpenCmd={() => setCmdOpen(true)} onRefresh={requestBackendSnapshotRefresh} refreshing={backendData.refreshing}/>
         <SyncFreshnessBanner status={syncStatus}/>
@@ -8799,7 +9091,7 @@ function renderView(route, navigate, homeVariant, setHomeVariant, dataVersion = 
     case "events":       return <EventsView navigate={navigate} dataVersion={dataVersion}/>;
     case "event":        return <EventDetailView id={route.id} navigate={navigate} dataVersion={dataVersion}/>;
     case "matches":      return <MatchesView navigate={navigate} dataVersion={dataVersion}/>;
-    case "match":        return <MatchDetailView id={route.id} navigate={navigate} dataVersion={dataVersion}/>;
+    case "match":        return <MatchDetailView id={route.id} route={route} navigate={navigate} dataVersion={dataVersion}/>;
     case "teams":        return <TeamsView navigate={navigate} dataVersion={dataVersion}/>;
     case "team":         return <TeamDetailView id={route.id} navigate={navigate} dataVersion={dataVersion}/>;
     case "jobs":         return <JobsView navigate={navigate} route={route} dataVersion={dataVersion}/>;
@@ -8816,9 +9108,32 @@ function renderView(route, navigate, homeVariant, setHomeVariant, dataVersion = 
 }
 
 // ─── Sidebar ─────────────────────────────────────────────────
-function Sidebar({ route, navigate }) {
+function Sidebar({ route, navigate, backendData, syncStatus }) {
   const liveEvent = EVENTS.find(e => e.status === "live");
   const activeJobs = JOBS.filter(isActiveJob).length;
+  const backendReachable = !!backendData?.loaded && !backendData?.error;
+  const backendLabel = backendData?.refreshing
+    ? "backend refreshing"
+    : backendReachable
+      ? "backend connected"
+      : backendData?.loading
+        ? "backend checking"
+        : "backend offline";
+  const backendTitle = backendReachable
+    ? `Loaded snapshot${backendData.lastLoadedAt ? ` at ${backendData.lastLoadedAt}` : ""}`
+    : backendData?.error || "Backend snapshot has not loaded yet";
+  const cacheLabel = backendReachable
+    ? `${backendData.counts?.events || 0} events cached`
+    : "cache unavailable";
+  const syncReachable = syncStatus?.reachable === true;
+  const syncLabel = syncStatus?.loading
+    ? "sync checking"
+    : syncReachable
+      ? syncStatus.stale
+        ? "sync stale"
+        : "sync current"
+      : "sync offline";
+  const syncTitle = syncStatus?.last_error || syncStatus?.stale_reason || "Sync status is current";
   const nav = [
     { id: "home",         icon: "home",      label: "Home",         match: r => r.view === "home" },
     { id: "events",       icon: "events",    label: "Events",       count: EVENTS.length, match: r => r.view === "events" || r.view === "event" },
@@ -8894,9 +9209,13 @@ function Sidebar({ route, navigate }) {
       </div>
 
       <div className="rail-foot">
-        <div className="pill"><span className="pdot"/> backend on :8000</div>
-        <div className="pill mono">SQLite local cache</div>
-        <div className="pill mono">Sync status in header</div>
+        <div className={`pill ${backendReachable ? "ok" : backendData?.loading || backendData?.refreshing ? "" : "err"}`} title={backendTitle}>
+          <span className="pdot"/> {backendLabel}
+        </div>
+        <div className="pill mono" title="Counts come from the latest backend snapshot">{cacheLabel}</div>
+        <div className={`pill mono ${syncReachable ? (syncStatus?.stale ? "warn" : "ok") : syncStatus?.loading ? "" : "err"}`} title={syncTitle}>
+          {syncLabel}
+        </div>
       </div>
     </aside>
   );
