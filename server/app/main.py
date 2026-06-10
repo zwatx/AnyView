@@ -140,6 +140,33 @@ def _storage_targets() -> dict[str, dict[str, object]]:
     }
 
 
+def _storage_stats(key: str, target: dict[str, object]) -> dict[str, object]:
+    path = Path(target["path"])
+    exists = path.exists()
+    bytes_total = 0
+    file_count = 0
+    dir_count = 0
+    if exists:
+        for item in path.rglob("*"):
+            try:
+                if item.is_file():
+                    file_count += 1
+                    bytes_total += item.stat().st_size
+                elif item.is_dir():
+                    dir_count += 1
+            except OSError:
+                continue
+    return {
+        **target,
+        "key": key,
+        "path": str(path),
+        "exists": exists,
+        "bytes": bytes_total,
+        "files": file_count,
+        "directories": dir_count,
+    }
+
+
 def _build_offline_snapshot() -> dict[str, object]:
     configured_event_keys = normalize_event_keys(get_tba_settings().get("configured_event_keys"), date.today().year)
     event_filter = ""
@@ -281,11 +308,7 @@ def get_settings() -> dict[str, object]:
     tba = get_tba_settings()
     tba["tba_key_configured"] = bool(tba.get("auth_key"))
     inf = _setting("inference.defaults", _default_inference_settings())
-    storage = {}
-    for key, target in _storage_targets().items():
-        path = target["path"]
-        exists = path.exists() if isinstance(path, Path) else Path(path).exists()
-        storage[key] = {**target, "path": str(target["path"]), "exists": exists}
+    storage = {key: _storage_stats(key, target) for key, target in _storage_targets().items()}
     model = {
         "model_path": str(settings.model_path),
         "model_exists": settings.model_path.exists(),
@@ -332,7 +355,7 @@ def open_storage(storage_key: str) -> dict[str, object]:
     path = Path(targets[storage_key]["path"])
     path.mkdir(parents=True, exist_ok=True)
     subprocess.Popen(["open", str(path)])
-    return {"ok": True}
+    return {"ok": True, "storage": _storage_stats(storage_key, targets[storage_key])}
 
 
 @app.post("/api/storage/{storage_key}/clean")
@@ -344,7 +367,7 @@ def clean_storage(storage_key: str) -> dict[str, object]:
     if path.exists():
         shutil.rmtree(path)
     path.mkdir(parents=True, exist_ok=True)
-    return {"ok": True, "path": str(path)}
+    return {"ok": True, "storage": _storage_stats(storage_key, targets[storage_key])}
 
 
 # ─── TBA ──────────────────────────────────────────────────────
@@ -888,6 +911,35 @@ def get_job_tracks(job_id: str) -> dict[str, object]:
         raise HTTPException(status_code=404, detail="job not found")
     track_rows = rows("SELECT * FROM tracks WHERE job_id = ? ORDER BY track_id", (job_id,))
     return {"ok": True, "tracks": [dict(r) for r in track_rows]}
+
+
+@app.get("/api/jobs/{job_id}/track-events")
+def get_job_track_events(job_id: str) -> dict[str, object]:
+    job = one("SELECT * FROM inference_jobs WHERE job_id = ?", (job_id,))
+    if not job:
+        raise HTTPException(status_code=404, detail="job not found")
+    event_rows = rows(
+        """
+        SELECT e.*, t.team_key, t.alliance, t.station
+        FROM track_events e
+        LEFT JOIN tracks t ON t.track_id = e.track_id
+        WHERE e.track_id = ? OR e.track_id LIKE ?
+        ORDER BY COALESCE(e.frame_index, 0), e.id
+        """,
+        (job_id, f"{job_id}_%"),
+    )
+    events: list[dict[str, object]] = []
+    for row in event_rows:
+        event = dict(row)
+        details = loads(event.get("details_json"), {}) if event.get("details_json") else {}
+        full_track_id = event.get("track_id")
+        short_track_id = None
+        if isinstance(full_track_id, str) and full_track_id.startswith(f"{job_id}_"):
+            short_track_id = full_track_id.removeprefix(f"{job_id}_")
+        event["details"] = details if isinstance(details, dict) else {}
+        event["short_track_id"] = short_track_id
+        events.append(event)
+    return {"ok": True, "events": events}
 
 
 @app.post("/api/jobs/{job_id}/tracks/{track_id}/ignore")

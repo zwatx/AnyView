@@ -182,6 +182,8 @@ body {
   font-size: 11px; color: var(--text-3);
 }
 .rail-foot .pill .pdot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 3px var(--ok-bg); }
+.rail-foot .pill.warn .pdot { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-bg); }
+.rail-foot .pill.err .pdot { background: var(--err); box-shadow: 0 0 0 3px var(--err-bg); }
 
 /* ─── Workspace ──────────────────────────────────────────── */
 .work {
@@ -381,8 +383,99 @@ body {
 }
 .view-head .lede { color: var(--text-3); font-size: 12.5px; margin-top: 2px; }
 .view-head .tail { margin-left: auto; display: flex; gap: 6px; align-items: center; }
+.job-detail-head {
+  align-items: flex-start;
+}
+.job-detail-title {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.job-detail-title-line {
+  display: flex;
+  gap: 12px;
+  align-items: baseline;
+  min-width: 0;
+  margin-top: 4px !important;
+}
+.job-detail-title-line > .mono {
+  flex: 0 0 auto;
+}
+.job-detail-filename {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+  font-size: 14px;
+  font-weight: 400;
+}
+.job-detail-actions {
+  flex: 0 0 auto;
+  align-self: center;
+  flex-wrap: nowrap;
+}
+.job-detail-actions .btn {
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
 
 .view-body { flex: 1; min-height: 0; overflow: auto; padding: 0; }
+
+/* ─── Home dashboard ─────────────────────────────────────── */
+.home-dashboard-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  grid-auto-flow: dense;
+  align-items: start;
+  gap: 12px;
+}
+.home-dashboard-grid > .panel {
+  min-width: 0;
+}
+.home-panel-wide {
+  grid-column: span 2;
+}
+.home-panel-jobs .tbl {
+  table-layout: fixed;
+}
+.home-panel-jobs th:nth-child(2) {
+  width: 110px;
+}
+.home-panel-jobs th:nth-child(3) {
+  width: 110px;
+}
+.home-job-source {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+}
+.home-job-source .ico {
+  flex: 0 0 auto;
+}
+.home-job-source .truncate,
+.home-job-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.home-job-source .truncate {
+  flex: 1 1 auto;
+}
+.home-job-meta {
+  display: block;
+  font-size: 10.5px;
+  margin-top: 1px;
+}
+@media (max-width: 980px) {
+  .home-dashboard-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .home-panel-wide {
+    grid-column: auto;
+  }
+}
 
 /* Segmented controls */
 .seg-control {
@@ -1476,12 +1569,34 @@ input[type="range"]::-moz-range-thumb { width: 12px; height: 12px; background: v
   column-gap: 10px;
   min-height: 28px;
 }
+.job-progress.compact-progress {
+  grid-template-columns: minmax(72px, max-content) minmax(30px, 1fr);
+  grid-template-areas:
+    "status pct"
+    "status meter";
+  column-gap: 8px;
+  row-gap: 3px;
+  min-width: 0;
+}
 .job-progress .meter { width: 72px; }
+.job-progress.compact-progress .pill {
+  grid-area: status;
+}
+.job-progress.compact-progress .meter {
+  grid-area: meter;
+  width: 100% !important;
+  min-width: 30px;
+}
 .job-progress .pct {
   color: var(--text);
   font-family: "Geist Mono", monospace;
   font-size: 11.5px;
   text-align: right;
+}
+.job-progress.compact-progress .pct {
+  grid-area: pct;
+  min-width: 30px;
+  line-height: 1;
 }
 .job-progress .time {
   color: var(--text-3);
@@ -1506,6 +1621,39 @@ input[type="range"]::-moz-range-thumb { width: 12px; height: 12px; background: v
 }
 .dropzone:hover { border-color: var(--accent); background-color: var(--accent-bg); }
 .dropzone strong { color: var(--text); font-weight: 500; }
+
+/* settings model runtimes */
+.settings-model-runtimes {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.settings-model-runtime {
+  display: grid;
+  grid-template-columns: 86px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-2);
+}
+.settings-model-runtime-main {
+  display: grid;
+  grid-template-columns: minmax(170px, 0.9fr) minmax(160px, 1.1fr);
+  gap: 12px;
+  align-items: center;
+  min-width: 0;
+}
+.settings-model-runtimes .truncate,
+.settings-model-runtime-main > span {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 /* utility */
 .hr-vert { width: 1px; background: var(--border); align-self: stretch; }
