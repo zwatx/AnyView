@@ -28,3 +28,6 @@ data
 *.njsproj
 *.sln
 *.sw?
+
+# Model weights
+*.pth

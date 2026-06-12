@@ -120,6 +120,16 @@ class HybridRobotTracker:
         self.tracks: dict[int, Track] = {}
         self.tentative_detections: list[TentativeDetection] = []
         self.events: list[dict[str, object]] = []
+        # Historical per-robot-id counters that survive retirement and ID reuse,
+        # unlike Track.lost_frames which only reflects the current gap.
+        self.loss_stats: dict[int, dict[str, int]] = {}
+
+    def _stats_for(self, track_id: int) -> dict[str, int]:
+        return self.loss_stats.setdefault(track_id, {
+            "total_lost_frames": 0,
+            "lost_episodes": 0,
+            "reacquired_count": 0,
+        })
 
     def _assign_id(self, alliance: str | None) -> int | None:
         if alliance == "red":
@@ -296,6 +306,7 @@ class HybridRobotTracker:
         best_score = float("-inf")
         best_pairs: list[tuple[int, int, str]] = []
         second_best_score = float("-inf")
+        second_best_pairs: list[tuple[int, int, str]] = []
         track_indices = range(len(track_ids))
         det_indices = range(len(dets))
 
@@ -400,29 +411,43 @@ class HybridRobotTracker:
                         continue
                     if total > best_score:
                         second_best_score = best_score
+                        second_best_pairs = best_pairs
                         best_score = total
                         best_pairs = pairs
                     elif total > second_best_score:
                         second_best_score = total
+                        second_best_pairs = pairs
             if best_pairs:
                 break
         if len(best_pairs) > 1 and second_best_score > float("-inf") and best_score - second_best_score < self.assignment_margin:
-            ambiguous_dets = {di for _, di, _ in best_pairs}
-            for di in ambiguous_dets:
+            # Only block the pairings the top two assignments disagree on; pairings
+            # they agree on are unambiguous and keeping them avoids coasting the
+            # whole alliance every time two robots overlap.
+            second_set = {(track_id, di) for track_id, di, _ in second_best_pairs}
+            stable_pairs = [p for p in best_pairs if (p[0], p[1]) in second_set]
+            ambiguous_pairs = [p for p in best_pairs if (p[0], p[1]) not in second_set]
+            for _, di, _ in ambiguous_pairs:
                 self.tentative_detections.append(TentativeDetection(dets[di], "ambiguous_overlap_assignment"))
             self.events.append({
                 "event_type": "blocked_overlap_swap",
                 "frame_index": frame_index,
                 "reason": "ambiguous_overlap_assignment",
+                "blocked_track_ids": [track_id for track_id, _, _ in ambiguous_pairs],
+                "kept_track_ids": [track_id for track_id, _, _ in stable_pairs],
             })
-            return [], set()
+            return stable_pairs, {di for _, di, _ in stable_pairs}
         return best_pairs, {di for _, di, _ in best_pairs}
 
     def _mark_unmatched_tracks(self, frame_index: int, unmatched_track_ids: set[int]) -> None:
         for track_id in list(unmatched_track_ids):
             track = self.tracks[track_id]
             previous_state = track.state
+            previous_lost = track.lost_frames
             track.lost_frames = frame_index - track.last_frame
+            stats = self._stats_for(track_id)
+            stats["total_lost_frames"] += max(0, track.lost_frames - previous_lost)
+            if previous_lost <= 0 and track.lost_frames > 0:
+                stats["lost_episodes"] += 1
             track.state = self._state_for(track, frame_index)
             if track.state != previous_state and track.state in {"lost", "lost_anchor"}:
                 self.events.append({"event_type": track.state, "track_id": track_id, "frame_index": frame_index})
@@ -451,6 +476,7 @@ class HybridRobotTracker:
         track.history.append((frame_index, det))
         if state_before in {"lost", "lost_anchor", "coasting"}:
             track.reacquired_count += 1
+            self._stats_for(track.track_id)["reacquired_count"] += 1
             self.events.append({"event_type": "reacquired_near_anchor", "track_id": track.track_id, "frame_index": frame_index})
 
     def update(self, frame_index: int, detections: Iterable[Detection], frame: object | None = None) -> list[Track]:
@@ -546,6 +572,14 @@ class ByteTrackLayer:
         self._red_ids: list[int] = [3, 2, 1]
         self._blue_ids: list[int] = [6, 5, 4]
         self.tracks: dict[int, Track] = {}
+        self.loss_stats: dict[int, dict[str, int]] = {}
+
+    def _stats_for(self, track_id: int) -> dict[str, int]:
+        return self.loss_stats.setdefault(track_id, {
+            "total_lost_frames": 0,
+            "lost_episodes": 0,
+            "reacquired_count": 0,
+        })
 
     def _assign_id(self, alliance: str | None) -> int | None:
         if alliance == "red":
@@ -614,6 +648,7 @@ class ByteTrackLayer:
                     track = self.tracks[best_track_id]
                     if track.lost_frames:
                         track.reacquired_count += 1
+                        self._stats_for(best_track_id)["reacquired_count"] += 1
                     previous = track.detection
                     frame_delta = max(1, frame_index - track.last_frame)
                     track.detection = det
@@ -665,6 +700,7 @@ class ByteTrackLayer:
                 if best_track_id:
                     track = self.tracks[best_track_id]
                     track.reacquired_count += 1
+                    self._stats_for(best_track_id)["reacquired_count"] += 1
                     previous = track.detection
                     frame_delta = max(1, frame_index - track.last_frame)
                     track.detection = det
@@ -704,7 +740,12 @@ class ByteTrackLayer:
 
         for track_id in list(unmatched_tracks):
             track = self.tracks[track_id]
+            previous_lost = track.lost_frames
             track.lost_frames = frame_index - track.last_frame
+            stats = self._stats_for(track_id)
+            stats["total_lost_frames"] += max(0, track.lost_frames - previous_lost)
+            if previous_lost <= 0 and track.lost_frames > 0:
+                stats["lost_episodes"] += 1
             if track.lost_frames > self.max_lost_frames:
                 del self.tracks[track_id]
                 self._release_id(track_id)

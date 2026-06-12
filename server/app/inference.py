@@ -1058,8 +1058,6 @@ def run_video_inference(
                 })
                 summary["end_frame"] = frame_index
                 summary["alliance"] = str(entry["label"]).lower()
-                if ((entry.get("tracking_debug") or {}) if isinstance(entry.get("tracking_debug"), dict) else {}).get("reason") == "coasted_motion_prediction":
-                    summary["lost_count"] = int(summary.get("lost_count", 0)) + 1
                 track_point = entry.get("_track_point")
                 if isinstance(track_point, dict):
                     track_points.append(track_point)
@@ -1231,10 +1229,12 @@ def run_video_inference(
         shutil.copy2(source, source_copy_path)
 
     with tx() as conn:
-        for track in tracker.tracks.values():
-            if track.track_id in track_summaries:
-                track_summaries[track.track_id]["lost_count"] = track.lost_frames
-                track_summaries[track.track_id]["reacquired_count"] = track.reacquired_count
+        # lost_count/reacquired_count are historical totals for the whole match,
+        # accumulated by the tracker per robot ID (they survive track retirement).
+        for robot_id, stats in getattr(tracker, "loss_stats", {}).items():
+            if robot_id in track_summaries:
+                track_summaries[robot_id]["lost_count"] = int(stats.get("total_lost_frames", 0))
+                track_summaries[robot_id]["reacquired_count"] = int(stats.get("reacquired_count", 0))
 
         for summary in track_summaries.values():
             conn.execute(
