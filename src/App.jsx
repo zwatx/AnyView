@@ -1406,6 +1406,19 @@ function fcoord(x, y) {
   };
 }
 
+function DiagnosticFocusPoint({ point, label }) {
+  if (!point) return null;
+  const { cx, cy } = fcoord(point.x, point.y);
+  return (
+    <g className="diagnostic-focus-point" transform={`translate(${cx} ${cy})`}>
+      <circle className="diagnostic-focus-pulse" r="310"/>
+      <circle className="diagnostic-focus-ring" r="170"/>
+      <circle className="diagnostic-focus-core" r="34"/>
+      <text x="220" y="-190">{label}</text>
+    </g>
+  );
+}
+
 function fieldNormFromSvg(x, y) {
   return {
     x: Math.min(1, Math.max(0, (x - FIELD_BOUNDS.x0) / (FIELD_BOUNDS.x1 - FIELD_BOUNDS.x0))),
@@ -2455,6 +2468,8 @@ function MatchDetailView({ id, navigate, route = {} }) {
         teamNumber: event.short_track_id ? trackAssignments.get(String(event.short_track_id))?.teamNumber : null,
         tone: diagnosticEventTone(event.event_type),
         label: diagnosticEventLabel(event.event_type),
+        severity: diagnosticEventSeverity(event.event_type),
+        focus: diagnosticEventFocusPoint(event),
       };
       const key = `${frameIndex}`;
       if (!groups.has(key)) {
@@ -2470,13 +2485,35 @@ function MatchDetailView({ id, navigate, route = {} }) {
       .sort((a, b) => a.sourceVideoTs - b.sourceVideoTs || a.frameIndex - b.frameIndex)
       .map(group => ({
         ...group,
-        events: group.events.sort((a, b) => {
-          const aBlocked = String(a.event_type || "").includes("blocked") || String(a.event_type || "").includes("suppressed");
-          const bBlocked = String(b.event_type || "").includes("blocked") || String(b.event_type || "").includes("suppressed");
-          return Number(bBlocked) - Number(aBlocked);
-        }),
+        events: group.events.sort((a, b) => b.severity - a.severity),
+        severity: Math.max(...group.events.map(event => event.severity)),
+        focus: group.events.find(event => event.focus)?.focus || null,
+        summary: summarizeDiagnosticGroup(group.events),
+        score: scoreDiagnosticGroup(group),
       }));
   }, [trackEvents, detData?.frames, trackAssignments]);
+  const visibleDiagnosticGroups = React.useMemo(() => {
+    const selected = [];
+    const lastByBucket = new Map();
+    const ranked = [...diagnosticsGroups]
+      .filter(group => group.score >= 30)
+      .sort((a, b) => b.score - a.score || a.sourceVideoTs - b.sourceVideoTs);
+
+    for (const group of ranked) {
+      const bucket = diagnosticGroupBucket(group);
+      const lastTime = lastByBucket.get(bucket);
+      if (lastTime != null && Math.abs(group.sourceVideoTs - lastTime) < 1.5) continue;
+      selected.push(group);
+      lastByBucket.set(bucket, group.sourceVideoTs);
+      if (selected.length >= 20) break;
+    }
+
+    return selected.sort((a, b) => a.sourceVideoTs - b.sourceVideoTs || a.frameIndex - b.frameIndex);
+  }, [diagnosticsGroups]);
+  const selectedDiagnosticGroup = React.useMemo(
+    () => diagnosticsGroups.find(group => group.frameIndex === selectedDiagnosticFrame) || null,
+    [diagnosticsGroups, selectedDiagnosticFrame],
+  );
   const seekVideoTime = React.useCallback((nextTime) => {
     const value = typeof nextTime === "function" ? nextTime(videoRef.current?.currentTime ?? videoTime) : nextTime;
     const maxTime = Number.isFinite(videoDuration) && videoDuration > 0 ? videoDuration : REBUILT_TIMING.total;
@@ -2497,6 +2534,7 @@ function MatchDetailView({ id, navigate, route = {} }) {
   }, []);
   const jumpToDiagnosticFrame = React.useCallback((group) => {
     setSelectedDiagnosticFrame(group.frameIndex);
+    setDiagnosticsMode(true);
     setVideoPlaying(false);
     seekVideoTime(group.sourceVideoTs ?? 0);
   }, [seekVideoTime, setVideoPlaying]);
@@ -2745,6 +2783,12 @@ function MatchDetailView({ id, navigate, route = {} }) {
                     />
                   );
                 })}
+                {diagnosticsMode && selectedDiagnosticGroup?.focus && (
+                  <DiagnosticFocusPoint
+                    point={selectedDiagnosticGroup.focus}
+                    label={selectedDiagnosticGroup.summary?.primary || "Tracker focus"}
+                  />
+                )}
               </FieldSchematic>
             </div>
             {diagnosticsMode && (
@@ -2766,64 +2810,72 @@ function MatchDetailView({ id, navigate, route = {} }) {
         </div>
 
         {!!diagnosticsGroups.length && (
-          <div className="panel" style={{ marginTop: 14 }}>
-            <div className="hd">
-              Tracker debug timeline
-              <span className="tail mono muted">{trackEventsLoading ? "loading..." : `${diagnosticsGroups.length} frames`}</span>
-            </div>
-            <div style={{ padding: 12, display: "grid", gap: 8, maxHeight: 380, overflow: "auto" }}>
-              {diagnosticsGroups.map(group => {
-                const active = selectedDiagnosticFrame === group.frameIndex;
-                return (
-                  <button
-                    key={`${group.frameIndex}-${group.sourceVideoTs}`}
-                    className="btn ghost"
-                    onClick={()=>jumpToDiagnosticFrame(group)}
-                    style={{
-                      display: "grid",
-                      gridTemplateColumns: "94px 1fr",
-                      gap: 12,
-                      alignItems: "start",
-                      textAlign: "left",
-                      border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
-                      background: active ? "var(--accent-bg)" : "var(--panel)",
-                      padding: 10,
-                      height: "auto",
-                      justifyContent: "stretch",
-                    }}
-                  >
-                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                      <span className="mono" style={{ fontWeight: 700 }}>{fmtTime(group.sourceVideoTs)}</span>
-                      <span className="muted mono" style={{ fontSize: 11 }}>frame {group.frameIndex}</span>
-                    </div>
-                    <div style={{ display: "grid", gap: 6 }}>
-                      {group.events.map((event, eventIndex) => (
-                        <div key={`${group.frameIndex}-${eventIndex}`} style={{ display: "flex", gap: 8, alignItems: "flex-start", flexWrap: "wrap" }}>
-                          <span style={{
-                            fontSize: 11,
-                            fontWeight: 700,
-                            padding: "3px 7px",
-                            borderRadius: 999,
-                            background: event.tone.bg,
-                            color: event.tone.fg,
-                            whiteSpace: "nowrap",
-                          }}>
-                            {event.label}
-                          </span>
-                          {event.teamNumber && <span className="chip">#{event.teamNumber}</span>}
-                          {event.short_track_id && !event.teamNumber && <span className="chip">track {event.short_track_id}</span>}
-                          <span style={{ fontSize: 12, color: "var(--text-2)" }}>{event.summary || "Tracker decision recorded"}</span>
-                        </div>
-                      ))}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+          <TrackerDiagnosticsTimeline
+            groups={visibleDiagnosticGroups}
+            selectedFrame={selectedDiagnosticFrame}
+            onSelect={jumpToDiagnosticFrame}
+            loading={trackEventsLoading}
+            rawCount={diagnosticsGroups.length}
+          />
         )}
       </div>
     </>
+  );
+}
+
+function TrackerDiagnosticsTimeline({
+  groups,
+  selectedFrame,
+  onSelect,
+  loading,
+  rawCount,
+}) {
+  return (
+    <div className="panel tracker-diagnostics-panel">
+      <div className="hd">
+        Tracker diagnostics
+        <span className="tail mono muted">{loading ? "loading..." : `${groups.length} picked`}</span>
+      </div>
+      <div className="tracker-diagnostics-toolbar">
+        <strong>Top review moments</strong>
+        <span className="mono muted">{groups.length} shown from {rawCount} raw frames</span>
+      </div>
+      <div className="tracker-diagnostics-list">
+        {groups.length ? groups.map(group => {
+          const active = selectedFrame === group.frameIndex;
+          const summary = group.summary;
+          const primaryEvent = group.events[0];
+          const overflowCount = Math.max(0, group.events.length - 2);
+          return (
+            <button
+              key={`${group.frameIndex}-${group.sourceVideoTs}`}
+              className={`tracker-diagnostic-row ${active ? "active" : ""} severity-${group.severity}`}
+              onClick={() => onSelect(group)}
+              type="button"
+            >
+              <span className="diagnostic-time">
+                <strong className="mono">{fmtTime(group.sourceVideoTs)}</strong>
+                <span className="mono">f{group.frameIndex}</span>
+              </span>
+              <span className="diagnostic-main">
+                <span className="diagnostic-title">
+                  <span className="diagnostic-dot"/>
+                  {summary.primary || primaryEvent.label}
+                </span>
+                <span className="diagnostic-detail">{summary.detail || primaryEvent.summary || "Tracker decision recorded"}</span>
+              </span>
+              <span className="diagnostic-meta">
+                {summary.teamLabel && <span className="chip">{summary.teamLabel}</span>}
+                {group.focus && <span className="chip">field focus</span>}
+                {overflowCount > 0 && <span className="chip">+{overflowCount}</span>}
+              </span>
+            </button>
+          );
+        }) : (
+          <div className="tracker-diagnostics-empty">No tracker moments match this filter.</div>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -3979,8 +4031,8 @@ function JobDetailView({ id, navigate }) {
                       <th style={{ width: 60 }}>Alliance</th>
                       <th style={{ width: 105 }}>Team</th>
                       <th style={{ width: 60 }}>Frames</th>
-                      <th style={{ width: 50 }}>Lost</th>
-                      <th style={{ width: 50 }}>Reacq.</th>
+                      <th style={{ width: 50 }} title="Total frames this robot was untracked across the whole match">Lost</th>
+                      <th style={{ width: 50 }} title="Times this robot was recovered after being lost or coasting">Reacq.</th>
                       <th style={{ width: 40 }}/>
                     </tr></thead>
                     <tbody>
@@ -4219,6 +4271,44 @@ function diagnosticEventTone(eventType) {
   return { bg: "var(--panel-2)", fg: "var(--text-2)" };
 }
 
+function diagnosticEventSeverity(eventType) {
+  const type = String(eventType || "");
+  if (type.includes("blocked") || type.includes("suppressed")) return 3;
+  if (type.includes("repaired") || type.includes("tentative")) return 2;
+  if (type.includes("lost") || type.includes("retired")) return 1;
+  return 0;
+}
+
+function diagnosticEventBucket(eventType) {
+  const type = String(eventType || "");
+  if (type.includes("blocked") || type.includes("suppressed")) return "blocked";
+  if (type.includes("repaired") || type.includes("reacquired")) return "repaired";
+  if (type.includes("lost") || type.includes("retired")) return "lifecycle";
+  return "other";
+}
+
+function diagnosticGroupBucket(group) {
+  const event = group?.events?.[0];
+  return diagnosticEventBucket(event?.event_type);
+}
+
+function scoreDiagnosticGroup(group) {
+  const events = group?.events || [];
+  const primary = events[0];
+  if (!primary) return 0;
+  let score = primary.severity * 20;
+  if (primary.focus || group.focus) score += 12;
+  if (events.some(event => String(event.event_type || "").includes("blocked_long_jump"))) score += 28;
+  if (events.some(event => String(event.event_type || "").includes("blocked_overlap_swap"))) score += 24;
+  if (events.some(event => String(event.event_type || "").includes("field_conflict"))) score += 22;
+  if (events.some(event => String(event.event_type || "").includes("same_alliance"))) score += 18;
+  if (events.some(event => String(event.event_type || "").includes("repaired_transient"))) score += 16;
+  if (events.some(event => String(event.event_type || "").includes("tentative"))) score -= 18;
+  if (events.some(event => String(event.event_type || "").includes("lost_anchor"))) score -= 12;
+  score += Math.min(10, Math.max(0, events.length - 1) * 2);
+  return score;
+}
+
 function diagnosticEventLabel(eventType) {
   const labels = {
     blocked_long_jump: "Reacquire blocked",
@@ -4235,6 +4325,40 @@ function diagnosticEventLabel(eventType) {
     retired: "Track retired",
   };
   return labels[eventType] || String(eventType || "tracking_event").replaceAll("_", " ");
+}
+
+function diagnosticEventFocusPoint(event) {
+  const details = event?.details || {};
+  const candidates = [
+    [details.field_x, details.field_y],
+    [details.det_field_x, details.det_field_y],
+    [details.anchor_field_x, details.anchor_field_y],
+  ];
+  for (const [x, y] of candidates) {
+    const nx = Number(x);
+    const ny = Number(y);
+    if (Number.isFinite(nx) && Number.isFinite(ny)) {
+      return {
+        x: Math.min(1, Math.max(0, nx)),
+        y: Math.min(1, Math.max(0, ny)),
+      };
+    }
+  }
+  return null;
+}
+
+function summarizeDiagnosticGroup(events) {
+  const sorted = [...events].sort((a, b) => b.severity - a.severity);
+  const first = sorted[0] || {};
+  const sameLabelCount = sorted.filter(event => event.label === first.label).length;
+  const teamNumber = first.teamNumber || sorted.find(event => event.teamNumber)?.teamNumber;
+  const trackId = first.short_track_id || sorted.find(event => event.short_track_id)?.short_track_id;
+  const teamLabel = teamNumber ? `#${teamNumber}` : trackId ? `track ${trackId}` : "";
+  const primary = sameLabelCount > 1 ? `${first.label} x${sameLabelCount}` : first.label;
+  const detail = first.summary || sorted.find(event => event.summary)?.summary || (
+    events.length > 1 ? `${events.length} tracker decisions in this frame` : "Tracker decision recorded"
+  );
+  return { primary, detail, teamLabel };
 }
 
 function diagnosticEventSummary(event, trackAssignments) {

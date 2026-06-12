@@ -322,6 +322,72 @@ def test_missing_calibration_falls_back_to_raw_box_association_for_short_gaps():
     assert second[0].track_id == track_id
 
 
+def test_loss_stats_accumulate_across_episodes():
+    tracker = HybridRobotTracker(fps=1, coast_seconds=0.75, reacquire_seconds=4)
+
+    first = tracker.update(0, [det("red", 0.1, 0.1)])
+    track_id = first[0].track_id
+
+    tracker.update(1, [])
+    tracker.update(2, [])
+    tracker.update(3, [])
+    tracker.update(4, [det("red", 0.11, 0.1)])
+
+    stats = tracker.loss_stats[track_id]
+    assert stats["total_lost_frames"] == 3
+    assert stats["lost_episodes"] == 1
+    assert stats["reacquired_count"] == 1
+
+    tracker.update(5, [])
+    tracker.update(6, [])
+
+    assert stats["total_lost_frames"] == 5
+    assert stats["lost_episodes"] == 2
+
+
+def test_loss_stats_survive_track_retirement():
+    tracker = HybridRobotTracker(fps=1, reacquire_seconds=2, long_lost_seconds=5)
+
+    first = tracker.update(0, [det("blue", 0.5, 0.5)])
+    track_id = first[0].track_id
+
+    tracker.update(6, [])
+
+    assert track_id not in tracker.tracks
+    stats = tracker.loss_stats[track_id]
+    assert stats["total_lost_frames"] == 6
+    assert stats["lost_episodes"] == 1
+
+
+def test_ambiguous_overlap_keeps_unambiguous_third_robot():
+    tracker = HybridRobotTracker()
+
+    initial = tracker.update(0, [
+        det("red", 0.40, 0.50),
+        det("red", 0.42, 0.50),
+        det("red", 0.90, 0.90),
+    ])
+    start_ids = ids_by_position(initial)
+    far_id = start_ids[(0.9, 0.9)]
+    left_id = start_ids[(0.4, 0.5)]
+    right_id = start_ids[(0.42, 0.5)]
+
+    tracks = tracker.update(1, [
+        det("red", 0.41, 0.495),
+        det("red", 0.41, 0.505),
+        det("red", 0.90, 0.90),
+    ])
+
+    far_track = tracker.tracks[far_id]
+    assert far_track.last_frame == 1
+    assert far_track.state == "active"
+    assert tracker.tracks[left_id].last_frame == 0
+    assert tracker.tracks[right_id].last_frame == 0
+    assert any(t.reason == "ambiguous_overlap_assignment" for t in tracker.tentative_detections)
+    swap_events = [e for e in tracker.events if e["event_type"] == "blocked_overlap_swap"]
+    assert swap_events and far_id in swap_events[-1]["kept_track_ids"]
+
+
 if __name__ == "__main__":
     for name, value in sorted(globals().items()):
         if name.startswith("test_") and callable(value):
