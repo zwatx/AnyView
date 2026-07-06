@@ -28,11 +28,21 @@ HLS/RTSP/RTMP/file URLs open as-is) and a local watch bot:
   the inference pipeline on sampled frames as they arrive,
 - ends the capture when the field goes quiet (or at the max match length),
   finalizing a normal tracking job — auto-paired to the TBA schedule by
-  wall-clock time when the bot has an event attached.
+  wall-clock time when the bot has an event attached,
+- then **refines** the job in the background: the full recording is re-run
+  through the pipeline at upload-grade sampling (`refine_fps`, default 20),
+  replacing the live detections and tracks. Live results are provisional;
+  the refined pass is what the review workspace and heatmaps end up reading,
+  so frames dropped under live load cost nothing in the final data.
 
 Deploy from **Tracking jobs → Stream watchers** (or the "Watch a stream"
 source in the new-job form). YouTube VOD jobs are downloaded with `yt-dlp`
 and processed like uploads.
+
+When a calibration carries a **section of interest**, detection (live,
+refinement, and uploads) is restricted to that crop — picture-in-picture
+panels in broadcast layouts stop stealing track IDs, and the smaller frame
+is cheaper to infer.
 
 ## Architecture
 

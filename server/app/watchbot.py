@@ -16,7 +16,8 @@ from .db import dumps, loads, one, rows, tx, utcnow
 from .inference import (
     DetectionPipeline,
     append_log,
-    load_homography,
+    crop_to_section,
+    load_calibration,
     run_video_inference,
     write_job_outputs,
 )
@@ -30,7 +31,9 @@ _RUNNERS_LOCK = threading.Lock()
 DEFAULTS = {
     "confidence": 0.5,          # detection threshold for both start-detection and match inference
     "iou_threshold": 0.55,
-    "detect_fps": 2.0,          # sampling rate while waiting for a match
+    "detect_fps": 5.0,          # sampling rate while waiting for a match — frames before
+                                # the start trigger are never recorded, so latency here is
+                                # footage the refinement pass can't recover
     "infer_fps": 10.0,          # sampling rate for inference during a match
     "max_width": 960,           # working resolution for inference
     "min_robots_start": 4,      # robots on the field to call a match start
@@ -168,6 +171,7 @@ class _MatchCapture:
             iou_threshold=runner.opts["iou_threshold"],
             homography=runner.homography,
             fps=fps,
+            section=runner.section,
         )
         now = utcnow()
         params = {
@@ -206,10 +210,21 @@ class _MatchCapture:
         self.writer.write(frame)
 
     def submit_for_inference(self, frame, frame_index: int, video_ts: float) -> None:
+        item = (frame.copy(), frame_index, video_ts)
         try:
-            self.queue.put_nowait((frame.copy(), frame_index, video_ts))
+            self.queue.put_nowait(item)
         except queue.Full:
+            # drop the OLDEST queued frame: the worker stays close to real time,
+            # which keeps last_robot_ts fresh for match-end detection
             self.dropped += 1
+            try:
+                self.queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self.queue.put_nowait(item)
+            except queue.Full:
+                pass
 
     def _inference_loop(self) -> None:
         while True:
@@ -372,6 +387,7 @@ class WatchBotRunner(threading.Thread):
         self.session_id = f"ls_{uuid4().hex[:12]}"
         self.adapter: OnnxModelAdapter | None = None
         self.homography = None
+        self.section = None
 
     # ── state helpers ──
     def _set_state(self, state: str, error: str | None = None) -> None:
@@ -438,9 +454,11 @@ class WatchBotRunner(threading.Thread):
         self._log("info", f"Deploying watch bot on {self.stream_url}")
         # model classes: 0 = Blue Robots, 1 = Red Robots
         self.adapter = OnnxModelAdapter(settings.model_path, labels=["blue", "red"])
-        self.homography = load_homography(self.opts.get("calibration_id"))
+        self.homography, self.section = load_calibration(self.opts.get("calibration_id"))
         if self.opts.get("calibration_id") and self.homography is None:
             self._log("warn", f"Calibration {self.opts['calibration_id']} has no usable homography — captures will run without top-down")
+        if self.section is not None:
+            self._log("info", "Detection limited to the calibration's section of interest")
 
         cap, fps = self._open_capture()
         self._log("ok", f"Stream open at {fps:g} fps — watching for match start "
@@ -529,6 +547,7 @@ class WatchBotRunner(threading.Thread):
         self._log("info", "Watch bot stopped")
 
     def _count_robots(self, frame) -> int:
+        frame, _, _ = crop_to_section(frame, self.section)
         h, w = frame.shape[:2]
         target_w = 640
         if w > target_w:

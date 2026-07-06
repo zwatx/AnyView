@@ -32,19 +32,65 @@ def append_log(job_id: str, level: str, message: str) -> None:
 
 
 def load_homography(calibration_id: str | None) -> np.ndarray | None:
+    return load_calibration(calibration_id)[0]
+
+
+def load_calibration(
+    calibration_id: str | None,
+) -> tuple[np.ndarray | None, tuple[float, float, float, float] | None]:
+    """Load a calibration's homography and section-of-interest crop.
+
+    The section (x1, y1, x2, y2, normalized to the frame) marks the main field
+    view in a broadcast layout; detections are only searched inside it, which
+    drops picture-in-picture panels and cuts inference cost.
+    """
     if not calibration_id:
-        return None
-    row = one("SELECT homography_json FROM calibrations WHERE calibration_id = ?", (calibration_id,))
-    matrix = loads(row["homography_json"]) if row else None
+        return None, None
+    row = one(
+        "SELECT homography_json, section_of_interest_json FROM calibrations WHERE calibration_id = ?",
+        (calibration_id,),
+    )
+    if not row:
+        return None, None
+    matrix = loads(row["homography_json"])
     if isinstance(matrix, dict):  # legacy rows wrap the matrix in metadata
         matrix = matrix.get("matrix")
-    if not matrix:
-        return None
-    try:
-        H = np.asarray(matrix, dtype=np.float64)
-    except (TypeError, ValueError):
-        return None
-    return H if H.shape == (3, 3) else None
+    H = None
+    if matrix:
+        try:
+            H = np.asarray(matrix, dtype=np.float64)
+        except (TypeError, ValueError):
+            H = None
+        if H is not None and H.shape != (3, 3):
+            H = None
+    section = None
+    raw = loads(row.get("section_of_interest_json"), None)
+    if isinstance(raw, dict):
+        try:
+            x1 = max(0.0, min(1.0, float(raw["x1"])))
+            y1 = max(0.0, min(1.0, float(raw["y1"])))
+            x2 = max(0.0, min(1.0, float(raw["x2"])))
+            y2 = max(0.0, min(1.0, float(raw["y2"])))
+        except (KeyError, TypeError, ValueError):
+            x1 = y1 = x2 = y2 = 0.0
+        if x2 - x1 >= 0.1 and y2 - y1 >= 0.1:  # ignore degenerate crops
+            section = (x1, y1, x2, y2)
+    return H, section
+
+
+def crop_to_section(
+    frame: np.ndarray, section: tuple[float, float, float, float] | None
+) -> tuple[np.ndarray, int, int]:
+    """Crop a frame to a normalized section; returns (crop, offset_x, offset_y)."""
+    if not section:
+        return frame, 0, 0
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2 = section
+    sx1, sy1 = int(x1 * w), int(y1 * h)
+    sx2, sy2 = min(w, int(round(x2 * w))), min(h, int(round(y2 * h)))
+    if sx2 - sx1 < 64 or sy2 - sy1 < 64:  # degenerate crop — use the full frame
+        return frame, 0, 0
+    return frame[sy1:sy2, sx1:sx2], sx1, sy1
 
 
 class DetectionPipeline:
@@ -67,11 +113,13 @@ class DetectionPipeline:
         iou_threshold: float = 0.45,
         homography: np.ndarray | None = None,
         fps: float = 30.0,
+        section: tuple[float, float, float, float] | None = None,
     ) -> None:
         self.adapter = adapter
         self.confidence = confidence
         self.iou_threshold = iou_threshold
         self.homography = homography
+        self.section = section
         # robots never leave the field mid-match: keep lost tracks alive for
         # the whole video so long occlusions re-link instead of spawning IDs
         self.tracker = ByteTrackLayer(
@@ -107,12 +155,12 @@ class DetectionPipeline:
         max_width: int | None = None,
     ) -> list[dict]:
         """Run one frame through the pipeline; returns detection dicts for the frame."""
-        inference_frame = frame
+        inference_frame, offset_x, offset_y = crop_to_section(frame, self.section)
         scale_back = 1.0
-        if max_width and frame.shape[1] > max_width:
-            scale_back = frame.shape[1] / max_width
-            target_h = max(1, round(frame.shape[0] / scale_back))
-            inference_frame = cv2.resize(frame, (max_width, target_h), interpolation=cv2.INTER_AREA)
+        if max_width and inference_frame.shape[1] > max_width:
+            scale_back = inference_frame.shape[1] / max_width
+            target_h = max(1, round(inference_frame.shape[0] / scale_back))
+            inference_frame = cv2.resize(inference_frame, (max_width, target_h), interpolation=cv2.INTER_AREA)
 
         # run the detector down at the tracker's low threshold: 0.1-0.35
         # detections are exactly the partially-occluded robots ByteTrack's
@@ -124,10 +172,15 @@ class DetectionPipeline:
             iou_threshold=self.iou_threshold,
             flip_tta=True,
         )
-        if scale_back != 1.0:
+        if scale_back != 1.0 or offset_x or offset_y:
+            # back to full-frame pixels so homography projection and downstream
+            # consumers are unaffected by the crop/resize
             for det in detections:
                 x1, y1, x2, y2 = det.bbox
-                det.bbox = (x1 * scale_back, y1 * scale_back, x2 * scale_back, y2 * scale_back)
+                det.bbox = (
+                    x1 * scale_back + offset_x, y1 * scale_back + offset_y,
+                    x2 * scale_back + offset_x, y2 * scale_back + offset_y,
+                )
 
         frame_h, frame_w = frame.shape[:2]
         detections = [det for det in detections if self._project(det, frame_w, frame_h)]
@@ -336,7 +389,7 @@ def run_video_inference(
 
     # model classes: 0 = Blue Robots, 1 = Red Robots
     adapter = OnnxModelAdapter(model, labels=["blue", "red"])
-    homography = load_homography(calibration_id)
+    homography, section = load_calibration(calibration_id)
     cap = cv2.VideoCapture(str(source))
     if not cap.isOpened():
         raise RuntimeError(f"could not open video: {source}")
@@ -360,6 +413,8 @@ def run_video_inference(
                 _append_job_log(conn, job_id, "ok", f"Calibration {calibration_id} loaded — projecting detections to field coordinates")
             else:
                 _append_job_log(conn, job_id, "warn", f"Calibration {calibration_id} has no usable homography — top-down disabled for this job")
+            if section is not None:
+                _append_job_log(conn, job_id, "info", "Detection limited to the calibration's section of interest")
         _append_job_log(conn, job_id, "info", "Inference started")
 
     # fps drives the tracker's lost-track timeout, which is measured in source
@@ -370,6 +425,7 @@ def run_video_inference(
         iou_threshold=iou_threshold,
         homography=homography,
         fps=fps,
+        section=section,
     )
     processed = 0
     last_logged_bucket = -1
