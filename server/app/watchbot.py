@@ -13,7 +13,13 @@ import cv2
 
 from .config import settings
 from .db import dumps, loads, one, rows, tx, utcnow
-from .inference import DetectionPipeline, append_log, load_homography, write_job_outputs
+from .inference import (
+    DetectionPipeline,
+    append_log,
+    load_homography,
+    run_video_inference,
+    write_job_outputs,
+)
 from .model_adapter import OnnxModelAdapter
 
 # One runner thread per watch bot. Runners are in-memory only — a server
@@ -33,7 +39,13 @@ DEFAULTS = {
     "min_match_seconds": 30.0,  # ignore blips shorter than this
     "max_match_seconds": 240.0, # hard stop (163 s match + buffer)
     "calibration_id": None,
+    "refine_after_capture": True,  # re-run the recording at refine_fps once the match ends
+    "refine_fps": 20.0,            # upload-grade sampling rate for the refinement pass
 }
+
+# Refinement passes run one at a time so a re-inference never competes with
+# the live inference worker of the next match for the model/CPU.
+_REFINE_LOCK = threading.Lock()
 
 
 # ─── Stream resolution ───────────────────────────────────────
@@ -258,6 +270,10 @@ class _MatchCapture:
                 f"{self.pipeline.total_detections} detections, {track_count} tracks"
                 + (f", {self.dropped} frames dropped under load" if self.dropped else ""),
             )
+            if self.runner.opts.get("refine_after_capture") and self.frames and self.video_path.exists():
+                threading.Thread(
+                    target=self._refine, name=f"wb-refine-{self.job_id}", daemon=True,
+                ).start()
         except Exception as exc:
             with tx() as conn:
                 conn.execute(
@@ -265,6 +281,74 @@ class _MatchCapture:
                     (str(exc), utcnow(), self.job_id),
                 )
             append_log(self.job_id, "err", f"Match finalize failed: {exc}")
+
+    def _refine(self) -> None:
+        """Re-run the full recording at upload-grade sampling, replacing the live results.
+
+        The live pass only sees frames sampled at infer_fps (minus any dropped
+        under load); the recording has every frame. Re-inferring it closes the
+        accuracy gap with upload jobs. The live results stay in place until the
+        refinement lands, and are restored untouched if it fails.
+        """
+        live_snapshot = one(
+            "SELECT status, params_json FROM inference_jobs WHERE job_id = ?", (self.job_id,)
+        )
+        refine_fps = float(self.runner.opts.get("refine_fps") or 20.0)
+        with _REFINE_LOCK:
+            append_log(self.job_id, "info",
+                       f"Refinement pass started: re-running the recording at {refine_fps:g} fps")
+            try:
+                result = run_video_inference(
+                    video_path=str(self.video_path),
+                    event_key=self.runner.event_key,
+                    match_key=self.match_key,
+                    job_id=self.job_id,
+                    calibration_id=self.runner.opts.get("calibration_id"),
+                    confidence=self.runner.opts["confidence"],
+                    iou_threshold=self.runner.opts["iou_threshold"],
+                    max_fps=refine_fps,
+                    max_width=self.runner.opts["max_width"],
+                )
+            except Exception as exc:
+                # restore the live results — refinement must never break a job
+                if live_snapshot:
+                    with tx() as conn:
+                        conn.execute(
+                            """
+                            UPDATE inference_jobs
+                            SET status = ?, params_json = ?, progress = 1, error = NULL, updated_at = ?
+                            WHERE job_id = ?
+                            """,
+                            (live_snapshot["status"], live_snapshot["params_json"],
+                             utcnow(), self.job_id),
+                        )
+                append_log(self.job_id, "warn",
+                           f"Refinement failed — keeping live results: {exc}")
+                return
+            # run_video_inference rewrote params_json; merge the watch-bot
+            # provenance and live-pass stats back in
+            row = one("SELECT params_json FROM inference_jobs WHERE job_id = ?", (self.job_id,))
+            params = loads(row.get("params_json"), {}) if row else {}
+            params.update({
+                "watch_bot_id": self.runner.watch_bot_id,
+                "stream_url": self.runner.stream_url,
+                "refined": True,
+                "refine_fps": refine_fps,
+                "live_frames_processed": len(self.frames),
+                "live_total_detections": self.pipeline.total_detections,
+                "live_dropped_inference_frames": self.dropped,
+            })
+            with tx() as conn:
+                conn.execute(
+                    "UPDATE inference_jobs SET params_json = ?, updated_at = ? WHERE job_id = ?",
+                    (dumps(params), utcnow(), self.job_id),
+                )
+            append_log(self.job_id, "ok",
+                       f"Refinement complete: {result['frames_processed']:,} frames "
+                       f"({result['effective_fps']:.1f} fps effective), "
+                       f"{result['total_detections']:,} detections, {result['tracks']} tracks "
+                       f"(live pass had {len(self.frames):,} frames"
+                       + (f", {self.dropped} dropped" if self.dropped else "") + ")")
 
 
 class WatchBotRunner(threading.Thread):
