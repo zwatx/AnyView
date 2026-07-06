@@ -3,23 +3,42 @@ from __future__ import annotations
 import shutil
 import subprocess
 import threading
+from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import uuid4
 
-from fastapi import BackgroundTasks, FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from .config import settings
 from .db import dumps, init_db, loads, one, rows, tx, utcnow
-from .inference import run_video_inference
+from .homography import fit_homography
+from .inference import _append_job_log, run_video_inference
 from .models import AppSettingsIn, CalibrationIn, JobRequestIn, LocalVideoInferenceIn, TbaSettingsIn, TbaSyncIn, TbaTestIn, WatchBotIn
 from .outbox import enqueue_change
 from .sync import run_sync, sync_status
 from .tba import get_tba_settings, set_setting, sync_tba_event_detail, sync_tba_events, test_tba_connection
+from .watchbot import (
+    download_video,
+    reset_watch_bots_on_startup,
+    runner_snapshot,
+    start_watch_bot,
+    stop_watch_bot,
+)
 
 
-app = FastAPI(title=settings.app_name)
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    settings.upload_dir.mkdir(parents=True, exist_ok=True)
+    settings.work_dir.mkdir(parents=True, exist_ok=True)
+    settings.output_dir.mkdir(parents=True, exist_ok=True)
+    init_db()
+    reset_watch_bots_on_startup()
+    yield
+
+
+app = FastAPI(title=settings.app_name, lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://localhost:5174", "http://127.0.0.1:5173"],
@@ -51,12 +70,45 @@ def _storage_targets() -> dict[str, dict[str, object]]:
     }
 
 
-@app.on_event("startup")
-def on_startup() -> None:
-    settings.upload_dir.mkdir(parents=True, exist_ok=True)
-    settings.work_dir.mkdir(parents=True, exist_ok=True)
-    settings.output_dir.mkdir(parents=True, exist_ok=True)
-    init_db()
+def _storage_rows() -> list[dict[str, object]]:
+    out = []
+    for key, target in _storage_targets().items():
+        path = Path(target["path"])
+        total_bytes = 0
+        files = 0
+        if path.exists():
+            for child in path.rglob("*"):
+                if child.is_file():
+                    files += 1
+                    total_bytes += child.stat().st_size
+        out.append({
+            "key": key,
+            "label": target["label"],
+            "path": str(path),
+            "mode": target["mode"],
+            "bytes": total_bytes,
+            "files": files,
+        })
+    return out
+
+
+def _settings_payload() -> dict[str, object]:
+    tba = get_tba_settings()
+    return {
+        "tba": {
+            # never echo the key itself back to the client
+            "tba_key_configured": bool(tba.get("auth_key")),
+            "options": tba.get("options") or {},
+            "last_test": tba.get("last_test"),
+            "last_sync": tba.get("last_sync"),
+        },
+        "inference_defaults": _setting("inference.defaults", _default_inference_settings()),
+        "storage": _storage_rows(),
+        "model": {
+            "model_path": str(settings.model_path),
+            "model_exists": settings.model_path.exists(),
+        },
+    }
 
 
 # ─── Health ───────────────────────────────────────────────────
@@ -86,53 +138,48 @@ def trigger_sync() -> dict[str, object]:
 
 @app.get("/api/settings")
 def get_settings() -> dict[str, object]:
-    tba = get_tba_settings()
-    inf = _setting("inference.defaults", _default_inference_settings())
-    storage = {}
-    for key, target in _storage_targets().items():
-        path = target["path"]
-        exists = path.exists() if isinstance(path, Path) else Path(path).exists()
-        storage[key] = {**target, "path": str(target["path"]), "exists": exists}
-    return {"tba": tba, "inference": inf, "storage": storage}
+    return _settings_payload()
 
 
 @app.put("/api/settings")
 def update_settings(payload: AppSettingsIn) -> dict[str, object]:
-    if payload.tba and payload.tba.auth_key:
-        set_setting("tba.auth_key", payload.tba.auth_key)
-    if payload.inference:
-        set_setting("inference.defaults", payload.inference)
-    return {"ok": True}
+    if payload.tba is not None:
+        set_setting("tba.options", payload.tba)
+    if payload.inference_defaults is not None:
+        defaults = {**_default_inference_settings(), **payload.inference_defaults}
+        set_setting("inference.defaults", defaults)
+    return {"ok": True, **_settings_payload()}
 
 
 @app.put("/api/settings/tba")
 def update_tba_key(payload: TbaSettingsIn) -> dict[str, object]:
     set_setting("tba.auth_key", payload.auth_key)
-    result = test_tba_connection(payload.auth_key)
-    return result
+    test = test_tba_connection(payload.auth_key)
+    return {"ok": True, "test": test, **_settings_payload()}
+
+
+def _storage_path(storage_key: str) -> Path:
+    targets = _storage_targets()
+    if storage_key not in targets:
+        raise HTTPException(status_code=404, detail="storage key not found")
+    return Path(targets[storage_key]["path"])
 
 
 @app.post("/api/storage/{storage_key}/open")
 def open_storage(storage_key: str) -> dict[str, object]:
-    targets = _storage_targets()
-    if storage_key not in targets:
-        raise HTTPException(status_code=404, detail="storage key not found")
-    path = Path(targets[storage_key]["path"])
+    path = _storage_path(storage_key)
     path.mkdir(parents=True, exist_ok=True)
     subprocess.Popen(["open", str(path)])
-    return {"ok": True}
+    return {"ok": True, "storage": _storage_rows()}
 
 
 @app.post("/api/storage/{storage_key}/clean")
 def clean_storage(storage_key: str) -> dict[str, object]:
-    targets = _storage_targets()
-    if storage_key not in targets:
-        raise HTTPException(status_code=404, detail="storage key not found")
-    path = Path(targets[storage_key]["path"])
+    path = _storage_path(storage_key)
     if path.exists():
         shutil.rmtree(path)
     path.mkdir(parents=True, exist_ok=True)
-    return {"ok": True, "path": str(path)}
+    return {"ok": True, "path": str(path), "storage": _storage_rows()}
 
 
 # ─── TBA ──────────────────────────────────────────────────────
@@ -266,7 +313,6 @@ def _run_queued_video_job(job_id: str, payload: JobRequestIn) -> None:
                 "UPDATE inference_jobs SET status = 'failed', error = ?, updated_at = ? WHERE job_id = ?",
                 (str(exc), utcnow(), job_id),
             )
-            from .inference import _append_job_log
             _append_job_log(conn, job_id, "err", f"Job failed: {exc}")
 
 
@@ -275,6 +321,42 @@ def _start_local_video_job(job_id: str, payload: JobRequestIn) -> None:
         target=_run_queued_video_job,
         args=(job_id, payload),
         name=f"inference-{job_id}",
+        daemon=True,
+    )
+    thread.start()
+
+
+def _run_url_video_job(job_id: str, payload: JobRequestIn) -> None:
+    """Download a video URL (YouTube VOD, direct link) with yt-dlp, then run inference."""
+    try:
+        with tx() as conn:
+            conn.execute(
+                "UPDATE inference_jobs SET status = 'processing', updated_at = ? WHERE job_id = ?",
+                (utcnow(), job_id),
+            )
+            _append_job_log(conn, job_id, "info", f"Downloading {payload.source_url}")
+        dest = download_video(payload.source_url or "", job_id)
+        with tx() as conn:
+            conn.execute(
+                "UPDATE inference_jobs SET source_ref = ?, updated_at = ? WHERE job_id = ?",
+                (str(dest), utcnow(), job_id),
+            )
+            _append_job_log(conn, job_id, "ok", f"Download complete: {dest.name}")
+        _run_queued_video_job(job_id, payload.model_copy(update={"upload_path": str(dest)}))
+    except Exception as exc:
+        with tx() as conn:
+            conn.execute(
+                "UPDATE inference_jobs SET status = 'failed', error = ?, updated_at = ? WHERE job_id = ?",
+                (str(exc), utcnow(), job_id),
+            )
+            _append_job_log(conn, job_id, "err", f"Download failed: {exc}")
+
+
+def _start_url_video_job(job_id: str, payload: JobRequestIn) -> None:
+    thread = threading.Thread(
+        target=_run_url_video_job,
+        args=(job_id, payload),
+        name=f"download-{job_id}",
         daemon=True,
     )
     thread.start()
@@ -344,6 +426,8 @@ def create_job(payload: JobRequestIn) -> dict[str, object]:
         )
     if payload.upload_path and settings.model_path.exists():
         _start_local_video_job(job_id, payload)
+    elif payload.source_url and settings.model_path.exists():
+        _start_url_video_job(job_id, payload)
     else:
         _queue_remote_job_request(job_id, payload, now)
     return {"ok": True, "job_id": job_id}
@@ -360,20 +444,24 @@ def retry_job(job_id: str) -> dict[str, object]:
             "UPDATE inference_jobs SET status = 'queued', progress = 0, error = NULL, updated_at = ? WHERE job_id = ?",
             (now, job_id),
         )
-        from .inference import _append_job_log
-        _append_job_log(conn, job_id, "info", f"Retry queued with status queued")
+        _append_job_log(conn, job_id, "info", "Retry queued")
     params = loads(job.get("params_json", "{}"), {})
-    upload_path = job.get("source_ref") or params.get("video_path")
+    source_ref = job.get("source_ref") or params.get("video_path")
+    is_url = bool(source_ref) and str(source_ref).lower().startswith(("http://", "https://"))
     payload = JobRequestIn(
         source_type=job.get("source_type", "upload"),
         event_key=job.get("event_key"),
         match_key=job.get("match_key"),
-        upload_path=upload_path,
+        source_url=source_ref if is_url else None,
+        upload_path=None if is_url else source_ref,
         calibration_id=params.get("calibration_id"),
         params=params,
     )
-    if upload_path and settings.model_path.exists():
-        _start_local_video_job(job_id, payload)
+    if settings.model_path.exists():
+        if is_url:
+            _start_url_video_job(job_id, payload)
+        elif source_ref:
+            _start_local_video_job(job_id, payload)
     return {"ok": True, "job_id": job_id}
 
 
@@ -423,32 +511,112 @@ def get_job_tracks(job_id: str) -> dict[str, object]:
     return {"ok": True, "tracks": [dict(r) for r in track_rows]}
 
 
-@app.post("/api/jobs/{job_id}/tracks/{track_id}/ignore")
-def ignore_track(job_id: str, track_id: str) -> dict[str, object]:
+def _set_track_ignored(job_id: str, track_id: str, ignored: bool) -> dict[str, object]:
     full_track_id = f"{job_id}_{track_id}"
-    track = one("SELECT * FROM tracks WHERE track_id = ?", (full_track_id,))
+    track = one("SELECT 1 FROM tracks WHERE track_id = ?", (full_track_id,))
     if not track:
         raise HTTPException(status_code=404, detail="track not found")
     with tx() as conn:
         conn.execute(
-            "UPDATE tracks SET ignored = 1, updated_at = ? WHERE track_id = ?",
-            (utcnow(), full_track_id),
+            "UPDATE tracks SET ignored = ?, updated_at = ? WHERE track_id = ?",
+            (1 if ignored else 0, utcnow(), full_track_id),
         )
-    return {"ok": True, "track_id": full_track_id, "ignored": True}
+    return {"ok": True, "track_id": full_track_id, "ignored": ignored}
+
+
+@app.post("/api/jobs/{job_id}/tracks/{track_id}/ignore")
+def ignore_track(job_id: str, track_id: str) -> dict[str, object]:
+    return _set_track_ignored(job_id, track_id, True)
 
 
 @app.post("/api/jobs/{job_id}/tracks/{track_id}/unignore")
 def unignore_track(job_id: str, track_id: str) -> dict[str, object]:
-    full_track_id = f"{job_id}_{track_id}"
-    track = one("SELECT * FROM tracks WHERE track_id = ?", (full_track_id,))
-    if not track:
-        raise HTTPException(status_code=404, detail="track not found")
-    with tx() as conn:
-        conn.execute(
-            "UPDATE tracks SET ignored = 0, updated_at = ? WHERE track_id = ?",
-            (utcnow(), full_track_id),
+    return _set_track_ignored(job_id, track_id, False)
+
+
+def _latest_complete_job(match_key: str) -> str | None:
+    row = one(
+        """
+        SELECT job_id FROM inference_jobs
+        WHERE match_key = ? AND status = 'complete'
+        ORDER BY completed_at DESC LIMIT 1
+        """,
+        (match_key,),
+    )
+    return row["job_id"] if row else None
+
+
+@app.get("/api/track-points")
+def get_track_points(
+    job_id: str | None = None,
+    match_key: str | None = None,
+    team_key: str | None = None,
+) -> dict[str, object]:
+    """Robot tracks with field-projected points, for top-down replay and heatmaps.
+
+    Filter by one of job_id / match_key / team_key. For match and team queries,
+    only the most recent complete job per match contributes, so re-tracked
+    matches don't double-count.
+    """
+    if job_id:
+        track_rows = rows("SELECT * FROM tracks WHERE job_id = ?", (job_id,))
+    elif match_key:
+        latest = _latest_complete_job(match_key)
+        track_rows = rows("SELECT * FROM tracks WHERE job_id = ?", (latest,)) if latest else []
+    elif team_key:
+        if team_key.isdigit():
+            team_key = f"frc{team_key}"
+        candidates = rows("SELECT * FROM tracks WHERE team_key = ?", (team_key,))
+        latest_by_match: dict[str, str | None] = {}
+        track_rows = []
+        for t in candidates:
+            mk = t.get("match_key")
+            if not mk:
+                continue
+            if mk not in latest_by_match:
+                latest_by_match[mk] = _latest_complete_job(mk)
+            if t["job_id"] == latest_by_match[mk]:
+                track_rows.append(t)
+    else:
+        raise HTTPException(status_code=400, detail="pass job_id, match_key, or team_key")
+
+    out = []
+    for t in track_rows:
+        points = rows(
+            """
+            SELECT video_ts, match_ts, field_x, field_y, confidence FROM track_points
+            WHERE track_id = ? AND field_x IS NOT NULL
+            ORDER BY frame_index
+            """,
+            (t["track_id"],),
         )
-    return {"ok": True, "track_id": full_track_id, "ignored": False}
+        # Points are keyed by match-relative time (t=0 = match start) so phase
+        # filters line up; video_offset converts back to video time for the
+        # synced review player. Jobs without match bounds fall back to video_ts.
+        offset = next(
+            (p["video_ts"] - p["match_ts"] for p in points if p["match_ts"] is not None),
+            0.0,
+        )
+        out.append({
+            "track_id": t["track_id"],
+            "job_id": t["job_id"],
+            "match_key": t.get("match_key"),
+            "team_key": t.get("team_key"),
+            "alliance": t.get("alliance"),
+            "station": t.get("station"),
+            "ignored": bool(t.get("ignored")),
+            "video_offset": round(offset, 3),
+            "points": [
+                [
+                    round(p["match_ts"] if p["match_ts"] is not None else p["video_ts"], 3),
+                    p["field_x"],
+                    p["field_y"],
+                    p["confidence"],
+                ]
+                for p in points
+            ],
+        })
+    return {"ok": True, "tracks": out}
 
 
 # ─── Job Requests (remote sync) ──────────────────────────────
@@ -507,22 +675,33 @@ def list_calibrations() -> list[dict]:
     return cal_list
 
 
+@app.post("/api/calibrations/preview")
+def preview_calibration(payload: CalibrationIn) -> dict[str, object]:
+    """Fit a homography without saving — used by the editor for live RMS feedback."""
+    return {"ok": True, **fit_homography(payload.image_points, payload.field_points, payload.image_size)}
+
+
 @app.post("/api/calibrations")
 def create_calibration(payload: CalibrationIn) -> dict[str, object]:
     cal_id = payload.calibration_id or f"cal_{uuid4().hex[:12]}"
     now = utcnow()
+    fit = fit_homography(payload.image_points, payload.field_points, payload.image_size)
+    homography_json = dumps(fit["homography"]) if fit["homography"] is not None else None
     with tx() as conn:
         conn.execute(
             """
             INSERT INTO calibrations
               (calibration_id, event_key, camera_label, image_points_json, field_points_json,
-               created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+               homography_json, rms_error, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(calibration_id) DO UPDATE SET
               event_key=excluded.event_key,
               camera_label=excluded.camera_label,
               image_points_json=excluded.image_points_json,
               field_points_json=excluded.field_points_json,
+              homography_json=excluded.homography_json,
+              rms_error=excluded.rms_error,
+              local_dirty=1,
               updated_at=excluded.updated_at
             """,
             (
@@ -531,11 +710,14 @@ def create_calibration(payload: CalibrationIn) -> dict[str, object]:
                 payload.camera_label,
                 dumps(payload.image_points),
                 dumps(payload.field_points),
+                homography_json,
+                fit["rms_error"],
                 now,
                 now,
             ),
         )
-    return {"ok": True, "calibration_id": cal_id}
+    enqueue_change("calibrations", cal_id)
+    return {"ok": True, "calibration_id": cal_id, **fit}
 
 
 # ─── Watch bots ───────────────────────────────────────────────
@@ -563,15 +745,83 @@ def create_watch_bot(payload: WatchBotIn) -> dict[str, object]:
                 now,
             ),
         )
-    return {"ok": True, "watch_bot_id": watch_bot_id}
+    out: dict[str, object] = {"ok": True, "watch_bot_id": watch_bot_id}
+    if payload.start:
+        try:
+            out["runner"] = start_watch_bot(watch_bot_id)
+        except Exception as exc:
+            out["runner_error"] = str(exc)
+    return out
+
+
+def _watch_bot_rows() -> list[dict]:
+    bots = rows("SELECT * FROM watch_bots ORDER BY name")
+    for bot in bots:
+        bot["auto_track"] = bool(bot["auto_track"])
+        bot["settings"] = loads(bot.get("settings_json", "{}"), {})
+        bot["runner"] = runner_snapshot(bot["watch_bot_id"])
+        counts = one(
+            """
+            SELECT COUNT(*) AS jobs,
+                   SUM(CASE WHEN status = 'complete' THEN 1 ELSE 0 END) AS complete,
+                   MAX(started_at) AS last_job_at
+            FROM inference_jobs WHERE request_id = ?
+            """,
+            (bot["watch_bot_id"],),
+        )
+        bot["jobs"] = counts["jobs"] if counts else 0
+        bot["jobs_complete"] = (counts["complete"] or 0) if counts else 0
+        bot["last_job_at"] = counts["last_job_at"] if counts else None
+        if bot["runner"] is None and bot["status"] not in ("idle", "error"):
+            bot["status"] = "idle"
+    return bots
 
 
 @app.get("/api/watch-bots")
 def list_watch_bots() -> list[dict]:
-    bots = rows("SELECT * FROM watch_bots ORDER BY name")
-    for bot in bots:
-        bot["auto_track"] = bool(bot["auto_track"])
-    return bots
+    return _watch_bot_rows()
+
+
+@app.post("/api/watch-bots/{watch_bot_id}/start")
+def start_watch_bot_endpoint(watch_bot_id: str) -> dict[str, object]:
+    try:
+        return start_watch_bot(watch_bot_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="watch bot not found")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/watch-bots/{watch_bot_id}/stop")
+def stop_watch_bot_endpoint(watch_bot_id: str) -> dict[str, object]:
+    bot = one("SELECT 1 FROM watch_bots WHERE watch_bot_id = ?", (watch_bot_id,))
+    if not bot:
+        raise HTTPException(status_code=404, detail="watch bot not found")
+    return stop_watch_bot(watch_bot_id)
+
+
+@app.delete("/api/watch-bots/{watch_bot_id}")
+def delete_watch_bot(watch_bot_id: str) -> dict[str, object]:
+    bot = one("SELECT 1 FROM watch_bots WHERE watch_bot_id = ?", (watch_bot_id,))
+    if not bot:
+        raise HTTPException(status_code=404, detail="watch bot not found")
+    stop_watch_bot(watch_bot_id)
+    with tx() as conn:
+        conn.execute("DELETE FROM watch_bots WHERE watch_bot_id = ?", (watch_bot_id,))
+        conn.execute("DELETE FROM job_logs WHERE job_id = ?", (watch_bot_id,))
+    # captured jobs are kept — they stand on their own in the jobs list
+    return {"ok": True, "watch_bot_id": watch_bot_id}
+
+
+@app.get("/api/watch-bots/{watch_bot_id}/logs")
+def get_watch_bot_logs(watch_bot_id: str) -> list[dict]:
+    bot = one("SELECT 1 FROM watch_bots WHERE watch_bot_id = ?", (watch_bot_id,))
+    if not bot:
+        raise HTTPException(status_code=404, detail="watch bot not found")
+    return rows(
+        "SELECT * FROM job_logs WHERE job_id = ? ORDER BY sequence DESC LIMIT 200",
+        (watch_bot_id,),
+    )
 
 
 # ─── Offline snapshot ─────────────────────────────────────────

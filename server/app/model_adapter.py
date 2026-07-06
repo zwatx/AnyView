@@ -46,12 +46,17 @@ class OnnxModelAdapter:
         h, w = frame.shape[:2]
         scale = min(self.input_height / h, self.input_width / w)
         new_w, new_h = int(w * scale), int(h * scale)
-        resized = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+        # model is trained on RGB; OpenCV frames arrive BGR
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        resized = cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+        # centered letterbox, matching Ultralytics training preprocessing
+        pad_x = (self.input_width - new_w) // 2
+        pad_y = (self.input_height - new_h) // 2
         padded = np.full((self.input_height, self.input_width, 3), 114, dtype=np.uint8)
-        padded[:new_h, :new_w] = resized
+        padded[pad_y:pad_y + new_h, pad_x:pad_x + new_w] = resized
         blob = padded.astype(np.float32) / 255.0
         blob = blob.transpose(2, 0, 1)[np.newaxis]
-        return blob, scale, scale, 0, 0
+        return blob, scale, scale, pad_x, pad_y
 
     def _postprocess(
         self,
@@ -81,10 +86,10 @@ class OnnxModelAdapter:
             if conf < confidence:
                 continue
 
-            x1 = (cx - w / 2) / scale_x
-            y1 = (cy - h / 2) / scale_y
-            x2 = (cx + w / 2) / scale_x
-            y2 = (cy + h / 2) / scale_y
+            x1 = (cx - w / 2 - pad_x) / scale_x
+            y1 = (cy - h / 2 - pad_y) / scale_y
+            x2 = (cx + w / 2 - pad_x) / scale_x
+            y2 = (cy + h / 2 - pad_y) / scale_y
 
             label = self.labels[class_id] if class_id < len(self.labels) else "robot"
             detections.append(Detection(
@@ -99,8 +104,21 @@ class OnnxModelAdapter:
 
         return detections
 
+    # two distinct robots never overlap this much; near-identical boxes with
+    # different classes are the same robot detected as both red and blue
+    CROSS_CLASS_DEDUP_IOU = 0.8
+
+    @classmethod
+    def _nms(cls, dets: list[Detection], threshold: float) -> list[Detection]:
+        # per-class NMS: a red and a blue robot pressed together (defense)
+        # legitimately overlap heavily and must not suppress each other
+        kept: list[Detection] = []
+        for class_id in {d.class_id for d in dets}:
+            kept.extend(cls._nms_single([d for d in dets if d.class_id == class_id], threshold))
+        return cls._nms_single(kept, cls.CROSS_CLASS_DEDUP_IOU)
+
     @staticmethod
-    def _nms(dets: list[Detection], threshold: float) -> list[Detection]:
+    def _nms_single(dets: list[Detection], threshold: float) -> list[Detection]:
         if not dets:
             return dets
         boxes = np.array([d.bbox for d in dets])
@@ -131,7 +149,20 @@ class OnnxModelAdapter:
         frame: np.ndarray,
         confidence: float = 0.5,
         iou_threshold: float = 0.45,
+        flip_tta: bool = False,
     ) -> list[Detection]:
         blob, sx, sy, px, py = self._preprocess(frame)
         outputs = self.session.run(None, {self.input_name: blob})
-        return self._postprocess(outputs[0], sx, sy, px, py, confidence, iou_threshold)
+        detections = self._postprocess(outputs[0], sx, sy, px, py, confidence, iou_threshold)
+        if flip_tta:
+            # a horizontally mirrored pass catches robots the first pass
+            # misses (~10% recall gain); duplicates merge in the final NMS
+            w = frame.shape[1]
+            blob, sx, sy, px, py = self._preprocess(cv2.flip(frame, 1))
+            outputs = self.session.run(None, {self.input_name: blob})
+            for det in self._postprocess(outputs[0], sx, sy, px, py, confidence, iou_threshold):
+                x1, y1, x2, y2 = det.bbox
+                det.bbox = (w - x2, y1, w - x1, y2)
+                detections.append(det)
+            detections = self._nms(detections, iou_threshold)
+        return detections

@@ -16,16 +16,21 @@ class TbaTestIn(BaseModel):
 
 
 class AppSettingsIn(BaseModel):
-    tba: TbaSettingsIn | None = None
-    inference: dict | None = None
+    # `tba` carries sync option flags (auto_create_match_slots, …);
+    # the auth key itself is set via PUT /api/settings/tba.
+    tba: dict | None = None
+    inference_defaults: dict | None = None
 
 
 class CalibrationIn(BaseModel):
     calibration_id: str | None = None
     event_key: str | None = None
     camera_label: str = "default"
+    # Normalized 0..1 [x, y] pairs; image_size (frame px dimensions) scales
+    # reprojection errors into pixels.
     image_points: list[list[float]] = []
     field_points: list[list[float]] = []
+    image_size: list[float] | None = None
 
 
 class JobRequestIn(BaseModel):
@@ -59,3 +64,5 @@ class WatchBotIn(BaseModel):
     event_key: str | None = None
     auto_track: bool = True
     settings: dict = {}
+    # deploy (start watching) immediately after creating
+    start: bool = True
