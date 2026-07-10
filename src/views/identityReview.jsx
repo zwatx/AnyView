@@ -40,13 +40,20 @@ function IdrCrop({ src, alt }) {
   const [big, setBig] = React.useState(false);
   if (gone) return null;
   return (
-    <img
-      src={src}
-      alt={alt || ""}
-      className={`idr-crop${big ? " big" : ""}`}
+    <button
+      type="button"
+      className="idr-crop-button"
+      aria-label={`${big ? "Reduce" : "Enlarge"} ${alt || "robot"} crop`}
+      aria-pressed={big}
       onClick={() => setBig((b) => !b)}
-      onError={() => setGone(true)}
-    />
+    >
+      <img
+        src={src}
+        alt={alt || ""}
+        className={`idr-crop${big ? " big" : ""}`}
+        onError={() => setGone(true)}
+      />
+    </button>
   );
 }
 
@@ -415,7 +422,7 @@ export function IdentityReviewView({ jobId }) {
                           <div className="idr-crop-strip">
                             {pre.length === 0
                               ? <div className="idr-nocrop sm">—</div>
-                              : pre.map((f) => <IdrCrop key={f} src={cropSrc(f)} alt="before" />)}
+                              : pre.map((f) => <IdrCrop key={f} src={cropSrc(f)} alt={`robot ${robot?.label ?? tid} before identity risk`} />)}
                           </div>
                           <div className="idr-crop-cap">before</div>
                         </div>
@@ -424,7 +431,7 @@ export function IdentityReviewView({ jobId }) {
                           <div className="idr-crop-strip">
                             {post.length === 0
                               ? <div className="idr-nocrop sm">—</div>
-                              : post.map((f) => <IdrCrop key={f} src={cropSrc(f)} alt="after" />)}
+                              : post.map((f) => <IdrCrop key={f} src={cropSrc(f)} alt={`robot ${robot?.label ?? tid} after identity risk`} />)}
                           </div>
                           <div className="idr-crop-cap">after</div>
                         </div>
