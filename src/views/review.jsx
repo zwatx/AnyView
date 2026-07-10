@@ -417,6 +417,11 @@ function ReviewWorkspace({ match, job, defaultPanels }) {
               action={<button className="btn sm" onClick={retryFailedRequests}>Retry</button>}
             />
           )}
+          {videoError && (
+            <Note icon="warn" title="Video preview couldn't be loaded"
+              detail="The source may still be appearing locally or may use an unsupported codec."
+              action={<button className="btn sm" onClick={() => setVideoFailureFor(null)}>Retry preview</button>} />
+          )}
           <div className={`review-stage n${Math.min(4, Math.max(1, order.length))}`}>
             {stageBusy && <Empty title="Loading match data…" />}
 

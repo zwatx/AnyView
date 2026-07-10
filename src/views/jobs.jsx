@@ -301,6 +301,9 @@ export function JobDetailView({ id }) {
                       sub={previewError
                         ? "The video file could not be loaded. It may still be encoding, missing, or using an unsupported codec."
                         : "This job was queued from a remote source. The video appears here once it is available locally."}
+                      action={previewError && (
+                        <button className="btn sm" onClick={() => setPreviewFailureFor(null)}>Retry preview</button>
+                      )}
                     />
                   )}
                 </div>
