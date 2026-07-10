@@ -1095,10 +1095,17 @@ def retry_job(job_id: str) -> dict[str, object]:
         raise HTTPException(status_code=409, detail="active or completed jobs cannot be retried")
     now = utcnow()
     with tx() as conn:
-        conn.execute(
-            "UPDATE inference_jobs SET status = 'queued', progress = 0, error = NULL, updated_at = ? WHERE job_id = ?",
+        updated = conn.execute(
+            """
+            UPDATE inference_jobs
+            SET status = 'queued', progress = 0, error = NULL, updated_at = ?
+            WHERE job_id = ?
+              AND status IN ('queued', 'queued_for_remote', 'failed', 'cancelled')
+            """,
             (now, job_id),
         )
+        if updated.rowcount != 1:
+            raise HTTPException(status_code=409, detail="job became active before retry")
         _append_job_log(conn, job_id, "info", "Retry queued")
     params = loads(job.get("params_json", "{}"), {})
     source_ref = job.get("source_ref") or params.get("video_path")
