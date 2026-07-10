@@ -1,8 +1,14 @@
-fastapi==0.124.2
+fastapi==0.139.0
+starlette==1.3.1
 uvicorn[standard]==0.38.0
 httpx==0.28.1
-python-multipart==0.0.20
+# Starlette's current TestClient uses the independently versioned httpx2 API.
+httpx2==2.5.0
+python-multipart==0.0.32
 numpy>=2.0
-opencv-python>=4.10
+# The evidence pass uses CSRT, which is part of OpenCV's contrib modules. Keep
+# exactly one headless OpenCV wheel installed so cv2 is not assembled from two
+# conflicting packages and server environments do not pull GUI dependencies.
+opencv-contrib-python-headless>=4.10,<5
 onnxruntime>=1.20
 yt-dlp>=2025.1.1
