@@ -17,7 +17,7 @@
 <!-- Optional: issue numbers this plan closes on ship, e.g. content="3,7". They
      auto-close when the plan is marked done (`lab done … --commit`). -->
 <meta name="thelab:addresses" content="">
-<meta name="thelab:version" content="2">
+<meta name="thelab:version" content="3">
 <meta name="thelab:hosted-url" content="https://thelab.wilsonzach.com/project/frc-strategy-scout/review/frc-strategy-scout-full-codebase-audit-july-2026">
 <script type="application/json" id="thelab-findings">
 [
@@ -118,7 +118,7 @@
   <section class="plan-links">
     <div class="tbl-scroll"><table class="data">
       <tr><td>Project</td><td>FRC Strategy Scout</td></tr>
-      <tr><td>Version</td><td id="thelab-version">v2</td></tr>
+      <tr><td>Version</td><td id="thelab-version">v3</td></tr>
       <tr><td>Status</td><td><span class="status st-active">active</span> · 2026-07-09</td></tr>
     </table></div>
   </section>
@@ -128,14 +128,14 @@
   <div class="callout"><strong>Audit target.</strong> The dirty <code>master</code> worktree over <code>2760ecb43ff43eb7b8650705ec18071c9cac9482</code>, inspected on 2026-07-09. No prior project-specific Lab review existed, so the last clean local commit is the explicit “last looked” baseline; uncommitted work is included.</div>
 
   <h2>Remediation progress — July 9</h2>
-  <p>The audit remains the historical assessment of the original baseline. Implementation is now proceeding on <code>codex/audit-remediation-cleanup</code>; <strong>28 of 39 issues are closed</strong> with commit evidence and 11 remain open.</p>
+  <p>The audit remains the historical assessment of the original baseline. Implementation is now proceeding on <code>codex/audit-remediation-cleanup</code>; <strong>30 of 39 issues are closed</strong> with commit evidence and 9 remain open.</p>
   <div class="tbl-scroll"><table class="data">
     <thead><tr><th>Control</th><th>Current state</th></tr></thead>
     <tbody>
-      <tr><td>Verification</td><td>91 backend tests, Ruff, ESLint, production build, concurrent API stress, and targeted browser checks pass.</td></tr>
+      <tr><td>Verification</td><td>92 backend tests, Ruff, ESLint, production build, concurrent API stress, and targeted browser checks pass.</td></tr>
       <tr><td>Git hygiene</td><td>The worktree is clean; repository changes are committed on the remediation branch and machine-specific launch settings remain in a named local stash.</td></tr>
       <tr><td>Owner commit policy</td><td>Every new remediation commit is independently verified at <strong>100 changed lines or fewer</strong>.</td></tr>
-      <tr><td>Latest closures</td><td>#24 now uses a shared truthful heatmap density domain; #26 serializes and flushes the latest scouting note before navigation.</td></tr>
+      <tr><td>Latest closures</td><td>#16 exposes only honored tracking controls; #24 shares a truthful heatmap density domain; #26 flushes scouting notes before navigation; #32 gates field views on actual projection.</td></tr>
     </tbody>
   </table></div>
 
