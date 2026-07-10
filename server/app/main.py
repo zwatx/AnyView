@@ -1075,30 +1075,10 @@ def _reject_over_capacity(job_id: str) -> None:
     )
 
 
-def _queue_remote_job_request(job_id: str, payload: JobRequestIn, now: str) -> None:
+def _reject_unavailable_inference(job_id: str, detail: str, status_code: int = 503) -> None:
     with tx() as conn:
-        conn.execute(
-            """
-            INSERT INTO job_requests
-              (request_id, source_type, event_key, match_key, source_url, upload_path,
-               calibration_id, model_id, params_json, status, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                job_id,
-                payload.source_type,
-                payload.event_key,
-                payload.match_key,
-                payload.source_url,
-                payload.upload_path,
-                payload.calibration_id,
-                payload.model_id,
-                dumps(payload.params),
-                "queued_for_remote",
-                now,
-                now,
-            ),
-        )
+        conn.execute("DELETE FROM inference_jobs WHERE job_id = ?", (job_id,))
+    raise HTTPException(status_code=status_code, detail=detail)
 
 
 @app.post("/api/jobs")
@@ -1145,19 +1125,24 @@ def create_job(payload: JobRequestIn) -> dict[str, object]:
                     now, now,
                 ),
             )
-    if tba_match_key and settings.model_path.exists():
+    if not settings.model_path.exists():
+        _reject_unavailable_inference(
+            job_id,
+            "local inference model is unavailable; cloud inference is not configured",
+        )
+    if tba_match_key:
         if not inference_executor.submit(
             job_id, _run_tba_video_job, job_id, payload, tba_match_key
         ):
             _reject_over_capacity(job_id)
-    elif payload.upload_path and settings.model_path.exists():
+    elif payload.upload_path:
         if not _start_local_video_job(job_id, payload):
             _reject_over_capacity(job_id)
-    elif payload.source_url and settings.model_path.exists():
+    elif payload.source_url:
         if not _start_url_video_job(job_id, payload):
             _reject_over_capacity(job_id)
     else:
-        _queue_remote_job_request(job_id, payload, now)
+        _reject_unavailable_inference(job_id, "a video upload or URL is required", 400)
     return {"ok": True, "job_id": job_id}
 
 
@@ -1536,38 +1521,11 @@ def get_track_points(
 
 @app.post("/api/job-requests")
 def create_job_request_for_remote_sync(payload: JobRequestIn) -> dict[str, object]:
-    request_id = f"req_{uuid4().hex}"
-    now = utcnow()
-    with _job_source_lock:
-        if payload.upload_path:
-            upload_path = _owned_file_path(payload.upload_path, settings.upload_dir)
-            if upload_path is None:
-                raise HTTPException(status_code=400, detail="upload_path must reference a file created by /api/uploads")
-            payload = payload.model_copy(update={"upload_path": str(upload_path)})
-        with tx() as conn:
-            conn.execute(
-                """
-                INSERT INTO job_requests
-                  (request_id, source_type, event_key, match_key, source_url, upload_path,
-                   calibration_id, model_id, params_json, status, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    request_id,
-                    payload.source_type,
-                    payload.event_key,
-                    payload.match_key,
-                    payload.source_url,
-                    payload.upload_path,
-                    payload.calibration_id,
-                    payload.model_id,
-                    dumps(payload.params),
-                    "queued_for_remote",
-                    now,
-                    now,
-                ),
-            )
-    return {"ok": True, "request_id": request_id}
+    del payload
+    raise HTTPException(
+        status_code=501,
+        detail="cloud inference requests are not available in this local-only build",
+    )
 
 
 # ─── Uploads ──────────────────────────────────────────────────
