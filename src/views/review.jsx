@@ -319,6 +319,45 @@ const RobotStatusTable = React.memo(function RobotStatusTable({
   );
 });
 
+const DetectionCount = React.memo(function DetectionCount({
+  clock, detData, videoOffset, confMin,
+}) {
+  const time = usePlaybackTime(clock);
+  const frame = detData ? findFrameAtTime(detData.frames, time + videoOffset) : null;
+  const detections = frame?.detections || [];
+  let visible = 0;
+  for (const detection of detections) {
+    if (detection.confidence >= confMin) visible += 1;
+  }
+  return <>{visible}/{detections.length} in frame</>;
+});
+
+const PlaybackStatusSection = React.memo(function PlaybackStatusSection({
+  clock, robots, match, videoOffset,
+}) {
+  const time = usePlaybackTime(clock);
+  const inFrame = robots
+    .map((robot) => ({ robot, point: pathPointAt(robot.path, time) }))
+    .filter(({ point }) => point && Math.abs(point.t - time) <= 1.0);
+  const meanConfidence = inFrame.length
+    ? inFrame.reduce((sum, { point }) => sum + (point.conf || 0), 0) / inFrame.length
+    : null;
+  const phase = rebuiltPhaseAt(time, match);
+  return (
+    <Section title={`At t = ${fmtTime(time)}`}>
+      <div className="kv" style={{ padding: "9px 12px" }}>
+        <span className="k">Phase</span><span className="v">{phase.name}</span>
+        <span className="k">Robots in frame</span><span className="v">{inFrame.length}</span>
+        <span className="k">Mean confidence</span>
+        <span className="v">{meanConfidence == null ? "—" : meanConfidence.toFixed(2)}</span>
+        {videoOffset > 0 && (<>
+          <span className="k">Video offset</span><span className="v">+{videoOffset.toFixed(1)}s</span>
+        </>)}
+      </div>
+    </Section>
+  );
+});
+
 function ReviewWorkspace({ match, job, defaultPanels }) {
   const { query, setQuery } = useRoute();
   const tracksRequest = useRobotTracks(job.status === "complete" ? { jobId: job.id } : null);
@@ -394,7 +433,6 @@ function ReviewWorkspace({ match, job, defaultPanels }) {
   // ── master clock ──
   const videoRef = React.useRef(null);
   const [clock] = React.useState(() => createPlaybackClock(Math.max(0, Number(query.t) || 0)));
-  const t = usePlaybackTime(clock);
   const [playing, setPlaying] = React.useState(false);
 
   const videoVisible = hasVideo && order.includes("video");
@@ -489,13 +527,6 @@ function ReviewWorkspace({ match, job, defaultPanels }) {
     () => robots.filter((robot) => !hidden.has(robot.id)),
     [robots, hidden],
   );
-  const inFrame = visibleRobots
-    .map((r) => ({ r, p: pathPointAt(r.path, t) }))
-    .filter(({ p }) => p && Math.abs(p.t - t) <= 1.0);
-  const meanConf = inFrame.length
-    ? inFrame.reduce((s, { p }) => s + (p.conf || 0), 0) / inFrame.length
-    : null;
-
   // Segments grouped by local track id (suffix of the full track_id), so the
   // overlay can resolve a detection's team at the current frame.
   const segsByTid = React.useMemo(() => {
@@ -514,11 +545,6 @@ function ReviewWorkspace({ match, job, defaultPanels }) {
     return seg?.team_key ? String(seg.team_key).replace(/^frc/, "") : null;
   }, [segsByTid]);
 
-  const videoTime = t + videoOffset;
-  const currentFrame = detData ? findFrameAtTime(detData.frames, videoTime) : null;
-  const currentDets = currentFrame?.detections || [];
-  const visibleDets = currentDets.filter((d) => d.confidence >= confMin);
-  const phase = rebuiltPhaseAt(t, match);
   const heatPhase = PHASE_ITEMS.some((p) => p.id === query.phase) ? query.phase : "all";
   const setHeatPhase = React.useCallback(
     (value) => setQuery({ phase: value === "all" ? null : value }),
@@ -699,7 +725,9 @@ function ReviewWorkspace({ match, job, defaultPanels }) {
                   <div className="row">
                     <span className="l">Confidence ≥ {confMin.toFixed(2)}</span>
                     <span className="grow" />
-                    <span className="mono muted" style={{ fontSize: 11 }}>{visibleDets.length}/{currentDets.length} in frame</span>
+                    <span className="mono muted" style={{ fontSize: 11 }}>
+                      <DetectionCount clock={clock} detData={detData} videoOffset={videoOffset} confMin={confMin} />
+                    </span>
                   </div>
                   <input type="range" min="0" max="1" step="0.01" value={confMin} onChange={(e) => setConfMin(+e.target.value)} />
                 </label>
@@ -725,16 +753,12 @@ function ReviewWorkspace({ match, job, defaultPanels }) {
           )}
 
           {hasField && (
-            <Section title={`At t = ${fmtTime(t)}`}>
-              <div className="kv" style={{ padding: "9px 12px" }}>
-                <span className="k">Phase</span><span className="v">{phase.name}</span>
-                <span className="k">Robots in frame</span><span className="v">{inFrame.length}</span>
-                <span className="k">Mean confidence</span><span className="v">{meanConf == null ? "—" : meanConf.toFixed(2)}</span>
-                {videoOffset > 0 && (<>
-                  <span className="k">Video offset</span><span className="v">+{videoOffset.toFixed(1)}s</span>
-                </>)}
-              </div>
-            </Section>
+            <PlaybackStatusSection
+              clock={clock}
+              robots={visibleRobots}
+              match={match}
+              videoOffset={videoOffset}
+            />
           )}
 
           <Section title="Job">
