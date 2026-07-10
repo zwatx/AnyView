@@ -10,6 +10,13 @@ import { useMyTeam, setMyTeam } from "../team.js";
 import { useData } from "../store.jsx";
 import { formatBytes } from "../util.js";
 
+function supportedTbaOptions(options = {}) {
+  return {
+    auto_create_match_slots: options.auto_create_match_slots !== false,
+    pull_youtube_urls: options.pull_youtube_urls !== false,
+  };
+}
+
 export function SettingsView() {
   const data = useData();
   const [theme, setTheme] = useTheme();
@@ -18,10 +25,10 @@ export function SettingsView() {
   const [storageRows, setStorageRows] = React.useState([]);
   const [savingSettings, setSavingSettings] = React.useState(false);
   const [cleaningOrphans, setCleaningOrphans] = React.useState(false);
+  const [savedSettings, setSavedSettings] = React.useState(null);
   const [tbaOptions, setTbaOptions] = React.useState({
     auto_create_match_slots: true,
     pull_youtube_urls: true,
-    pull_rankings_opr_dpr: false,
   });
   const [inferenceDefaults, setInferenceDefaults] = React.useState({
     confidence: 0.5,
@@ -49,8 +56,17 @@ export function SettingsView() {
           lastTest: d.tba?.last_test || null,
           lastSync: d.tba?.last_sync || null,
         }));
-        setTbaOptions((prev) => ({ ...prev, ...(d.tba?.options || {}) }));
-        setInferenceDefaults((prev) => ({ ...prev, ...(d.inference_defaults || {}) }));
+        const nextTba = supportedTbaOptions(d.tba?.options);
+        const nextInference = {
+          confidence: 0.5,
+          iou_threshold: 0.55,
+          max_width: 960,
+          max_fps: 20,
+          ...(d.inference_defaults || {}),
+        };
+        setTbaOptions(nextTba);
+        setInferenceDefaults(nextInference);
+        setSavedSettings(JSON.stringify({ tba: nextTba, inference: nextInference }));
         setStorageRows(d.storage || []);
         setModelInfo((prev) => ({ ...prev, ...(d.model || {}) }));
       })
@@ -89,13 +105,30 @@ export function SettingsView() {
     }
   };
 
-  const syncTba = async () => {
-    if (tbaKey.trim()) {
-      const saved = await saveTbaKey();
-      if (!saved) return;
+  const persistSettings = async () => {
+    const key = tbaKey.trim();
+    if (key) {
+      const keyResult = await apiPut("/api/settings/tba", { auth_key: key });
+      setTbaState((prev) => ({ ...prev, configured: !!keyResult.tba?.tba_key_configured }));
+      setTbaKey("");
     }
+    const d = await apiPut("/api/settings", {
+      tba: tbaOptions,
+      inference_defaults: inferenceDefaults,
+    });
+    const nextTba = supportedTbaOptions(d.tba?.options);
+    const nextInference = { ...inferenceDefaults, ...(d.inference_defaults || {}) };
+    setTbaOptions(nextTba);
+    setInferenceDefaults(nextInference);
+    setStorageRows(d.storage || []);
+    setSavedSettings(JSON.stringify({ tba: nextTba, inference: nextInference }));
+    return d;
+  };
+
+  const syncTba = async () => {
     setTbaState((prev) => ({ ...prev, syncing: true }));
     try {
+      await persistSettings();
       const d = await apiPost("/api/tba/sync", { year: new Date().getFullYear() });
       setTbaState((prev) => ({ ...prev, syncing: false, lastSync: d, configured: d.ok ? true : prev.configured }));
       if (d.ok) {
@@ -113,10 +146,7 @@ export function SettingsView() {
   const saveSettings = async () => {
     setSavingSettings(true);
     try {
-      const d = await apiPut("/api/settings", { tba: tbaOptions, inference_defaults: inferenceDefaults });
-      setTbaOptions((prev) => ({ ...prev, ...(d.tba?.options || {}) }));
-      setInferenceDefaults((prev) => ({ ...prev, ...(d.inference_defaults || {}) }));
-      setStorageRows(d.storage || []);
+      await persistSettings();
       toast.success("Settings saved");
     } catch (error) {
       toast.error("Could not save settings", { description: String(error.message || error) });
@@ -158,6 +188,10 @@ export function SettingsView() {
   };
 
   const tbaConnected = tbaState.lastTest?.ok || tbaState.configured;
+  const settingsSnapshot = JSON.stringify({ tba: tbaOptions, inference: inferenceDefaults });
+  const settingsDirty = Boolean(tbaKey.trim()) || (
+    savedSettings !== null && settingsSnapshot !== savedSettings
+  );
   const lastSyncText = tbaState.lastSync?.ok
     ? `last sync ${new Date(tbaState.lastSync.synced_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} · ${tbaState.lastSync.events} events cached`
     : tbaState.lastTest?.message || "No successful TBA sync yet";
@@ -170,8 +204,8 @@ export function SettingsView() {
           <div className="lede">API keys, model, defaults, storage</div>
         </div>
         <div className="tail">
-          <button className="btn primary" onClick={saveSettings} disabled={savingSettings}>
-            <Icon name="check" size={12} /> {savingSettings ? "Saving…" : "Save"}
+          <button className="btn primary" onClick={saveSettings} disabled={savingSettings || !settingsDirty}>
+            <Icon name="check" size={12} /> {savingSettings ? "Saving…" : settingsDirty ? "Save" : "Saved"}
           </button>
         </div>
       </div>
@@ -243,9 +277,6 @@ export function SettingsView() {
                 </Checkbox>
                 <Checkbox checked={tbaOptions.pull_youtube_urls} onChange={(v) => setTbaOptions((p) => ({ ...p, pull_youtube_urls: v }))}>
                   Pull YouTube URLs from <code>match.youtube_videos</code> for tracking
-                </Checkbox>
-                <Checkbox checked={tbaOptions.pull_rankings_opr_dpr} onChange={(v) => setTbaOptions((p) => ({ ...p, pull_rankings_opr_dpr: v }))}>
-                  Pull rankings + OPR/DPR (schedule + results plan only)
                 </Checkbox>
               </div>
             </div>
