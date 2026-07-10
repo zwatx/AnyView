@@ -372,7 +372,7 @@ def test_ambiguous_overlap_keeps_unambiguous_third_robot():
     left_id = start_ids[(0.4, 0.5)]
     right_id = start_ids[(0.42, 0.5)]
 
-    tracks = tracker.update(1, [
+    tracker.update(1, [
         det("red", 0.41, 0.495),
         det("red", 0.41, 0.505),
         det("red", 0.90, 0.90),
