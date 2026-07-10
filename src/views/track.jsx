@@ -9,6 +9,7 @@ import { Icon } from "../icons.jsx";
 import { Link, useRoute } from "../router.jsx";
 import { apiGet, apiPost, apiUpload } from "../api.js";
 import { Segmented, Checkbox, StatusOf } from "../primitives.jsx";
+import { EventPicker, MatchPicker } from "../picker.jsx";
 import { useData, deployWatchBot } from "../store.jsx";
 
 export function TrackView() {
@@ -16,12 +17,20 @@ export function TrackView() {
   const { query, navigate } = useRoute();
 
   const routedMatch = query.match ? data.matches.find((m) => m.id === query.match || m.key === query.match) : null;
-  const [source, setSource] = React.useState(() =>
-    (["upload", "youtube", "watch"].includes(query.source) ? query.source : "upload"));
+  const [sourceChoice, setSourceChoice] = React.useState(() => {
+    if (["tba", "upload", "youtube", "watch"].includes(query.source)) return query.source;
+    return routedMatch?.has_video ? "tba" : "upload";
+  });
+  const [sourceWasChosen, setSourceWasChosen] = React.useState(
+    () => ["tba", "upload", "youtube", "watch"].includes(query.source),
+  );
+  const setSourceManual = (s) => { setSourceWasChosen(true); setSourceChoice(s); };
   const [eventId, setEventId] = React.useState(query.event || routedMatch?.event_id || "");
-  const [matchId, setMatchId] = React.useState(routedMatch?.id || "");
-  const [calMode, setCalMode] = React.useState("none");
+  const [selectedMatchId, setMatchId] = React.useState(routedMatch?.id || "");
+  const appliedRoutedMatch = React.useRef(routedMatch?.id || null);
+  const [calModeChoice, setCalMode] = React.useState("none");
   const [calId, setCalId] = React.useState("");
+  const [confirmedCrossEventCalId, setConfirmedCrossEventCalId] = React.useState("");
   const [detect, setDetect] = React.useState(true);
   const [autoPair, setAutoPair] = React.useState(true);
   const [writeAnnotated, setWriteAnnotated] = React.useState(true);
@@ -39,16 +48,32 @@ export function TrackView() {
 
   const ev = data.getEvent(eventId);
   const eventMatches = data.matchesOf(eventId);
+  const selectedMatch = selectedMatchId ? data.getMatch(selectedMatchId) : null;
+  const matchObj = selectedMatch && (!eventId || selectedMatch.event_id === eventId) ? selectedMatch : null;
+  const matchId = matchObj?.id || "";
+  const matchHasVideo = !!matchObj?.has_video;
   const calibrations = data.calibrations.filter((c) => !c.draft);
+  const matchingCalibrations = eventId ? calibrations.filter((c) => c.event_id === eventId) : [];
+  const otherCalibrations = eventId ? calibrations.filter((c) => c.event_id !== eventId) : calibrations;
   const hasCalibrations = calibrations.length > 0;
+  const calMode = calModeChoice === "existing" && !hasCalibrations ? "none" : calModeChoice;
+  const selectedCalibration = calibrations.find((c) => c.id === calId) || null;
+  const source = sourceWasChosen
+    ? sourceChoice
+    : (matchHasVideo ? "tba" : (sourceChoice === "tba" ? "upload" : sourceChoice));
 
   // Routed match/event may arrive after the snapshot loads.
   React.useEffect(() => {
-    if (routedMatch && !matchId) {
-      setEventId(routedMatch.event_id);
-      setMatchId(routedMatch.id);
+    if (routedMatch && appliedRoutedMatch.current !== routedMatch.id) {
+      appliedRoutedMatch.current = routedMatch.id;
+      const timer = window.setTimeout(() => {
+        setEventId(routedMatch.event_id);
+        setMatchId(routedMatch.id);
+      }, 0);
+      return () => window.clearTimeout(timer);
     }
-  }, [routedMatch, matchId]);
+    return undefined;
+  }, [routedMatch]);
 
   React.useEffect(() => {
     let cancelled = false;
@@ -64,24 +89,28 @@ export function TrackView() {
       .catch(() => {});
     return () => { cancelled = true; };
   }, []);
-  React.useEffect(() => {
-    if (calMode === "existing" && !hasCalibrations) setCalMode("none");
-    if (calMode === "existing" && !calId && hasCalibrations) setCalId(calibrations[0].id);
-  }, [calMode, hasCalibrations, calId, calibrations]);
-  React.useEffect(() => {
-    if (matchId && eventId && !eventMatches.some((m) => m.id === matchId)) setMatchId("");
-  }, [eventMatches, matchId, eventId]);
-
   const pickFile = (file) => {
     if (!file) return;
     setSelectedFile(file);
     setQueueState({ busy: false, error: "" });
   };
 
+  const chooseCalibration = (calibration) => {
+    const mismatched = eventId && calibration.event_id !== eventId;
+    if (mismatched && !window.confirm(
+      `${calibration.id} belongs to ${calibration.venue}, not ${ev?.code || eventId}.\n\nReuse it only when the camera position and crop are genuinely identical.`,
+    )) return;
+    setCalId(calibration.id);
+    setConfirmedCrossEventCalId(mismatched ? calibration.id : "");
+  };
+
   const queueJob = async () => {
     setQueueState({ busy: true, error: "" });
     try {
       if (calMode === "existing" && !calId) throw new Error("Choose a calibration or switch to no top-down.");
+      if (calMode === "existing" && eventId && selectedCalibration?.event_id !== eventId && confirmedCrossEventCalId !== calId) {
+        throw new Error("Confirm and reselect the cross-event calibration before starting this job.");
+      }
 
       if (source === "watch") {
         if (!sourceUrl.trim()) throw new Error("Paste a stream URL first.");
@@ -104,6 +133,11 @@ export function TrackView() {
         return;
       }
 
+      if (source === "tba") {
+        if (!matchId) throw new Error("Pick a match so its TBA video can be used.");
+        if (!matchHasVideo) throw new Error("This match has no TBA video link — choose Upload or YouTube.");
+      }
+
       let uploadPath = null;
       let uploadName = null;
       if (source === "upload") {
@@ -113,7 +147,7 @@ export function TrackView() {
         const upload = await apiUpload("/api/uploads", form);
         uploadPath = upload.path;
         uploadName = upload.filename;
-      } else if (!sourceUrl.trim()) {
+      } else if (source === "youtube" && !sourceUrl.trim()) {
         throw new Error("Paste a YouTube URL first.");
       }
 
@@ -121,7 +155,7 @@ export function TrackView() {
         source_type: source,
         event_key: eventId || null,
         match_key: matchId || null,
-        source_url: source === "upload" ? uploadName : sourceUrl.trim(),
+        source_url: source === "upload" ? uploadName : source === "youtube" ? sourceUrl.trim() : null,
         upload_path: uploadPath,
         calibration_id: calMode === "existing" ? calId || null : null,
         model_id: "yolo11m",
@@ -158,13 +192,40 @@ export function TrackView() {
         <div className="form-page">
           <div className="form-sec">
             <div className="t">Video source</div>
-            <div className="d">Upload a recording, point at a YouTube VOD, or watch a live stream for match starts.</div>
+            <div className="d">Use the TBA video for a scheduled match, upload a recording, point at a YouTube VOD, or watch a live stream.</div>
             <div className="col" style={{ gap: 12 }}>
-              <Segmented value={source} onChange={setSource} items={[
+              <Segmented value={source} onChange={setSourceManual} items={[
+                { id: "tba", label: "TBA video" },
                 { id: "upload", label: "Upload file" },
                 { id: "youtube", label: "YouTube link" },
                 { id: "watch", label: "Watch a stream" },
               ]} />
+              {source === "tba" && (
+                matchHasVideo ? (
+                  <div className="note">
+                    <Icon name="link" size={16} />
+                    <div>
+                      <strong>Using the TBA video for {matchObj.label}</strong>
+                      <p>
+                        The YouTube VOD linked on The Blue Alliance is downloaded at up to 1080p and cached locally,
+                        so event + match number is all you need. Enable match-bounds detection below to trim pre-match padding.
+                      </p>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="note">
+                    <Icon name="info" size={16} />
+                    <div>
+                      <strong>{matchId ? "No TBA video for this match" : "Pick a match below"}</strong>
+                      <p>
+                        {matchId
+                          ? "The Blue Alliance has no video link for this match yet. Upload a file or paste a YouTube URL instead."
+                          : "Choose an event and match with a TBA video link below, or switch to Upload / YouTube."}
+                      </p>
+                    </div>
+                  </div>
+                )
+              )}
               {source === "upload" && (
                 <div
                   className={`dropzone ${dragOver ? "over" : ""}`}
@@ -218,20 +279,37 @@ export function TrackView() {
             <div className="form-grid">
               <label className="field">
                 <span className="l">Event</span>
-                <select className="input" value={eventId} onChange={(e) => setEventId(e.target.value)}>
-                  <option value="">— no event selected —</option>
-                  {data.events.map((e) => <option key={e.id} value={e.id}>{e.code} — {e.name}</option>)}
-                </select>
+                <EventPicker
+                  value={eventId || null}
+                  onChange={(id) => {
+                    const next = id || "";
+                    if (next !== eventId) {
+                      setMatchId("");
+                      setCalId("");
+                      setConfirmedCrossEventCalId("");
+                    }
+                    setEventId(next);
+                  }}
+                  events={data.eventChoices(eventId)}
+                  placeholder="No event — pair later"
+                  clearLabel="No event"
+                />
                 <span className="help">{ev ? `${ev.matches_played}/${ev.matches_total} matches played · ${ev.tracked} tracked` : "You can queue without event metadata and pair it later"}</span>
               </label>
               <label className="field">
                 <span className="l">Match</span>
-                <select className="input" value={matchId} onChange={(e) => setMatchId(e.target.value)} disabled={!eventId}>
-                  <option value="">{eventId ? "— pair later from the schedule —" : "— select an event first —"}</option>
-                  {eventMatches.map((m) => (
-                    <option key={m.id} value={m.id}>{m.label} · R {m.red.join(", ")} · B {m.blue.join(", ")}</option>
-                  ))}
-                </select>
+                <MatchPicker
+                  value={matchId || null}
+                  onChange={(id) => setMatchId(id || "")}
+                  disabled={!eventId}
+                  groups={[
+                    { label: "Played · not tracked yet", matches: eventMatches.filter((m) => m.played && !m.tracked) },
+                    { label: "Already tracked", matches: eventMatches.filter((m) => m.tracked) },
+                    { label: "Upcoming", matches: eventMatches.filter((m) => !m.played) },
+                  ]}
+                  placeholder={eventId ? "Pair later from the schedule" : "Select an event first"}
+                  clearLabel="Pair later"
+                />
               </label>
             </div>
           </div>
@@ -240,7 +318,13 @@ export function TrackView() {
             <div className="t">Calibration</div>
             <div className="d">Maps camera pixels to field positions — required for top-down replay, autos, and heatmaps.</div>
             <div className="col" style={{ gap: 10 }}>
-              <Segmented value={calMode} onChange={setCalMode} items={[
+              <Segmented value={calMode} onChange={(mode) => {
+                setCalMode(mode);
+                if (mode === "existing" && !calId) {
+                  setCalId(matchingCalibrations[0]?.id || "");
+                  setConfirmedCrossEventCalId("");
+                }
+              }} items={[
                 { id: "none", label: "No top-down" },
                 { id: "existing", label: "Use existing", count: calibrations.length },
               ]} />
@@ -252,6 +336,12 @@ export function TrackView() {
               )}
               {calMode === "existing" && (
                 hasCalibrations ? (
+                  <div className="col" style={{ gap: 8 }}>
+                  {eventId && matchingCalibrations.length === 0 && (
+                    <div className="muted" style={{ fontSize: 12 }}>
+                      No calibration matches {ev?.code || eventId}. Other-event calibrations require an explicit reuse confirmation.
+                    </div>
+                  )}
                   <table className="tbl">
                     <thead><tr>
                       <th style={{ width: 26 }} />
@@ -261,14 +351,17 @@ export function TrackView() {
                       <th style={{ width: 100 }}>Status</th>
                     </tr></thead>
                     <tbody>
-                      {calibrations.map((c) => (
-                        <tr key={c.id} className={`rowlink ${calId === c.id ? "selected" : ""}`} onClick={() => setCalId(c.id)}>
+                      {[...matchingCalibrations, ...otherCalibrations].map((c) => (
+                        <tr key={c.id} className={`rowlink ${calId === c.id ? "selected" : ""}`} onClick={() => chooseCalibration(c)}>
                           <td>
-                            <span style={{
-                              width: 12, height: 12, display: "inline-block", borderRadius: "50%",
-                              border: `1.5px solid ${calId === c.id ? "var(--accent)" : "var(--border-2)"}`,
-                              background: calId === c.id ? "var(--accent)" : "transparent",
-                            }} />
+                            <input
+                              type="radio"
+                              name="calibration"
+                              checked={calId === c.id}
+                              aria-label={`Use calibration ${c.id}`}
+                              onChange={() => chooseCalibration(c)}
+                              onClick={(event) => event.stopPropagation()}
+                            />
                           </td>
                           <td>
                             <span className="mono primary">{c.id}</span>
@@ -276,11 +369,12 @@ export function TrackView() {
                           </td>
                           <td><span className="mono">{c.points}</span></td>
                           <td><span className="mono">{c.rms?.toFixed(2) ?? "—"} px</span></td>
-                          <td><StatusOf status={c.verified ? "verified" : "unverified"} /></td>
+                          <td><StatusOf status={eventId && c.event_id !== eventId ? "other event" : c.verified ? "verified" : "unverified"} /></td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
+                  </div>
                 ) : (
                   <div className="row muted" style={{ fontSize: 12, justifyContent: "space-between" }}>
                     <span>No saved calibrations yet.</span>

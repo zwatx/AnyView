@@ -39,6 +39,8 @@ const ICONS = {
   pause_sm:  <g fill="currentColor" stroke="none"><rect x="5" y="3" width="2" height="10"/><rect x="9" y="3" width="2" height="10"/></g>,
   eyeoff:    <path d="M2 2l12 12M3 5.5c-.8.9-1.5 2.5-1.5 2.5s2.5 5 6.5 5c1.4 0 2.6-.5 3.6-1.2M6 3.6A6.5 6.5 0 0 1 8 3.5c4 0 6.5 5 6.5 5s-.6 1.2-1.7 2.4M6.4 6.4a2 2 0 0 0 2.6 2.6"/>,
   arrow_r:   <path d="M3 8h10M9 4l4 4-4 4"/>,
+  star:      <path d="M8 1.8l1.9 3.9 4.3.6-3.1 3 .7 4.3L8 11.6l-3.8 2 .7-4.3-3.1-3 4.3-.6L8 1.8Z"/>,
+  starfill:  <path d="M8 1.8l1.9 3.9 4.3.6-3.1 3 .7 4.3L8 11.6l-3.8 2 .7-4.3-3.1-3 4.3-.6L8 1.8Z" fill="currentColor"/>,
 };
 
 export function Icon({ name, size = 14, style, className, strokeWidth = 1.3 }) {

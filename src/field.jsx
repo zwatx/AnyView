@@ -149,5 +149,6 @@ export function HeatmapLayer({ points, alliance = null, resolution = 50, intensi
       );
     }
   }
-  return <g style={{ mixBlendMode: "screen" }}>{cells}</g>;
+  // screen brightens into dark carpet; multiply darkens into the light one
+  return <g className="heat-layer">{cells}</g>;
 }

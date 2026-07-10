@@ -2,6 +2,7 @@
 
 import { Link, useRoute } from "../router.jsx";
 import { AllianceRow, ScoreCell, StatusOf, Checkbox } from "../primitives.jsx";
+import { EventPicker } from "../picker.jsx";
 import { useData } from "../store.jsx";
 
 export function MatchesView() {
@@ -10,7 +11,7 @@ export function MatchesView() {
   const q = (query.q || "").trim().toLowerCase();
   // During a live event the list defaults to it; "All events" stays one click
   // away (stored explicitly as ?event=all so the choice sticks).
-  const liveEvent = data.events.find((e) => e.status === "live");
+  const liveEvent = data.followedEvents.find((e) => e.status === "live");
   const eventFilter = query.event || liveEvent?.id || "all";
   const trackedOnly = query.tracked === "1";
 
@@ -45,12 +46,14 @@ export function MatchesView() {
           value={query.q || ""}
           onChange={(e) => setQuery({ q: e.target.value })}
         />
-        <select className="input" style={{ width: 220 }} value={eventFilter} onChange={(e) => setQuery({ event: e.target.value === "all" && !liveEvent ? null : e.target.value })}>
-          <option value="all">All events</option>
-          {data.events.filter((e) => e.matches_total > 0).map((e) => (
-            <option key={e.id} value={e.id}>{e.code} — {e.name}</option>
-          ))}
-        </select>
+        <EventPicker
+          style={{ width: 240 }}
+          value={eventFilter === "all" ? null : eventFilter}
+          onChange={(id) => setQuery({ event: id || (liveEvent ? "all" : null) })}
+          events={data.eventChoices(eventFilter === "all" ? null : eventFilter).filter((e) => e.matches_total > 0)}
+          placeholder="All events"
+          clearLabel="All events"
+        />
         <Checkbox checked={trackedOnly} onChange={(v) => setQuery({ tracked: v ? "1" : null })}>Tracked only</Checkbox>
         <span className="grow" />
         <span className="count">{all.length} matches</span>
@@ -60,7 +63,7 @@ export function MatchesView() {
         <table className="tbl">
           <thead><tr>
             <th style={{ width: 70 }}>Event</th>
-            <th style={{ width: 76 }}>Match</th>
+            <th style={{ width: 84 }}>Match</th>
             <th style={{ width: 140 }}>Time</th>
             <th>Red</th>
             <th>Blue</th>
@@ -95,6 +98,8 @@ export function ScoreBand({ match }) {
   const data = useData();
   const played = match.played && match.rScore != null;
   const redWins = played && match.rScore > match.bScore;
+  const blueWins = played && match.bScore > match.rScore;
+  const tied = played && !redWins && !blueWins;
   const lineup = (nums) => (
     <div className="lineup">
       {nums.map((n) => {
@@ -117,8 +122,8 @@ export function ScoreBand({ match }) {
       <div className="mid">
         {played ? (
           <div>
-            <div className={`outcome ${redWins ? "red" : "blue"}`}>{redWins ? "Red wins" : "Blue wins"}</div>
-            <div className="by">by {Math.abs((match.rScore || 0) - (match.bScore || 0))}</div>
+            <div className={`outcome ${redWins ? "red" : blueWins ? "blue" : ""}`}>{tied ? "Tie" : redWins ? "Red wins" : "Blue wins"}</div>
+            <div className="by">{tied ? "even score" : `by ${Math.abs((match.rScore || 0) - (match.bScore || 0))}`}</div>
           </div>
         ) : (
           <div>

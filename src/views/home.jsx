@@ -11,21 +11,39 @@ import { useData, isActiveJob, hasJobCalibration } from "../store.jsx";
 import { useMyTeam, setMyTeam } from "../team.js";
 import { shortMatchKey, formatJobTime } from "../util.js";
 
+const byLatestEvent = (a, b) =>
+  String(b.start || "").localeCompare(String(a.start || ""))
+  || String(b.end || "").localeCompare(String(a.end || ""))
+  || String(a.code || "").localeCompare(String(b.code || ""));
+
+const byLatestMatch = (a, b) =>
+  Number(b.ts || 0) - Number(a.ts || 0)
+  || String(b.id || "").localeCompare(String(a.id || ""));
+
 export function HomeView() {
   const data = useData();
   const { navigate } = useRoute();
   const myTeam = useMyTeam();
   const { events, matches, jobs, watchBots } = data;
 
-  const live = events.find((e) => e.status === "live");
-  const focusEvent = live || events.filter((e) => e.matches_played > 0).slice(-1)[0];
+  // The overview focuses on followed events; the rest of the season is noise.
+  const focusPool = data.followedEvents.length ? data.followedEvents : events;
+  const focusEventsByRecency = [...focusPool].sort(byLatestEvent);
+  const live = focusEventsByRecency.find((e) => e.status === "live");
+  const focusEvent = live
+    || focusEventsByRecency.find((e) => e.matches_played > 0)
+    || focusEventsByRecency[0];
   const activeJobs = jobs.filter(isActiveJob);
   const recentJobs = jobs.filter((j) => !isActiveJob(j)).slice(0, 5);
   const toTrack = matches
     .filter((m) => m.played && !m.tracked && (!focusEvent || m.event_id === focusEvent.id))
-    .slice(-8)
-    .reverse();
-  const recentResults = matches.filter((m) => m.played).slice(-8).reverse();
+    .sort(byLatestMatch)
+    .slice(0, 8);
+  const focusIds = new Set(focusPool.map((e) => e.id));
+  const recentResults = matches
+    .filter((m) => m.played && focusIds.has(m.event_id))
+    .sort(byLatestMatch)
+    .slice(0, 8);
 
   const setup = buildSetupSteps(data);
   const setupDone = setup.every((s) => s.done || s.optional);

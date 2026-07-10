@@ -125,11 +125,16 @@ export function SettingsView() {
   };
 
   const storageAction = async (row) => {
+    const isClean = row.mode === "clean";
+    if (isClean && !window.confirm(`Clean ${row.label}?\n\nThis permanently removes every file in that workspace folder.`)) {
+      return;
+    }
     try {
-      const action = row.mode === "open" ? "open" : "clean";
-      const d = await apiPost(`/api/storage/${row.key}/${action}`);
+      const action = isClean ? "clean" : "open";
+      const body = isClean ? { confirm: `clean-${row.key}` } : undefined;
+      const d = await apiPost(`/api/storage/${row.key}/${action}`, body);
       if (d.storage) setStorageRows(d.storage);
-      toast.success(row.mode === "open" ? "Opened folder" : "Storage cleaned", { description: row.label });
+      toast.success(isClean ? "Storage cleaned" : "Opened folder", { description: row.label });
     } catch (error) {
       toast.error("Storage action failed", { description: String(error.message || error) });
     }

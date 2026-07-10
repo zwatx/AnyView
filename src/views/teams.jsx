@@ -103,6 +103,7 @@ export function TeamDetailView({ num }) {
   }
 
   const wins = teamMatches.filter((m) => m.played && (m.red.includes(num) ? m.rScore > m.bScore : m.bScore > m.rScore)).length;
+  const ties = teamMatches.filter((m) => m.played && m.rScore === m.bScore).length;
   const heatPoints = robots
     .flatMap((r) => r.path)
     .filter((p) => phase === "all" || phaseOfT(p.t) === phase);
@@ -121,7 +122,7 @@ export function TeamDetailView({ num }) {
           <Link className="btn" to={`/teams/${num}/autos`}>
             <Icon name="topdown" size={12} /> Autos
           </Link>
-          <Link className="btn" to={`/heatmaps?team=${num}`}>
+          <Link className="btn" to={`/heatmaps?team=${num}${phase !== "all" ? `&phase=${phase}` : ""}`}>
             <Icon name="heatmap" size={12} /> Heatmap explorer
           </Link>
         </div>
@@ -130,7 +131,7 @@ export function TeamDetailView({ num }) {
       <div className="stats">
         <div className="stat"><div className="l">Scheduled</div><div className="v">{teamMatches.length}</div><div className="d">matches from TBA</div></div>
         <div className="stat"><div className="l">Played</div><div className="v">{teamMatches.filter((m) => m.played).length}</div></div>
-        <div className="stat"><div className="l">Wins</div><div className="v">{wins}</div></div>
+        <div className="stat"><div className="l">Record</div><div className="v">{wins}–{teamMatches.filter((m) => m.played).length - wins - ties}–{ties}</div><div className="d">W–L–T</div></div>
         <div className="stat">
           <div className="l">Tracked</div><div className="v">{trackedMatches.length}</div>
           <div className="d">{hasTracks ? "robot paths available" : "no robot data yet"}</div>
@@ -155,6 +156,7 @@ export function TeamDetailView({ num }) {
                     const onRed = m.red.includes(num);
                     const partners = onRed ? m.red.filter((n) => n !== num) : m.blue.filter((n) => n !== num);
                     const won = onRed ? m.rScore > m.bScore : m.bScore > m.rScore;
+                    const tied = m.played && m.rScore === m.bScore;
                     const own = onRed ? m.rScore : m.bScore;
                     const opp = onRed ? m.bScore : m.rScore;
                     return (
@@ -165,7 +167,7 @@ export function TeamDetailView({ num }) {
                         <td><AllianceRow alliance={onRed ? "red" : "blue"} teams={partners} /></td>
                         <td>
                           <span className="mono" style={{ color: m.played ? (won ? "var(--ok)" : "var(--text-3)") : "var(--text-4)" }}>
-                            {m.played ? `${won ? "W" : "L"} ${own}–${opp}` : "—"}
+                            {m.played ? `${tied ? "T" : won ? "W" : "L"} ${own}–${opp}` : "—"}
                           </span>
                         </td>
                         <td>{m.tracked ? <StatusOf status="tracked" /> : <span className="dash">—</span>}</td>
@@ -327,14 +329,14 @@ export function TeamAutosView({ num }) {
           <div style={{ maxWidth: 900, margin: "0 auto", padding: 16 }}>
             <FieldSchematic showLabels>
               {autos.map((a, i) => (
-                <AutoPath key={a.track_id} path={a.path} color={OVERLAY_COLORS[i % OVERLAY_COLORS.length]} opacity={0.85} />
+                <AutoPath key={a.id} path={a.path} color={OVERLAY_COLORS[i % OVERLAY_COLORS.length]} opacity={0.85} />
               ))}
             </FieldSchematic>
             <div className="row" style={{ flexWrap: "wrap", gap: 12, padding: "10px 2px" }}>
               {autos.map((a, i) => {
                 const m = data.getMatch(a.match_key);
                 return (
-                  <Link key={a.track_id} to={`/matches/${a.match_key}`} className="row link" style={{ gap: 6, fontSize: 12 }}>
+                  <Link key={a.id} to={`/matches/${a.match_key}`} className="row link" style={{ gap: 6, fontSize: 12 }}>
                     <span style={{ width: 10, height: 10, borderRadius: 2, background: OVERLAY_COLORS[i % OVERLAY_COLORS.length] }} />
                     <span className="mono">{m?.label || a.match_key}</span>
                   </Link>
@@ -348,14 +350,15 @@ export function TeamAutosView({ num }) {
               const m = data.getMatch(a.match_key);
               const onRed = a.alliance === "red";
               const won = m?.played && (onRed ? m.rScore > m.bScore : m.bScore > m.rScore);
+              const tied = m?.played && m.rScore === m.bScore;
               return (
-                <div key={a.track_id} className="cell">
+                <div key={a.id} className="cell">
                   <div className="cap">
                     <Link className="m link" to={`/matches/${a.match_key}`}>{m?.label || a.match_key}</Link>
                     <span className="r">{data.getEvent(m?.event_id)?.code}</span>
                     {m?.played && (
                       <span className="r" style={{ color: won ? "var(--ok)" : "var(--text-3)" }}>
-                        {won ? "W" : "L"} {onRed ? m.rScore : m.bScore}–{onRed ? m.bScore : m.rScore}
+                        {tied ? "T" : won ? "W" : "L"} {onRed ? m.rScore : m.bScore}–{onRed ? m.bScore : m.rScore}
                       </span>
                     )}
                     <span className="tail">{a.path.length} samples</span>

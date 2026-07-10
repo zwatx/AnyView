@@ -4,71 +4,137 @@ import React from "react";
 import { toast } from "sonner";
 import { Icon } from "../icons.jsx";
 import { Link, useRoute } from "../router.jsx";
-import { apiPost } from "../api.js";
+import { apiDelete, apiPost } from "../api.js";
 import {
   AllianceRow, ScoreCell, StatusOf, Meter, Empty, Segmented, LinkTabs,
 } from "../primitives.jsx";
 import { useData } from "../store.jsx";
 import { CalibrationsTable } from "./calibration.jsx";
 
+// Toggle followed on the backend; the snapshot poll picks up the new state.
+// Following an event with no schedule yet also pulls it from TBA, so a
+// starred event shows up under "With results" without a separate sync click.
+export function useFollowEvent() {
+  const data = useData();
+  return async (event, followed) => {
+    try {
+      await apiPost(`/api/events/${event.id}/follow`, { followed });
+      data.refresh();
+      if (followed && event.matches_total === 0) {
+        const res = await apiPost(`/api/tba/events/${event.id}/sync`);
+        if (res.ok) {
+          toast.success(`Following ${event.code} — schedule synced`, { description: `${res.matches} matches · ${res.teams} teams` });
+        } else {
+          toast.error(`Following ${event.code} — schedule not synced`, { description: res.message || "Check TBA key and internet" });
+        }
+        data.refresh();
+      }
+    } catch (error) {
+      toast.error(followed ? "Couldn't follow event" : "Couldn't unfollow event", {
+        description: String(error.message || error),
+      });
+    }
+  };
+}
+
+function FollowStar({ event, size = 13 }) {
+  const setFollowed = useFollowEvent();
+  return (
+    <button
+      className="btn sm ghost"
+      style={{ padding: "2px 5px", color: event.followed ? "var(--accent)" : "var(--muted)" }}
+      title={event.followed ? "Unfollow — hide from lists and pickers" : "Follow — show in lists and pickers"}
+      onClick={(e) => { e.stopPropagation(); setFollowed(event, !event.followed); }}
+    >
+      <Icon name={event.followed ? "starfill" : "star"} size={size} />
+    </button>
+  );
+}
+
 export function EventsView() {
   const data = useData();
   const { query, setQuery, navigate } = useRoute();
-  const filter = query.filter === "data" ? "data" : "all";
+  const followed = data.followedEvents;
   const withData = data.events.filter((e) => e.matches_played > 0);
-  const items = filter === "data" ? withData : data.events;
+  // Before anything is followed there is no "following" list to show, so
+  // start on the season browser; afterwards, following is home base.
+  const filter = ["all", "data", "following"].includes(query.filter)
+    ? query.filter
+    : followed.length ? "following" : "all";
+  const q = (query.q || "").trim().toLowerCase();
+  const matchesQuery = (e) =>
+    !q || e.name.toLowerCase().includes(q) || e.code.toLowerCase().includes(q) || e.city.toLowerCase().includes(q);
+  const items = (filter === "following" ? followed : filter === "data" ? withData : data.events).filter(matchesQuery);
 
   return (
     <>
       <div className="view-head">
         <div>
           <h1>Events</h1>
-          <div className="lede">{data.events.length} events this season · {withData.length} with match results</div>
+          <div className="lede">Following {followed.length} of {data.events.length} events this season</div>
         </div>
       </div>
       <div className="filterbar">
         <Segmented
           value={filter}
-          onChange={(v) => setQuery({ filter: v === "all" ? null : v })}
+          onChange={(v) => setQuery({ filter: v })}
           items={[
-            { id: "all", label: "All", count: data.events.length },
+            { id: "following", label: "Following", count: followed.length },
             { id: "data", label: "With results", count: withData.length },
+            { id: "all", label: "All season", count: data.events.length },
           ]}
+        />
+        <input
+          className="input"
+          style={{ width: 220 }}
+          placeholder="Find an event…"
+          value={query.q || ""}
+          onChange={(e) => setQuery({ q: e.target.value || null })}
         />
       </div>
       <div className="view-body">
-        <table className="tbl">
-          <thead><tr>
-            <th style={{ width: 80 }}>Code</th>
-            <th>Event</th>
-            <th style={{ width: 160 }}>Dates</th>
-            <th style={{ width: 70 }}>Teams</th>
-            <th style={{ width: 150 }}>Matches played</th>
-            <th style={{ width: 80 }}>Tracked</th>
-          </tr></thead>
-          <tbody>
-            {items.map((e) => (
-              <tr key={e.id} className="rowlink" onClick={() => navigate(`/events/${e.id}`)}>
-                <td><Link className="mono primary" to={`/events/${e.id}`} onClick={(ev) => ev.stopPropagation()}>{e.code}</Link></td>
-                <td>
-                  <div className="primary" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{e.name}</div>
-                  <div className="sub">{[e.venue, e.city].filter(Boolean).join(" · ")}</div>
-                </td>
-                <td><span className="mono muted">{e.start}{e.end !== e.start ? ` → ${e.end.slice(5)}` : ""}</span></td>
-                <td><span className="mono">{e.teams || <span className="dash">—</span>}</span></td>
-                <td>
-                  {e.matches_total ? (
-                    <div className="cellbar">
-                      <Meter value={e.matches_played / e.matches_total} width={64} />
-                      <span className="v">{e.matches_played}/{e.matches_total}</span>
-                    </div>
-                  ) : <span className="dash">—</span>}
-                </td>
-                <td>{e.tracked > 0 ? <span className="mono">{e.tracked}</span> : <span className="dash">—</span>}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        {items.length === 0 && filter === "following" && !q ? (
+          <Empty
+            title="Not following any events"
+            sub="Follow the events you're scouting — pickers and lists only show followed events. Unfollow when you're done with one."
+            action={<button className="btn" onClick={() => setQuery({ filter: "all" })}>Browse the season</button>}
+          />
+        ) : (
+          <table className="tbl">
+            <thead><tr>
+              <th style={{ width: 36 }} />
+              <th style={{ width: 80 }}>Code</th>
+              <th>Event</th>
+              <th style={{ width: 160 }}>Dates</th>
+              <th style={{ width: 70 }}>Teams</th>
+              <th style={{ width: 150 }}>Matches played</th>
+              <th style={{ width: 80 }}>Tracked</th>
+            </tr></thead>
+            <tbody>
+              {items.map((e) => (
+                <tr key={e.id} className="rowlink" onClick={() => navigate(`/events/${e.id}`)}>
+                  <td><FollowStar event={e} /></td>
+                  <td><Link className="mono primary" to={`/events/${e.id}`} onClick={(ev) => ev.stopPropagation()}>{e.code}</Link></td>
+                  <td>
+                    <div className="primary" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{e.name}</div>
+                    <div className="sub">{[e.venue, e.city].filter(Boolean).join(" · ")}</div>
+                  </td>
+                  <td><span className="mono muted">{e.start}{e.end !== e.start ? ` → ${e.end.slice(5)}` : ""}</span></td>
+                  <td><span className="mono">{e.teams || <span className="dash">—</span>}</span></td>
+                  <td>
+                    {e.matches_total ? (
+                      <div className="cellbar">
+                        <Meter value={e.matches_played / e.matches_total} width={64} />
+                        <span className="v">{e.matches_played}/{e.matches_total}</span>
+                      </div>
+                    ) : <span className="dash">—</span>}
+                  </td>
+                  <td>{e.tracked > 0 ? <span className="mono">{e.tracked}</span> : <span className="dash">—</span>}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
       </div>
     </>
   );
@@ -78,6 +144,7 @@ export function EventsView() {
 
 export function EventDetailView({ eventKey, tab }) {
   const data = useData();
+  const setFollowed = useFollowEvent();
   const [syncing, setSyncing] = React.useState(false);
   const ev = data.getEvent(eventKey);
   const all = data.matchesOf(eventKey);
@@ -88,6 +155,30 @@ export function EventDetailView({ eventKey, tab }) {
 
   const eventTeams = [...new Set(all.flatMap((m) => [...m.red, ...m.blue]))].sort((a, b) => a - b);
   const eventCals = data.calibrations.filter((c) => c.event_id === ev.id);
+
+  const eventMatchIds = new Set(all.map((m) => m.id));
+  const eventJobs = data.jobs.filter((j) => j.event === ev.id || eventMatchIds.has(j.match)).length;
+  const hasData = ev.matches_total > 0 || eventJobs > 0 || eventCals.length > 0;
+
+  const clearAllData = async () => {
+    const parts = [
+      ev.matches_total && `${ev.matches_total} matches`,
+      eventJobs && `${eventJobs} tracking job${eventJobs === 1 ? "" : "s"} (with all robot tracks)`,
+      eventCals.length && `${eventCals.length} calibration${eventCals.length === 1 ? "" : "s"}`,
+      "the team list",
+    ].filter(Boolean);
+    const summary = parts.length > 1 ? `${parts.slice(0, -1).join(", ")}, and ${parts.at(-1)}` : parts[0];
+    if (!window.confirm(`Delete ALL data for ${ev.code}?\n\nThis removes ${summary}. Robot tracks and output files are permanently deleted. This cannot be undone — you'd need to re-sync and re-track.`)) return;
+    try {
+      const res = await apiDelete(`/api/events/${ev.id}/data`);
+      toast.success(`Cleared all ${ev.code} data`, {
+        description: `${res.matches} matches · ${res.jobs} jobs · ${res.calibrations} calibrations · ${res.teams} teams removed`,
+      });
+      data.refresh();
+    } catch (error) {
+      toast.error("Couldn't clear event data", { description: String(error.message || error) });
+    }
+  };
 
   const resync = async () => {
     setSyncing(true);
@@ -118,12 +209,25 @@ export function EventDetailView({ eventKey, tab }) {
           <div className="lede">{[ev.venue, ev.city, `${ev.start}${ev.end !== ev.start ? ` → ${ev.end}` : ""}`].filter(Boolean).join(" · ")}</div>
         </div>
         <div className="tail">
+          <button
+            className="btn"
+            style={ev.followed ? { color: "var(--accent)" } : undefined}
+            title={ev.followed ? "Unfollow — hide from lists and pickers" : "Follow — show in lists and pickers"}
+            onClick={() => setFollowed(ev, !ev.followed)}
+          >
+            <Icon name={ev.followed ? "starfill" : "star"} size={12} /> {ev.followed ? "Following" : "Follow"}
+          </button>
           <a className="btn" href={`https://www.thebluealliance.com/event/${ev.id}`} target="_blank" rel="noopener noreferrer">
             <Icon name="open" size={12} /> Open on TBA
           </a>
           <button className="btn" onClick={resync} disabled={syncing}>
             <Icon name="reload" size={12} /> {syncing ? "Syncing…" : "Re-sync schedule"}
           </button>
+          {hasData && (
+            <button className="btn danger" onClick={clearAllData} title="Permanently delete everything for this event: schedule, teams, calibrations, and all tracking jobs">
+              <Icon name="trash" size={12} /> Clear all data
+            </button>
+          )}
           <Link className="btn primary" to={`/track?event=${ev.id}`}>
             <Icon name="plus" size={12} /> Track match
           </Link>

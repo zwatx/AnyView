@@ -6,11 +6,11 @@
 
 import React from "react";
 import { Icon } from "../icons.jsx";
-import { Link, useRoute } from "../router.jsx";
-import { Empty, Note, Segmented, Section, Checkbox } from "../primitives.jsx";
+import { Link, useRoute, qs } from "../router.jsx";
+import { Note, Segmented, Section, Checkbox } from "../primitives.jsx";
+import { TeamPicker } from "../picker.jsx";
 import { FieldSchematic, HeatmapLayer } from "../field.jsx";
 import { useData, useRobotTracks, phaseOfT, allianceActiveAt } from "../store.jsx";
-import { ScoreBand } from "./matches.jsx";
 
 export const PHASE_ITEMS = [
   { id: "all", label: "All" },
@@ -110,22 +110,26 @@ export function HeatmapExplorerView() {
         <input type="range" min="0.5" max="2" step="0.1" value={intensity} onChange={(e) => setIntensity(+e.target.value)} style={{ width: 90 }} />
       </div>
 
-      <div style={{ display: "grid", gridTemplateColumns: "240px 1fr", flex: 1, minHeight: 0 }}>
-        <div style={{ borderRight: "1px solid var(--border)", background: "var(--bg-2)", overflow: "auto" }}>
+      <div className="heatmap-layout">
+        <div className="heatmap-sidebar">
           <Section title="Subject">
             <div style={{ padding: "10px 12px", display: "grid", gap: 10 }}>
               <label className="field">
                 <span className="l">Team</span>
-                <select className="input" value={team} onChange={(e) => setQuery({ team: e.target.value, matches: null })}>
-                  {data.teams.map((t) => <option key={t.num} value={t.num}>{t.num} — {t.name}</option>)}
-                </select>
+                <TeamPicker
+                  value={team}
+                  onChange={(id) => id && setQuery({ team: id, matches: null })}
+                />
               </label>
               <label className="field">
                 <span className="l">Compare with</span>
-                <select className="input" value={team2 || ""} onChange={(e) => setQuery({ team2: e.target.value || null })}>
-                  <option value="">— none —</option>
-                  {data.teams.filter((t) => t.num !== team).map((t) => <option key={t.num} value={t.num}>{t.num} — {t.name}</option>)}
-                </select>
+                <TeamPicker
+                  value={team2 || null}
+                  onChange={(id) => setQuery({ team2: id })}
+                  exclude={team}
+                  placeholder="No comparison"
+                  clearLabel="None"
+                />
               </label>
               <Link className="btn sm" to={`/teams/${team}/autos`}>
                 <Icon name="topdown" size={11} /> View {team} autos
@@ -142,19 +146,27 @@ export function HeatmapExplorerView() {
                   {includedMatches.map((m) => {
                     const checked = !selectedKeys || selectedKeys.has(m.id);
                     return (
-                      <Checkbox
-                        key={m.id}
-                        checked={checked}
-                        onChange={(v) => {
-                          const next = new Set(selectedKeys || includedMatches.map((x) => x.id));
-                          if (v) next.add(m.id); else next.delete(m.id);
-                          const all = next.size === includedMatches.length;
-                          setQuery({ matches: all ? null : [...next].join(",") });
-                        }}
-                      >
-                        <span className="mono">{m.label}</span>
-                        <span className="muted" style={{ marginLeft: 6, fontSize: 11 }}>{data.getEvent(m.event_id)?.code}</span>
-                      </Checkbox>
+                      <div key={m.id} className="row" style={{ justifyContent: "space-between", gap: 4 }}>
+                        <Checkbox
+                          checked={checked}
+                          onChange={(v) => {
+                            const next = new Set(selectedKeys || includedMatches.map((x) => x.id));
+                            if (v) next.add(m.id); else next.delete(m.id);
+                            const all = next.size === includedMatches.length;
+                            setQuery({ matches: all ? null : [...next].join(",") });
+                          }}
+                        >
+                          <span className="mono">{m.label}</span>
+                          <span className="muted" style={{ marginLeft: 6, fontSize: 11 }}>{data.getEvent(m.event_id)?.code}</span>
+                        </Checkbox>
+                        <Link
+                          className="icon-btn"
+                          title="Open this match — heatmap + video, same phase"
+                          to={`/matches/${m.id}${qs({ panels: "heatmap,video", phase: phase === "all" ? null : phase })}`}
+                        >
+                          <Icon name="open" size={11} />
+                        </Link>
+                      </div>
                     );
                   })}
                   {selectedKeys && (
@@ -178,8 +190,8 @@ export function HeatmapExplorerView() {
           </Section>
         </div>
 
-        <div style={{ overflow: "auto", padding: 14 }}>
-          <div style={{ display: "grid", gridTemplateColumns: compare ? "1fr 1fr" : "1fr", gap: 16, maxWidth: compare ? undefined : 900, margin: compare ? undefined : "0 auto" }}>
+        <div className="heatmap-content">
+          <div className={`heatmap-panels ${compare ? "compare" : ""}`}>
             {panels.map((p) => {
               const t = data.getTeam(p.team);
               const pts = phasePoints(p.tracks.robots, phase, data.getMatch, p.scope);
@@ -210,76 +222,6 @@ export function HeatmapExplorerView() {
             })}
           </div>
         </div>
-      </div>
-    </>
-  );
-}
-
-// ─── Single-match heatmap ────────────────────────────────────
-
-export function MatchHeatmapView({ matchKey }) {
-  const data = useData();
-  const { query, setQuery } = useRoute();
-  const match = data.getMatch(matchKey);
-  const { robots, loading } = useRobotTracks(match?.tracked ? { matchKey } : null);
-  const phase = PHASE_ITEMS.some((p) => p.id === query.phase) ? query.phase : "all";
-
-  if (!match) {
-    if (data.loading) return null;
-    return <Empty title="Match not found" action={<Link className="btn" to="/matches">All matches</Link>} />;
-  }
-
-  const byAlliance = (alliance) =>
-    phasePoints(robots.filter((r) => r.alliance === alliance), phase, () => match);
-
-  return (
-    <>
-      <div className="view-head" style={{ paddingTop: 12, paddingBottom: 10 }}>
-        <div>
-          <h1>
-            {match.label}
-            <span className="sub">{data.getEvent(match.event_id)?.name} · heatmap</span>
-          </h1>
-        </div>
-        <div className="tail">
-          <Segmented value={phase} onChange={(v) => setQuery({ phase: v === "all" ? null : v })} items={PHASE_ITEMS} />
-          <Link className="btn" to={`/matches/${match.id}`}>
-            <Icon name="play" size={12} /> Review
-          </Link>
-        </div>
-      </div>
-      <ScoreBand match={match} />
-
-      <div className="view-body" style={{ padding: 16 }}>
-        {!match.tracked ? (
-          <Note
-            title="No robot data for this match"
-            detail="Track this match with a calibration attached to build its heatmap."
-            action={<Link className="btn primary" to={`/track?match=${match.id}`}>Track this match</Link>}
-          />
-        ) : loading ? (
-          <Empty title="Loading robot tracks…" />
-        ) : (
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
-            {["red", "blue"].map((alliance) => {
-              const pts = byAlliance(alliance);
-              return (
-                <div key={alliance}>
-                  <div className="row" style={{ padding: "0 2px 7px", fontSize: 12.5 }}>
-                    <span style={{ color: `var(--${alliance})`, fontWeight: 600 }}>
-                      {alliance === "red" ? "Red alliance" : "Blue alliance"}
-                    </span>
-                    <span className="grow" />
-                    <span className="muted mono" style={{ fontSize: 11 }}>{pts.length.toLocaleString()} samples</span>
-                  </div>
-                  <FieldSchematic showLabels={false}>
-                    <HeatmapLayer points={pts} alliance={alliance} />
-                  </FieldSchematic>
-                </div>
-              );
-            })}
-          </div>
-        )}
       </div>
     </>
   );

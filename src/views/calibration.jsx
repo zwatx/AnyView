@@ -4,11 +4,12 @@ import React from "react";
 import { toast } from "sonner";
 import { Icon } from "../icons.jsx";
 import { Link, useRoute } from "../router.jsx";
-import { apiPost } from "../api.js";
+import { apiGet, apiPost } from "../api.js";
 import { StatusOf, Empty, Segmented, Section } from "../primitives.jsx";
+import { Picker, EventPicker } from "../picker.jsx";
 import { FieldSchematic, fcoord } from "../field.jsx";
 import { useData } from "../store.jsx";
-import { fmtTime } from "../util.js";
+import { fmtTime, shortMatchKey } from "../util.js";
 
 function formatCalTime(value) {
   if (!value || value === "local") return value || "—";
@@ -131,7 +132,9 @@ export function CalibrationEditorView({ id }) {
   const [pairs, setPairs] = React.useState(() => pairsFrom(cal));
   const [pending, setPending] = React.useState({ img: null, field: null });
   const [activeIdx, setActiveIdx] = React.useState(-1);
-  const [mode, setMode] = React.useState("pick"); // pick | preview
+  const [mode, setMode] = React.useState("pick"); // pick | section | preview
+  // Normalized {x1,y1,x2,y2} crop marking the main field view (null = full frame).
+  const [section, setSection] = React.useState(cal?.section_of_interest || null);
   const [cameraLabel, setCameraLabel] = React.useState(cal?.camera || "");
   const [eventKey, setEventKey] = React.useState(cal?.event_id || "");
   const [saving, setSaving] = React.useState(false);
@@ -140,24 +143,108 @@ export function CalibrationEditorView({ id }) {
   // Editing an existing calibration: the snapshot may land after mount.
   React.useEffect(() => {
     if (!isNew && cal && loadedFrom !== cal.id) {
-      setPairs(pairsFrom(cal));
-      setCameraLabel(cal.camera || "");
-      setEventKey(cal.event_id || "");
-      setLoadedFrom(cal.id);
+      const timer = window.setTimeout(() => {
+        setPairs(pairsFrom(cal));
+        setCameraLabel(cal.camera || "");
+        setEventKey(cal.event_id || "");
+        setSection(cal.section_of_interest || null);
+        setLoadedFrom(cal.id);
+      }, 0);
+      return () => window.clearTimeout(timer);
     }
+    return undefined;
   }, [isNew, cal, loadedFrom]);
 
-  // Frame source: a job whose source video we can grab a frame from.
+  // Frame source: picked by event + match. Each match with a video-bearing
+  // job maps to its newest such job; matches with only a TBA YouTube link are
+  // offered too (selecting one downloads the VOD into the local cache);
+  // jobs never paired stay reachable under "Unpaired jobs".
+  // Source ids: a job id, or "yt:<match_key>" for a YouTube-backed match.
   const videoJobs = data.jobs.filter((j) => j.status === "complete" || j.status === "processing");
-  const [jobId, setJobId] = React.useState("");
-  const effectiveJobId = jobId || videoJobs[0]?.id || "";
+  const [sourceId, setSourceId] = React.useState("");
+  const jobsByMatch = React.useMemo(() => {
+    const map = new Map();
+    for (const j of videoJobs) {
+      if (j.match && j.match !== "unpaired" && !map.has(j.match)) map.set(j.match, j); // jobs arrive newest-first
+    }
+    return map;
+  }, [videoJobs]);
+  const matchesWithVideo = data.matches.filter(
+    (m) => (jobsByMatch.has(m.id) || jobsByMatch.has(m.key)) && (!eventKey || m.event_id === eventKey),
+  );
+  const ytMatches = data.matches.filter(
+    (m) => m.has_video
+      && !(jobsByMatch.has(m.id) || jobsByMatch.has(m.key))
+      && (!eventKey || m.event_id === eventKey),
+  );
+  const unpairedJobs = videoJobs.filter((j) => !j.match || j.match === "unpaired");
+  const jobForMatch = (m) => jobsByMatch.get(m.id) || jobsByMatch.get(m.key);
+  // Never default to a YouTube source — that would kick off a download the
+  // user didn't ask for.
+  const defaultSourceId = matchesWithVideo.length
+    ? jobForMatch(matchesWithVideo[0]).id
+    : (unpairedJobs[0]?.id || videoJobs[0]?.id || "");
+  const effectiveSourceId = sourceId || defaultSourceId;
+  const ytKey = effectiveSourceId.startsWith("yt:") ? effectiveSourceId.slice(3) : null;
+  const ytMatch = ytKey ? data.getMatch(ytKey) : null;
   const [frameTime, setFrameTime] = React.useState(2.0);
   const [scrubOpen, setScrubOpen] = React.useState(false);
   const [videoMeta, setVideoMeta] = React.useState({ width: 1280, height: 720, duration: 0 });
-  const job = data.jobs.find((j) => j.id === effectiveJobId);
+  const job = ytKey ? null : data.jobs.find((j) => j.id === effectiveSourceId);
 
-  // Until the user picks one explicitly, new calibrations inherit the selected job's event.
-  const effectiveEventKey = eventKey || (isNew && job?.event) || "";
+  // YouTube sources download on demand; poll until the cache file lands.
+  // ytState: null | "downloading" | "ready" | { error }
+  const [ytResult, setYtResult] = React.useState({ key: null, state: null });
+  const ytState = ytKey
+    ? (ytResult.key === ytKey ? ytResult.state : "downloading")
+    : null;
+  React.useEffect(() => {
+    if (!ytKey) return undefined;
+    let cancelled = false;
+    let timer;
+    const poll = async () => {
+      try {
+        const d = await apiGet(`/api/matches/${encodeURIComponent(ytKey)}/video-status`);
+        if (cancelled) return;
+        if (d.status === "ready") setYtResult({ key: ytKey, state: "ready" });
+        else if (d.status === "error") setYtResult({ key: ytKey, state: { error: d.error || "Download failed" } });
+        else timer = window.setTimeout(poll, 2000);
+      } catch {
+        if (!cancelled) timer = window.setTimeout(poll, 4000);
+      }
+    };
+    apiPost(`/api/matches/${encodeURIComponent(ytKey)}/fetch-video`)
+      .then((d) => {
+        if (cancelled) return;
+        if (d.status === "ready") setYtResult({ key: ytKey, state: "ready" });
+        else poll();
+      })
+      .catch((err) => {
+        if (!cancelled) setYtResult({
+          key: ytKey,
+          state: { error: err instanceof Error ? err.message : String(err) },
+        });
+      });
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [ytKey]);
+
+  const videoSrc = ytKey
+    ? (ytState === "ready" ? `/api/matches/${encodeURIComponent(ytKey)}/source-video` : null)
+    : (effectiveSourceId ? `/api/jobs/${encodeURIComponent(effectiveSourceId)}/source-video` : null);
+
+  // Picking a match ties the calibration to that match's event; an explicit
+  // event choice overrides (and filters the match list).
+  const effectiveEventKey = eventKey || (isNew && (job?.event || ytMatch?.event_id)) || "";
+  const pickEvent = (id) => {
+    setEventKey(id || "");
+    // Drop a selected snapshot that belongs to a different event.
+    const currentMatchKey = ytKey
+      || (() => { const j = data.jobs.find((x) => x.id === effectiveSourceId); return j?.match !== "unpaired" ? j?.match : null; })();
+    if (id && currentMatchKey) {
+      const m = data.getMatch(currentMatchKey) || data.matches.find((x) => x.key === currentMatchKey);
+      if (m && m.event_id !== id) setSourceId("");
+    }
+  };
 
   const imageSize = React.useMemo(() => [videoMeta.width, videoMeta.height], [videoMeta.width, videoMeta.height]);
   const fit = useHomographyFit(pairs, imageSize);
@@ -202,6 +289,7 @@ export function CalibrationEditorView({ id }) {
         image_points: pairs.map((p) => [p.img.x, p.img.y]),
         field_points: pairs.map((p) => [p.field.x, p.field.y]),
         image_size: imageSize,
+        section_of_interest: section,
       });
       toast.success(`Saved ${res.calibration_id}`, {
         description: res.rms_error != null ? `RMS ${res.rms_error.toFixed(2)} px over ${pairs.length} points` : `${pairs.length} point pairs`,
@@ -237,6 +325,7 @@ export function CalibrationEditorView({ id }) {
         <div className="tail">
           <Segmented value={mode} onChange={setMode} items={[
             { id: "pick", label: "Pick points" },
+            { id: "section", label: "Field area" },
             { id: "preview", label: "Preview fit" },
           ]} />
           <Link className="btn" to="/calibrations"><Icon name="x" size={12} /> Discard</Link>
@@ -247,14 +336,57 @@ export function CalibrationEditorView({ id }) {
       </div>
 
       <div className="filterbar">
-        <span>Snapshot</span>
-        <select className="input" style={{ height: 24, fontSize: 11, fontFamily: "var(--mono)", maxWidth: 260 }}
-          value={effectiveJobId} onChange={(e) => setJobId(e.target.value)}>
-          {videoJobs.length === 0 && <option value="">no jobs with video</option>}
-          {videoJobs.map((j) => (
-            <option key={j.id} value={j.id}>{j.id} · {j.match}</option>
-          ))}
-        </select>
+        <span>Event</span>
+        <EventPicker
+          style={{ width: 180 }}
+          value={effectiveEventKey || null}
+          onChange={pickEvent}
+          events={data.eventChoices(effectiveEventKey)}
+          placeholder="Unassigned"
+          clearLabel="Unassign"
+        />
+        <span>Match</span>
+        <Picker
+          style={{ width: 250 }}
+          value={effectiveSourceId || null}
+          onChange={(id) => setSourceId(id || "")}
+          groups={[
+            {
+              label: "Matches with local video",
+              items: matchesWithVideo.map((m) => {
+                const j = jobForMatch(m);
+                return { id: j.id, m, filename: j.filename };
+              }),
+            },
+            {
+              label: "From TBA YouTube link",
+              items: ytMatches.map((m) => ({ id: `yt:${m.id}`, m, yt: true })),
+            },
+            { label: "Unpaired jobs", items: unpairedJobs.map((j) => ({ id: j.id, filename: j.filename })) },
+          ]}
+          searchText={(it) => (it.m
+            ? `${it.m.label} ${data.getEvent(it.m.event_id)?.code || ""} ${it.m.red.join(" ")} ${it.m.blue.join(" ")} ${it.id}`
+            : `${it.id} ${it.filename}`)}
+          placeholder={videoJobs.length || ytMatches.length
+            ? (eventKey && !matchesWithVideo.length && !ytMatches.length ? "No videos for this event yet" : "Pick a match with video…")
+            : "No match videos yet"}
+          searchPlaceholder="Match number or team…"
+          renderRow={(it) => (
+            <span className="pk-row">
+              <span className="mono pk-strong">{it.m ? it.m.label : it.id}</span>
+              {it.m && <span className="mono pk-dim">{data.getEvent(it.m.event_id)?.code}</span>}
+              {!it.yt && <span className="pk-name">{it.filename}</span>}
+              <span className="pk-tail pk-dim mono">{it.yt ? "youtube" : it.m ? it.id : ""}</span>
+            </span>
+          )}
+          renderValue={(it) => (
+            <span className="pk-row">
+              <span className="mono pk-strong">{it.m ? it.m.label : it.id}</span>
+              {it.m && <span className="mono pk-dim">{data.getEvent(it.m.event_id)?.code}</span>}
+              <span className="pk-name">{it.yt ? "youtube" : it.filename}</span>
+            </span>
+          )}
+        />
         <span className="kbd mono">t = {frameTime.toFixed(1)}s</span>
         <button className={`btn sm ${scrubOpen ? "" : "ghost"}`} onClick={() => setScrubOpen((o) => !o)}>
           <Icon name="edit" size={11} /> Change frame
@@ -263,16 +395,21 @@ export function CalibrationEditorView({ id }) {
         <span>Camera</span>
         <input className="input" style={{ height: 24, fontSize: 11, width: 130 }}
           placeholder="camera label" value={cameraLabel} onChange={(e) => setCameraLabel(e.target.value)} />
-        <span>Event</span>
-        <select className="input" style={{ height: 24, fontSize: 11, fontFamily: "var(--mono)" }}
-          value={effectiveEventKey} onChange={(e) => setEventKey(e.target.value)}>
-          <option value="">unassigned</option>
-          {data.events.map((ev) => <option key={ev.id} value={ev.id}>{ev.code}</option>)}
-        </select>
         <span className="grow" />
-        <span style={{ fontSize: 11.5 }}>
-          Click matching points on the snapshot and the field, then add the pair. <span className="kbd">Shift</span>+click a point to delete it.
-        </span>
+        {mode === "section" ? (
+          <>
+            <button className="btn sm ghost" disabled={!section} onClick={() => setSection(null)}>
+              <Icon name="trash" size={11} /> Clear area
+            </button>
+            <span style={{ fontSize: 11.5 }}>
+              Drag a box around the main field view — detection only runs inside it. Leave unset to use the full frame.
+            </span>
+          </>
+        ) : (
+          <span style={{ fontSize: 11.5 }}>
+            Click matching points on the snapshot and the field, then add the pair. <span className="kbd">Shift</span>+click a point to delete it.
+          </span>
+        )}
       </div>
 
       <div className="view-body">
@@ -280,17 +417,29 @@ export function CalibrationEditorView({ id }) {
           <div className="cal-pane">
             <div className="hd">
               <Icon name="play" size={12} />
-              <span>{job ? `Snapshot from ${job.id}` : "Snapshot"}</span>
-              <span className="tail">{job?.match || "—"} · {fmtTime(frameTime)}</span>
+              <span>
+                {job ? `Snapshot from ${job.id}` : ytMatch ? `Snapshot from YouTube · ${ytMatch.label}` : "Snapshot"}
+              </span>
+              <span className="tail">
+                {job ? shortMatchKey(job.match) : ytMatch ? data.getEvent(ytMatch.event_id)?.code : "—"} · {fmtTime(frameTime)}
+              </span>
             </div>
             <div className="cal-canvas">
               <SnapshotCanvas
-                jobId={effectiveJobId}
+                videoSrc={videoSrc}
+                missing={ytKey ? (
+                  typeof ytState === "object" && ytState
+                    ? { title: "YouTube download failed", sub: ytState.error }
+                    : { title: "Downloading match video…", sub: "Pulling the VOD from YouTube with yt-dlp — usually a minute or two. It stays cached for future calibrations." }
+                ) : null}
                 frameTime={frameTime}
                 pairs={pairs}
                 pending={pending}
                 activeIdx={activeIdx}
                 pickEnabled={mode === "pick"}
+                sectionMode={mode === "section"}
+                section={section}
+                onSectionChange={setSection}
                 onPick={(pt) => setPending((prev) => ({ ...prev, img: pt }))}
                 onSelect={setActiveIdx}
                 onDelete={removePair}
@@ -443,11 +592,11 @@ function FieldClickLayer({ enabled, onPick }) {
   );
 }
 
-function SnapshotCanvas({ jobId, frameTime, pairs, pending, activeIdx, pickEnabled, onPick, onSelect, onDelete, onMeta }) {
+function SnapshotCanvas({ videoSrc, missing, frameTime, pairs, pending, activeIdx, pickEnabled, sectionMode, section, onSectionChange, onPick, onSelect, onDelete, onMeta }) {
   const videoRef = React.useRef(null);
   const [meta, setMeta] = React.useState({ width: 1280, height: 720, duration: 0 });
   const [erroredSrc, setErroredSrc] = React.useState(null);
-  const videoSrc = jobId ? `/api/jobs/${encodeURIComponent(jobId)}/source-video` : null;
+  const [drag, setDrag] = React.useState(null); // in-progress section drag, normalized
   const videoError = videoSrc != null && erroredSrc === videoSrc;
 
   React.useEffect(() => {
@@ -472,11 +621,53 @@ function SnapshotCanvas({ jobId, frameTime, pairs, pending, activeIdx, pickEnabl
     onPick({ x: pt.x / vw, y: pt.y / vh });
   };
 
+  const normPoint = (e) => {
+    const pt = svgEventPoint(e, e.currentTarget);
+    if (!pt) return null;
+    return { x: Math.min(1, Math.max(0, pt.x / vw)), y: Math.min(1, Math.max(0, pt.y / vh)) };
+  };
+
+  const startSectionDrag = (e) => {
+    if (!sectionMode || e.button !== 0) return;
+    const p = normPoint(e);
+    if (!p) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDrag({ x1: p.x, y1: p.y, x2: p.x, y2: p.y });
+  };
+
+  const moveSectionDrag = (e) => {
+    if (!drag) return;
+    const p = normPoint(e);
+    if (p) setDrag((d) => ({ ...d, x2: p.x, y2: p.y }));
+  };
+
+  const endSectionDrag = () => {
+    if (!drag) return;
+    setDrag(null);
+    const rect = {
+      x1: Math.min(drag.x1, drag.x2),
+      y1: Math.min(drag.y1, drag.y2),
+      x2: Math.max(drag.x1, drag.x2),
+      y2: Math.max(drag.y1, drag.y2),
+    };
+    if (rect.x2 - rect.x1 < 0.01 && rect.y2 - rect.y1 < 0.01) return; // stray click
+    if (rect.x2 - rect.x1 < 0.1 || rect.y2 - rect.y1 < 0.1) {
+      toast.error("Field area too small", { description: "The box must span at least 10% of the frame in both directions." });
+      return;
+    }
+    onSectionChange(rect);
+  };
+
   if (!videoSrc || videoError) {
     return (
       <div style={{ position: "absolute", inset: 0 }}>
-        <Empty icon="play" title={videoSrc ? "Source video unavailable" : "No job selected"}
-          sub={videoSrc ? "The selected job's source video could not be loaded." : "Pick a job in the toolbar to grab a reference frame."} />
+        <Empty
+          icon="play"
+          title={videoError ? "Source video unavailable" : missing?.title || "No match selected"}
+          sub={videoError
+            ? "The selected source video could not be loaded."
+            : missing?.sub || "Pick a match in the toolbar to grab a reference frame."}
+        />
       </div>
     );
   }
@@ -487,7 +678,7 @@ function SnapshotCanvas({ jobId, frameTime, pairs, pending, activeIdx, pickEnabl
         ref={videoRef}
         key={videoSrc}
         src={videoSrc}
-        preload="auto"
+        preload="metadata"
         muted
         playsInline
         onLoadedMetadata={onLoadedMetadata}
@@ -496,7 +687,31 @@ function SnapshotCanvas({ jobId, frameTime, pairs, pending, activeIdx, pickEnabl
       />
       <svg viewBox={`0 0 ${vw} ${vh}`} preserveAspectRatio="xMidYMid meet"
         onClick={handleClick}
-        style={{ position: "absolute", inset: 0, width: "100%", height: "100%", cursor: pickEnabled ? "crosshair" : "default" }}>
+        onPointerDown={startSectionDrag}
+        onPointerMove={moveSectionDrag}
+        onPointerUp={endSectionDrag}
+        style={{ position: "absolute", inset: 0, width: "100%", height: "100%", cursor: pickEnabled || sectionMode ? "crosshair" : "default" }}>
+        {(() => {
+          const r = drag || section;
+          if (!r) return null;
+          const x1 = Math.min(r.x1, r.x2) * vw, y1 = Math.min(r.y1, r.y2) * vh;
+          const x2 = Math.max(r.x1, r.x2) * vw, y2 = Math.max(r.y1, r.y2) * vh;
+          return (
+            <g pointerEvents="none">
+              <path fillRule="evenodd" fill="rgba(0,0,0,0.45)"
+                d={`M0 0H${vw}V${vh}H0Z M${x1} ${y1}H${x2}V${y2}H${x1}Z`} />
+              <rect x={x1} y={y1} width={x2 - x1} height={y2 - y1} fill="none"
+                stroke="var(--accent)" strokeWidth={sectionMode ? 2 : 1.25}
+                strokeDasharray={drag ? "6 4" : undefined} />
+              {sectionMode && (
+                <text x={x1 + 6} y={y1 + 16} fontFamily="Geist Mono" fontSize="12" fill="white">
+                  {Math.round(((x2 - x1) / vw) * 100)}% × {Math.round(((y2 - y1) / vh) * 100)}%
+                </text>
+              )}
+            </g>
+          );
+        })()}
+        <g pointerEvents={sectionMode ? "none" : undefined}>
         {pairs.map((p, i) => (
           <g key={i} style={{ cursor: "pointer" }}
             onClick={(e) => { e.stopPropagation(); if (e.shiftKey) onDelete(i); else onSelect(i); }}>
@@ -514,6 +729,7 @@ function SnapshotCanvas({ jobId, frameTime, pairs, pending, activeIdx, pickEnabl
           <circle cx={pending.img.x * vw} cy={pending.img.y * vh} r={13} fill="none"
             stroke="var(--accent)" strokeWidth="2" strokeDasharray="5 4" />
         )}
+        </g>
       </svg>
       <div style={{ position: "absolute", top: 10, left: 10, background: "rgba(0,0,0,0.55)", padding: "3px 8px", borderRadius: 4, fontFamily: "var(--mono)", fontSize: 11, color: "white", pointerEvents: "none" }}>
         {vw} × {vh} · t = {fmtTime(frameTime)}

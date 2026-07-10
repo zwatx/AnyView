@@ -8,6 +8,7 @@ import React from "react";
 import { Icon } from "../icons.jsx";
 import { Link, useRoute } from "../router.jsx";
 import { Empty, Segmented } from "../primitives.jsx";
+import { MatchPicker } from "../picker.jsx";
 import { FieldSchematic, HeatmapLayer, AutoPath } from "../field.jsx";
 import { useData, useRobotTracks, REBUILT_TIMING } from "../store.jsx";
 import { useMyTeam } from "../team.js";
@@ -97,25 +98,16 @@ export function PlanView() {
           )}
           <label className="field">
             <span className="l">Or any match</span>
-            <select
-              className="input"
-              value={match?.id || ""}
-              onChange={(e) => setQuery({ match: e.target.value || null, red: null, blue: null })}
-            >
-              <option value="">— pick a match to auto-fill —</option>
-              {upcoming.length > 0 && (
-                <optgroup label="Upcoming">
-                  {upcoming.map((m) => (
-                    <option key={m.id} value={m.id}>{data.getEvent(m.event_id)?.code} · {m.label} — R {m.red.join(",")} vs B {m.blue.join(",")}</option>
-                  ))}
-                </optgroup>
-              )}
-              <optgroup label="All matches">
-                {plannable.map((m) => (
-                  <option key={m.id} value={m.id}>{data.getEvent(m.event_id)?.code} · {m.label} — R {m.red.join(",")} vs B {m.blue.join(",")}</option>
-                ))}
-              </optgroup>
-            </select>
+            <MatchPicker
+              value={match?.id || null}
+              onChange={(id) => setQuery({ match: id, red: null, blue: null })}
+              groups={[
+                { label: "Upcoming", matches: upcoming.slice().sort(byTime) },
+                { label: "Played", matches: plannable.filter((m) => m.played).slice().reverse() },
+              ]}
+              placeholder="Pick a match to auto-fill both alliances…"
+              clearLabel="Clear"
+            />
           </label>
           <label className="field">
             <span className="l" style={{ color: "var(--red)" }}>Red alliance</span>
@@ -185,6 +177,7 @@ function PlanColumn({ num, alliance, phase }) {
 
   const played = teamMatches.filter((m) => m.played);
   const wins = played.filter((m) => (m.red.includes(num) ? m.rScore > m.bScore : m.bScore > m.rScore)).length;
+  const ties = played.filter((m) => m.rScore === m.bScore).length;
   const stats = robots.length ? movementStats(robots) : null;
 
   return (
@@ -201,7 +194,7 @@ function PlanColumn({ num, alliance, phase }) {
           <>
             <FieldSchematic showLabels={false}>
               {autos.map((a, i) => (
-                <AutoPath key={a.track_id} path={a.path} color={OVERLAY_COLORS[i % OVERLAY_COLORS.length]} width={34} opacity={0.85} />
+                <AutoPath key={a.id} path={a.path} color={OVERLAY_COLORS[i % OVERLAY_COLORS.length]} width={34} opacity={0.85} />
               ))}
             </FieldSchematic>
             <div className="row" style={{ justifyContent: "space-between", fontSize: 10.5, color: "var(--text-3)", paddingTop: 4 }}>
@@ -225,7 +218,7 @@ function PlanColumn({ num, alliance, phase }) {
       </div>
 
       <div className="facts">
-        <div className="f"><span className="k">Record</span><span className="v">{wins}–{played.length - wins}</span></div>
+        <div className="f"><span className="k">Record</span><span className="v">{wins}–{played.length - wins - ties}–{ties}</span></div>
         <div className="f"><span className="k">Played</span><span className="v">{played.length}</span></div>
         <div className="f"><span className="k">Tracked</span><span className="v">{trackedCount}</span></div>
         <div className="f"><span className="k">Avg dist / match</span><span className="v">{stats ? `${stats.avgDistance} ft` : "—"}</span></div>

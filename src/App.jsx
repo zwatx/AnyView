@@ -12,9 +12,10 @@ import { EventsView, EventDetailView } from "./views/events.jsx";
 import { MatchesView } from "./views/matches.jsx";
 import { ReviewView } from "./views/review.jsx";
 import { TeamsView, TeamDetailView, TeamAutosView } from "./views/teams.jsx";
-import { HeatmapExplorerView, MatchHeatmapView } from "./views/heatmap.jsx";
+import { HeatmapExplorerView } from "./views/heatmap.jsx";
 import { PlanView } from "./views/plan.jsx";
 import { TrackView } from "./views/track.jsx";
+import { IdentityReviewView } from "./views/identityReview.jsx";
 import { JobsView, JobDetailView } from "./views/jobs.jsx";
 import { WatchersView } from "./views/watchers.jsx";
 import { CalibrationsView, CalibrationEditorView } from "./views/calibration.jsx";
@@ -36,6 +37,7 @@ const ROUTES = [
   { name: "jobs", path: "/jobs" },
   { name: "job", path: "/jobs/:id" },
   { name: "job-video", path: "/jobs/:id/video" },
+  { name: "identity-review", path: "/jobs/:id/identity-review" },
   { name: "watchers", path: "/watchers" },
   { name: "calibrations", path: "/calibrations" },
   { name: "calibration", path: "/calibrations/:id" },
@@ -58,31 +60,117 @@ export default function App() {
 
 function Shell({ theme }) {
   const [cmdOpen, setCmdOpen] = React.useState(false);
+  const [navOpen, setNavOpen] = React.useState(false);
+  const navButtonRef = React.useRef(null);
+  const commandButtonRef = React.useRef(null);
+  const navRef = React.useRef(null);
+
+  const closeNavigation = React.useCallback((restoreFocus = true) => {
+    setNavOpen(false);
+    if (restoreFocus) {
+      window.requestAnimationFrame(() => navButtonRef.current?.focus());
+    }
+  }, []);
+
+  const openNavigation = React.useCallback(() => {
+    setCmdOpen(false);
+    setNavOpen(true);
+    window.requestAnimationFrame(() => navRef.current?.querySelector(".rail-close")?.focus());
+  }, []);
+
+  const closeCommandPalette = React.useCallback((restoreFocus = true) => {
+    setCmdOpen(false);
+    if (restoreFocus) {
+      window.requestAnimationFrame(() => commandButtonRef.current?.focus());
+    }
+  }, []);
 
   React.useEffect(() => {
     const onKey = (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key === "k") {
         e.preventDefault();
-        setCmdOpen((o) => !o);
+        if (navOpen) closeNavigation(false);
+        if (cmdOpen) closeCommandPalette();
+        else setCmdOpen(true);
       } else if (e.key === "Escape") {
-        setCmdOpen(false);
+        if (navOpen) closeNavigation();
+        if (cmdOpen) closeCommandPalette();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
+  }, [cmdOpen, navOpen, closeCommandPalette, closeNavigation]);
+
+  React.useEffect(() => {
+    const onPopState = () => {
+      if (navOpen) closeNavigation(false);
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [navOpen, closeNavigation]);
+
+  React.useEffect(() => {
+    const desktop = window.matchMedia("(min-width: 768px)");
+    const onBreakpoint = (event) => {
+      if (event.matches) setNavOpen(false);
+    };
+    desktop.addEventListener("change", onBreakpoint);
+    return () => desktop.removeEventListener("change", onBreakpoint);
   }, []);
+
+  const trapNavigationFocus = (e) => {
+    if (!navOpen || e.key !== "Tab") return;
+    const focusable = [...navRef.current.querySelectorAll(
+      'a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    )];
+    if (focusable.length === 0) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
+
+  const onNavigation = () => {
+    if (navOpen) closeNavigation();
+  };
 
   return (
     <div className="shell">
-      <Sidebar />
-      <div className="work">
-        <Topbar onOpenCmd={() => setCmdOpen(true)} />
+      <Sidebar
+        open={navOpen}
+        navRef={navRef}
+        onClose={() => closeNavigation()}
+        onNavigate={onNavigation}
+        onKeyDown={trapNavigationFocus}
+      />
+      {navOpen && (
+        <button
+          type="button"
+          className="nav-scrim"
+          tabIndex={-1}
+          aria-label="Close navigation"
+          onClick={() => closeNavigation()}
+        />
+      )}
+      <div className="work" inert={navOpen || cmdOpen} aria-hidden={navOpen || cmdOpen ? "true" : undefined}>
+        <Topbar
+          navOpen={navOpen}
+          navButtonRef={navButtonRef}
+          commandButtonRef={commandButtonRef}
+          onOpenNav={openNavigation}
+          onOpenCmd={() => { closeNavigation(false); setCmdOpen(true); }}
+        />
         <StatusLine />
         <div className="view">
           <RouteView />
         </div>
       </div>
-      {cmdOpen && <CommandPalette onClose={() => setCmdOpen(false)} />}
+      {cmdOpen && <CommandPalette onClose={closeCommandPalette} />}
       <Toaster
         theme={theme}
         richColors
@@ -113,7 +201,8 @@ function RouteView() {
     case "event-tab":     return <EventDetailView eventKey={params.eventKey} tab={params.tab} />;
     case "matches":       return <MatchesView />;
     case "match":         return <ReviewView matchKey={params.matchKey} />;
-    case "match-heatmap": return <MatchHeatmapView matchKey={params.matchKey} />;
+    // Old heatmap deep links land in the workspace with the heatmap panel up.
+    case "match-heatmap": return <ReviewView matchKey={params.matchKey} defaultPanels={["heatmap"]} />;
     case "teams":         return <TeamsView />;
     case "team":          return <TeamDetailView num={Number(params.num)} />;
     case "team-autos":    return <TeamAutosView num={Number(params.num)} />;
@@ -122,6 +211,7 @@ function RouteView() {
     case "jobs":          return <JobsView />;
     case "job":           return <JobDetailView id={params.id} />;
     case "job-video":     return <ReviewView jobId={params.id} />;
+    case "identity-review": return <IdentityReviewView jobId={params.id} />;
     case "watchers":      return <WatchersView />;
     case "calibrations":  return <CalibrationsView />;
     case "calibration":   return <CalibrationEditorView id={params.id} />;
@@ -144,7 +234,7 @@ function RouteView() {
 const NAV = [
   { to: "/", icon: "home", label: "Overview", match: (r) => r.name === "home" },
   { to: "/plan", icon: "splitview", label: "Plan a match", match: (r) => r.name === "plan" },
-  { to: "/events", icon: "events", label: "Events", count: (d) => d.events.length, match: (r) => ["events", "event", "event-tab"].includes(r.name) },
+  { to: "/events", icon: "events", label: "Events", count: (d) => d.followedEvents.length, match: (r) => ["events", "event", "event-tab"].includes(r.name) },
   { to: "/matches", icon: "match", label: "Matches", count: (d) => d.matches.filter((m) => m.played).length, match: (r) => ["matches", "match", "match-heatmap"].includes(r.name) },
   { to: "/teams", icon: "team", label: "Teams", count: (d) => d.teams.length, match: (r) => ["teams", "team", "team-autos", "heatmaps"].includes(r.name) },
 ];
@@ -154,16 +244,16 @@ const PIPELINE = [
   { to: "/calibrations", icon: "calibrate", label: "Calibrations", count: (d) => d.calibrations.filter((c) => !c.draft).length, match: (r) => ["calibrations", "calibration"].includes(r.name) },
 ];
 
-function Sidebar() {
+function Sidebar({ open, navRef, onClose, onNavigate, onKeyDown }) {
   const route = useRoute();
   const data = useData();
-  const liveEvent = data.events.find((e) => e.status === "live");
+  const liveEvent = data.followedEvents.find((e) => e.status === "live");
 
   const item = (it) => {
     const count = it.count ? it.count(data) : undefined;
     const dot = it.dot ? it.dot(data) : false;
     return (
-      <Link key={it.to} to={it.to} className={`nav-item ${it.match(route) ? "active" : ""}`}>
+      <Link key={it.to} to={it.to} onClick={onNavigate} className={`nav-item ${it.match(route) ? "active" : ""}`}>
         <Icon name={it.icon} size={14} className="ico" />
         <span>{it.label}</span>
         {dot ? <span className="dot" /> : (count != null && count !== 0 && <span className="count">{count}</span>)}
@@ -172,12 +262,21 @@ function Sidebar() {
   };
 
   return (
-    <aside className="rail">
+    <aside
+      ref={navRef}
+      id="primary-navigation"
+      className={`rail ${open ? "open" : ""}`}
+      aria-label="Primary navigation"
+      onKeyDown={onKeyDown}
+    >
       <div className="brand">
         <span className="name">AnyView</span>
         <span className="ver">v0.5</span>
+        <button type="button" className="icon-btn rail-close" aria-label="Close navigation" onClick={onClose}>
+          <Icon name="x" size={15} />
+        </button>
       </div>
-      <div className="rail-scroll">
+      <nav className="rail-scroll" aria-label="Main pages">
         <div className="rail-section">{NAV.map(item)}</div>
         <div className="rail-section">
           <div className="hd">Video pipeline</div>
@@ -185,7 +284,7 @@ function Sidebar() {
         </div>
 
         {liveEvent && (
-          <Link className="rail-live" to={`/events/${liveEvent.id}`}>
+          <Link className="rail-live" to={`/events/${liveEvent.id}`} onClick={onNavigate}>
             <span className="row" style={{ gap: 6 }}>
               <span className="live-mark" />
               <span className="live-code mono">{liveEvent.code}</span>
@@ -205,7 +304,7 @@ function Sidebar() {
         <div className="rail-section">
           {item({ to: "/settings", icon: "settings", label: "Settings", match: (r) => r.name === "settings" })}
         </div>
-      </div>
+      </nav>
       <div className="rail-foot">
         <span className="pill">
           <span className={`pdot ${data.error ? "err" : ""}`} />
@@ -218,18 +317,37 @@ function Sidebar() {
 
 // ─── Topbar ──────────────────────────────────────────────────
 
-function Topbar({ onOpenCmd }) {
+// Routes that surface their own context-aware track action, so the global
+// button would just be a redundant second "track" control.
+const CONTEXT_TRACK_ROUTES = new Set(["match", "match-heatmap", "job-video", "track"]);
+
+function Topbar({ onOpenCmd, onOpenNav, navOpen, navButtonRef, commandButtonRef }) {
+  const route = useRoute();
   return (
     <div className="topbar">
+      <button
+        ref={navButtonRef}
+        type="button"
+        className="nav-toggle"
+        aria-label="Open navigation"
+        aria-controls="primary-navigation"
+        aria-expanded={navOpen}
+        onClick={onOpenNav}
+      >
+        <span className="nav-toggle-mark" aria-hidden="true"><i /><i /><i /></span>
+        <span>Menu</span>
+      </button>
       <Crumbs />
-      <button type="button" className="search" onClick={onOpenCmd}>
+      <button ref={commandButtonRef} type="button" className="search" onClick={onOpenCmd}>
         <Icon name="search" size={13} />
         <span className="placeholder">Search teams, matches, events, jobs…</span>
         <span className="kbd">⌘K</span>
       </button>
-      <Link className="btn" to="/track">
-        <Icon name="plus" size={12} /> Track a match
-      </Link>
+      {!CONTEXT_TRACK_ROUTES.has(route.name) && (
+        <Link className="btn topbar-track" to="/track">
+          <Icon name="plus" size={12} /> <span>Track a match</span>
+        </Link>
+      )}
     </div>
   );
 }
@@ -284,6 +402,7 @@ function buildCrumbs(route, data) {
     case "jobs": return [{ label: "Tracking jobs" }];
     case "job": return [{ label: "Tracking jobs", to: "/jobs" }, { label: params.id }];
     case "job-video": return [{ label: "Tracking jobs", to: "/jobs" }, { label: params.id, to: `/jobs/${params.id}` }, { label: "Video" }];
+    case "identity-review": return [{ label: "Tracking jobs", to: "/jobs" }, { label: params.id, to: `/jobs/${params.id}` }, { label: "Identity review" }];
     case "watchers": return [{ label: "Stream watchers" }];
     case "calibrations": return [{ label: "Calibrations" }];
     case "calibration": return [{ label: "Calibrations", to: "/calibrations" }, { label: params.id === "new" ? "New calibration" : params.id }];
@@ -340,6 +459,7 @@ function CommandPalette({ onClose }) {
   const data = useData();
   const [q, setQ] = React.useState("");
   const [idx, setIdx] = React.useState(0);
+  const dialogRef = React.useRef(null);
 
   const results = React.useMemo(() => {
     const items = [];
@@ -360,7 +480,9 @@ function CommandPalette({ onClose }) {
       .slice(0, 6)
       .forEach((t) => items.push({ kind: "team", primary: `${t.num} — ${t.name}`, secondary: t.city, to: `/teams/${t.num}` }));
     data.events
-      .filter((e) => !q || e.name.toLowerCase().includes(ql) || e.code.toLowerCase().includes(ql))
+      // Typing searches the whole season (that's how you find new events);
+      // the empty state only surfaces the events being followed.
+      .filter((e) => (q ? e.name.toLowerCase().includes(ql) || e.code.toLowerCase().includes(ql) : e.followed))
       .slice(0, 4)
       .forEach((e) => items.push({ kind: "event", primary: `${e.code} — ${e.name}`, secondary: e.start, to: `/events/${e.id}` }));
     data.jobs
@@ -387,13 +509,44 @@ function CommandPalette({ onClose }) {
     onClose();
   };
 
+  const trapFocus = (e) => {
+    if (e.key !== "Tab") return;
+    const focusable = [...dialogRef.current.querySelectorAll(
+      'input, a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    )];
+    if (focusable.length === 0) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
+
   return (
     <div className="cmd-overlay" onClick={onClose}>
-      <div className="cmd" onClick={(e) => e.stopPropagation()}>
+      <div
+        ref={dialogRef}
+        className="cmd"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Search and commands"
+        onKeyDown={trapFocus}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="cmd-input">
           <Icon name="search" size={14} />
           <input
             autoFocus
+            role="combobox"
+            aria-label="Search teams, matches, events, jobs, and commands"
+            aria-autocomplete="list"
+            aria-controls="command-results"
+            aria-expanded="true"
+            aria-activedescendant={results[idx] ? `command-result-${idx}` : undefined}
             placeholder="Search teams, matches, events, jobs… or type a command"
             value={q}
             onChange={(e) => { setQ(e.target.value); setIdx(0); }}
@@ -405,12 +558,15 @@ function CommandPalette({ onClose }) {
           />
           <span className="kbd">esc</span>
         </div>
-        <div className="cmd-results">
+        <div id="command-results" className="cmd-results" role="listbox" aria-label="Search results">
           {results.length === 0 && <Empty title="No results" sub="Try a team number or match key" />}
           {results.map((it, i) => (
             <Link
               key={`${it.kind}-${it.to}-${i}`}
+              id={`command-result-${i}`}
               to={it.to}
+              role="option"
+              aria-selected={i === idx}
               className={`cmd-item ${i === idx ? "active" : ""}`}
               onClick={onClose}
               onMouseEnter={() => setIdx(i)}

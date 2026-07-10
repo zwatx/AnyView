@@ -1,23 +1,30 @@
-// src/views/review.jsx — match review workspace
+// src/views/review.jsx — match workspace
 //
 // One master clock (match-relative t) drives both panes: the video element
 // seeks/plays against t + video_offset, the field renders pathPointAt(t).
 // When the video is visible it is the clock source (rAF sampling); in
 // field-only layouts a timer drives t.
+//
+// The stage is composable: video / field replay / heatmap / notes panels are
+// added, removed, and drag-reordered, with the list in ?panels= so any view
+// is a shareable URL. /matches/:key/heatmap resolves here with the heatmap
+// panel up (old links keep working).
 
 import React from "react";
 import { Icon } from "../icons.jsx";
 import { Link, useRoute } from "../router.jsx";
+import { apiGet, apiPut, apiPost } from "../api.js";
 import { Empty, Note, Segmented, Section, ToggleRow, StatusOf } from "../primitives.jsx";
-import { FieldSchematic, RobotPip } from "../field.jsx";
+import { FieldSchematic, RobotPip, HeatmapLayer } from "../field.jsx";
 import {
-  useData, useRobotTracks, useDetections, findFrameAtTime, pathPointAt,
+  useData, useRobotTracks, useDetections, useIdentity, findFrameAtTime, pathPointAt,
   rebuiltPhaseAt, REBUILT_TIMING, REBUILT_CUMULATIVE,
 } from "../store.jsx";
 import { fmtTime, shortMatchKey } from "../util.js";
 import { ScoreBand } from "./matches.jsx";
+import { PHASE_ITEMS, phasePoints } from "./heatmap.jsx";
 
-export function ReviewView({ matchKey, jobId }) {
+export function ReviewView({ matchKey, jobId, defaultPanels }) {
   const data = useData();
 
   // Resolve the match/job pair from either entry point.
@@ -30,9 +37,15 @@ export function ReviewView({ matchKey, jobId }) {
   const matchJobs = match
     ? data.jobs.filter((j) => j.match === match.id || j.match === match.key)
     : [];
+  // Most recent complete job for the match, sorted explicitly by `started`
+  // (ISO strings; lexicographic compare, null-safe) instead of relying on
+  // data.jobs array order. Matches the backend's "latest complete job per
+  // match" rule in /api/track-points, so re-tracked matches show the new job.
   const job = jobId
     ? data.jobs.find((x) => x.id === jobId)
-    : matchJobs.filter((j) => j.status === "complete").slice(-1)[0];
+    : matchJobs
+        .filter((j) => j.status === "complete")
+        .sort((a, b) => String(b.started || "").localeCompare(String(a.started || "")))[0];
 
   if (data.loaded && !match && !job) {
     return <Empty title={matchKey ? "Match not found" : "Job not found"} action={<Link className="btn" to={matchKey ? "/matches" : "/jobs"}>Back to list</Link>} />;
@@ -90,17 +103,17 @@ export function ReviewView({ matchKey, jobId }) {
     }
     return (
       <>
-        <ReviewHead match={match} job={null} layout={null} />
+        <ReviewHead match={match} job={null} />
         <ScoreBand match={match} />
         <div className="view-body" style={{ padding: 16 }}>{note}</div>
       </>
     );
   }
 
-  return <ReviewWorkspace match={match} job={job} />;
+  return <ReviewWorkspace match={match} job={job} defaultPanels={defaultPanels} />;
 }
 
-function ReviewHead({ match, job, layout, setLayout, options }) {
+function ReviewHead({ match, job, tools }) {
   const data = useData();
   const ev = data.getEvent(match?.event_id || job?.event);
   return (
@@ -120,35 +133,83 @@ function ReviewHead({ match, job, layout, setLayout, options }) {
         </div>
       </div>
       <div className="tail">
-        {options?.length > 1 && setLayout && (
-          <Segmented value={layout} onChange={setLayout} items={options} />
-        )}
         {match && !match.played && (
           <Link className="btn" to={`/plan?match=${match.id}`}>
             <Icon name="splitview" size={12} /> Plan
           </Link>
         )}
-        {match && match.tracked && (
-          <Link className="btn" to={`/matches/${match.id}/heatmap`}>
-            <Icon name="heatmap" size={12} /> Heatmap
-          </Link>
-        )}
+        {tools}
       </div>
     </div>
   );
 }
 
-function ReviewWorkspace({ match, job }) {
+// ─── Workspace panels ────────────────────────────────────────
+
+const PANEL_DEFS = [
+  { id: "video", label: "Video", icon: "play" },
+  { id: "field", label: "Field replay", icon: "topdown" },
+  { id: "heatmap", label: "Heatmap", icon: "heatmap" },
+  { id: "notes", label: "Notes", icon: "edit" },
+];
+
+function ReviewWorkspace({ match, job, defaultPanels }) {
   const { query, setQuery } = useRoute();
   const { robots, loading: tracksLoading } = useRobotTracks(job.status === "complete" ? { jobId: job.id } : null);
   const { data: detData, loading: detLoading } = useDetections(job.status === "complete" ? job.id : null);
+  const { data: identity, setData: setIdentity } = useIdentity(job.status === "complete" ? job.id : null);
 
   const videoSrc = job.status === "complete" ? `/api/jobs/${encodeURIComponent(job.id)}/source-video` : null;
-  const [videoError, setVideoError] = React.useState(false);
-  React.useEffect(() => setVideoError(false), [videoSrc]);
+  const [videoFailureFor, setVideoFailureFor] = React.useState(null);
+  const videoError = videoFailureFor === videoSrc;
 
   const hasField = robots.length > 0;
   const hasVideo = !!videoSrc && !videoError;
+  const fieldish = hasField || tracksLoading;
+
+  // Why a panel can't render right now (null = available).
+  const blocked = {
+    video: hasVideo ? null : "no local video",
+    field: fieldish ? null : "needs a calibration",
+    heatmap: fieldish ? null : "needs a calibration",
+    notes: match ? null : "pair to a match first",
+  };
+  const fallback = ["video", "field"].filter((id) => !blocked[id]);
+
+  // Panel list lives in the URL. ?panels=none means "deliberately empty";
+  // legacy ?layout=video|field|both links still resolve.
+  const legacy = { video: ["video"], field: ["field"], both: ["video", "field"] }[query.layout];
+  const requested = query.panels === "none"
+    ? []
+    : (query.panels || "").split(",").filter((id) => PANEL_DEFS.some((d) => d.id === id));
+  const wanted = query.panels
+    ? requested
+    : (legacy || (defaultPanels || []).filter((id) => !blocked[id]));
+  const shown = (query.panels || legacy || wanted.length ? wanted : fallback).filter((id) => !blocked[id]);
+
+  const setPanels = (list) => setQuery({
+    panels: list.length === 0 ? "none" : list.join(",") === fallback.join(",") ? null : list.join(","),
+    layout: null,
+  });
+
+  // Drag-to-reorder: ephemeral order while dragging, committed on drop.
+  const [dragId, setDragId] = React.useState(null);
+  const [dragOrder, setDragOrder] = React.useState(null);
+  const order = dragOrder || shown;
+  const dragStart = (id) => { setDragId(id); setDragOrder(shown); };
+  const dragEnter = (id) => {
+    if (!dragId || id === dragId) return;
+    setDragOrder((prev) => {
+      const list = (prev || shown).filter((x) => x !== dragId);
+      list.splice(list.indexOf(id) === -1 ? list.length : list.indexOf(id), 0, dragId);
+      return list;
+    });
+  };
+  const dragEnd = () => {
+    if (dragOrder && dragOrder.join(",") !== shown.join(",")) setPanels(dragOrder);
+    setDragId(null);
+    setDragOrder(null);
+  };
 
   // t=0 is match start; the video usually has pre-match padding.
   const videoOffset = robots[0]?.video_offset ?? detData?.match_start_video_ts ?? 0;
@@ -158,13 +219,6 @@ function ReviewWorkspace({ match, job }) {
     return Math.max(REBUILT_TIMING.total, Math.ceil(lastTrack));
   }, [robots]);
 
-  const available = [
-    hasVideo && hasField && { id: "both", label: "Video + field" },
-    hasVideo && { id: "video", label: "Video" },
-    hasField && { id: "field", label: "Field" },
-  ].filter(Boolean);
-  const layout = available.some((o) => o.id === query.layout) ? query.layout : (available[0]?.id || "video");
-
   // ── master clock ──
   const videoRef = React.useRef(null);
   const [t, setT] = React.useState(() => Math.max(0, Number(query.t) || 0));
@@ -172,7 +226,7 @@ function ReviewWorkspace({ match, job }) {
   const tRef = React.useRef(t);
   React.useEffect(() => { tRef.current = t; }, [t]);
 
-  const videoVisible = hasVideo && layout !== "field";
+  const videoVisible = hasVideo && order.includes("video");
 
   const seek = React.useCallback((next) => {
     const clamped = Math.min(duration, Math.max(0, next));
@@ -234,7 +288,7 @@ function ReviewWorkspace({ match, job }) {
   const [showLabels, setShowLabels] = React.useState(true);
   const [hidden, setHidden] = React.useState(() => new Set());
 
-  const visibleRobots = robots.filter((r) => !hidden.has(r.track_id));
+  const visibleRobots = robots.filter((r) => !hidden.has(r.id));
   const inFrame = visibleRobots
     .map((r) => ({ r, p: pathPointAt(r.path, t) }))
     .filter(({ p }) => p && Math.abs(p.t - t) <= 1.0);
@@ -242,26 +296,117 @@ function ReviewWorkspace({ match, job }) {
     ? inFrame.reduce((s, { p }) => s + (p.conf || 0), 0) / inFrame.length
     : null;
 
+  // Segments grouped by local track id (suffix of the full track_id), so the
+  // overlay can resolve a detection's team at the current frame.
+  const segsByTid = React.useMemo(() => {
+    const out = {};
+    for (const s of identity?.segments || []) {
+      const tid = Number(String(s.track_id).split("_").pop());
+      (out[tid] ||= []).push(s);
+    }
+    return out;
+  }, [identity]);
+  const teamForDetection = React.useCallback((localTid, frameIndex) => {
+    if (localTid == null || frameIndex == null) return null;
+    const segs = segsByTid[localTid];
+    if (!segs) return null;
+    const seg = segs.find((s) => frameIndex >= s.start_frame && frameIndex <= s.end_frame);
+    return seg?.team_key ? String(seg.team_key).replace(/^frc/, "") : null;
+  }, [segsByTid]);
+
   const videoTime = t + videoOffset;
   const currentFrame = detData ? findFrameAtTime(detData.frames, videoTime) : null;
   const currentDets = currentFrame?.detections || [];
   const visibleDets = currentDets.filter((d) => d.confidence >= confMin);
   const phase = rebuiltPhaseAt(t, match);
+  const heatPhase = PHASE_ITEMS.some((p) => p.id === query.phase) ? query.phase : "all";
 
   const stageBusy = (tracksLoading || detLoading) && !hasVideo && !hasField;
+  const complete = job.status === "complete";
+
+  const panelBody = (id) => {
+    if (id === "video") {
+      return (
+        <div className="review-video">
+          <video
+            ref={videoRef}
+            key={videoSrc}
+            src={videoSrc}
+            preload="metadata"
+            muted
+            playsInline
+            onError={() => setVideoFailureFor(videoSrc)}
+            onLoadedMetadata={(e) => { e.target.currentTime = tRef.current + videoOffset; }}
+            onEnded={() => setPlaying(false)}
+          />
+          {overlays.boxes && visibleDets.length > 0 && (
+            <DetectionOverlay
+              dets={visibleDets}
+              vw={detData?.video_width || 1280}
+              vh={detData?.video_height || 720}
+              overlays={overlays}
+              teamFor={(d) => teamForDetection(d.track_id, currentFrame?.frame_index)}
+            />
+          )}
+        </div>
+      );
+    }
+    if (id === "field") {
+      if (!hasField) return <Empty title="Loading robot tracks…" />;
+      return (
+        <div className="panel-scroll">
+          <FieldSchematic showLabels={showLabels}>
+            {visibleRobots.map((r) => {
+              const cur = pathPointAt(r.path, t);
+              if (!cur) return null;
+              const trail = showTrails
+                ? r.path.filter((p) => p.t >= t - trailLen && p.t <= t)
+                : [];
+              return (
+                <RobotPip
+                  key={r.id}
+                  x={cur.x} y={cur.y}
+                  team={r.label} alliance={r.alliance}
+                  size={140} showLabel={showLabels} trail={trail}
+                  faded={Math.abs(cur.t - t) > 1.5}
+                />
+              );
+            })}
+          </FieldSchematic>
+        </div>
+      );
+    }
+    if (id === "heatmap") {
+      return (
+        <HeatmapPanel
+          robots={robots}
+          loading={tracksLoading}
+          match={match}
+          phase={heatPhase}
+          onPhase={(v) => setQuery({ phase: v === "all" ? null : v })}
+        />
+      );
+    }
+    if (id === "notes") return <NotesPanel key={match.id} matchKey={match.id} />;
+    return null;
+  };
 
   return (
     <>
-      <ReviewHead match={match} job={job} layout={layout} options={available}
-        setLayout={(v) => setQuery({ layout: v === available[0]?.id ? null : v })} />
+      <ReviewHead
+        match={match} job={job}
+        tools={complete && (
+          <AddPanelMenu blocked={blocked} shown={order} onAdd={(id) => setPanels([...shown, id])} />
+        )}
+      />
       {match && <ScoreBand match={match} />}
 
       <div className="review">
         <div className="review-main">
-          <div className={`review-stage ${layout === "both" ? "both" : ""}`}>
+          <div className={`review-stage n${Math.min(4, Math.max(1, order.length))}`}>
             {stageBusy && <Empty title="Loading match data…" />}
 
-            {!stageBusy && job.status !== "complete" && (
+            {!stageBusy && !complete && (
               <Note
                 title={job.status === "failed" ? "Tracking failed" : "Tracking in progress"}
                 detail={job.status === "failed"
@@ -271,67 +416,53 @@ function ReviewWorkspace({ match, job }) {
               />
             )}
 
-            {videoVisible && (
-              <div className="review-pane">
-                <div className="review-video">
-                  <video
-                    ref={videoRef}
-                    key={videoSrc}
-                    src={videoSrc}
-                    preload="auto"
-                    muted
-                    playsInline
-                    onError={() => setVideoError(true)}
-                    onLoadedMetadata={(e) => { e.target.currentTime = tRef.current + videoOffset; }}
-                    onEnded={() => setPlaying(false)}
-                  />
-                  {overlays.boxes && visibleDets.length > 0 && (
-                    <DetectionOverlay
-                      dets={visibleDets}
-                      vw={detData?.video_width || 1280}
-                      vh={detData?.video_height || 720}
-                      overlays={overlays}
-                    />
-                  )}
-                </div>
-              </div>
+            {complete && !stageBusy && order.length === 0 && (
+              fallback.length === 0 ? (
+                <Note
+                  title="Nothing to replay"
+                  detail="This job has no local video and no field-projected tracks. Re-run it with a calibration attached to get the top-down replay."
+                  action={<Link className="btn sm" to={`/jobs/${job.id}`}>Open job</Link>}
+                />
+              ) : (
+                <Empty
+                  icon="splitview"
+                  title="No panels on the stage"
+                  sub="Use “Add panel” above to bring back video, field replay, heatmap, or notes."
+                />
+              )
             )}
 
-            {job.status === "complete" && hasField && layout !== "video" && (
-              <div className="review-pane">
-                <div className="review-field">
-                  <FieldSchematic showLabels={showLabels}>
-                    {visibleRobots.map((r) => {
-                      const cur = pathPointAt(r.path, t);
-                      if (!cur) return null;
-                      const trail = showTrails
-                        ? r.path.filter((p) => p.t >= t - trailLen && p.t <= t)
-                        : [];
-                      return (
-                        <RobotPip
-                          key={r.track_id}
-                          x={cur.x} y={cur.y}
-                          team={r.label} alliance={r.alliance}
-                          size={140} showLabel={showLabels} trail={trail}
-                          faded={Math.abs(cur.t - t) > 1.5}
-                        />
-                      );
-                    })}
-                  </FieldSchematic>
-                </div>
-              </div>
-            )}
-
-            {job.status === "complete" && !hasVideo && !hasField && !tracksLoading && !detLoading && (
-              <Note
-                title="Nothing to replay"
-                detail="This job has no local video and no field-projected tracks. Re-run it with a calibration attached to get the top-down replay."
-                action={<Link className="btn sm" to={`/jobs/${job.id}`}>Open job</Link>}
-              />
-            )}
+            {complete && order.map((id) => {
+              const def = PANEL_DEFS.find((d) => d.id === id);
+              return (
+                <section
+                  key={id}
+                  className={`panel ${dragId === id ? "dragging" : ""}`}
+                  onDragEnter={(e) => { e.preventDefault(); dragEnter(id); }}
+                  onDragOver={(e) => e.preventDefault()}
+                >
+                  <div
+                    className="panel-hd"
+                    draggable={order.length > 1}
+                    title={order.length > 1 ? "Drag to reorder" : undefined}
+                    onDragStart={(e) => { e.dataTransfer.effectAllowed = "move"; dragStart(id); }}
+                    onDragEnd={dragEnd}
+                  >
+                    <Icon name={def.icon} size={12} />
+                    <span>{def.label}</span>
+                    <span className="tail">
+                      <button className="icon-btn" title="Remove panel" onClick={() => setPanels(shown.filter((x) => x !== id))}>
+                        <Icon name="x" size={11} />
+                      </button>
+                    </span>
+                  </div>
+                  <div className="panel-body">{panelBody(id)}</div>
+                </section>
+              );
+            })}
           </div>
 
-          {job.status === "complete" && (hasVideo || hasField) && (
+          {complete && (order.includes("video") || order.includes("field")) && (
             <div className="review-transport">
               <Transport
                 t={t} duration={duration} playing={playing} match={match}
@@ -349,16 +480,16 @@ function ReviewWorkspace({ match, job }) {
               <table className="tbl">
                 <tbody>
                   {robots.map((r) => {
-                    const on = !hidden.has(r.track_id);
+                    const on = !hidden.has(r.id);
                     const cur = pathPointAt(r.path, t);
                     return (
                       <tr
-                        key={r.track_id}
+                        key={r.id}
                         className="rowlink"
                         style={{ opacity: on ? 1 : 0.4 }}
                         onClick={() => {
                           const n = new Set(hidden);
-                          if (n.has(r.track_id)) n.delete(r.track_id); else n.add(r.track_id);
+                          if (n.has(r.id)) n.delete(r.id); else n.add(r.id);
                           setHidden(n);
                         }}
                       >
@@ -380,7 +511,15 @@ function ReviewWorkspace({ match, job }) {
             </Section>
           )}
 
-          {hasVideo && (
+          <IdentitySection
+            identity={identity}
+            robots={robots}
+            onSeek={seek}
+            onPayload={setIdentity}
+            jobId={job.id}
+          />
+
+          {hasVideo && order.includes("video") && (
             <Section title="Video overlays">
               <div className="pad">
                 <ToggleRow on={overlays.boxes} onChange={(v) => setOverlays((o) => ({ ...o, boxes: v }))}>Bounding boxes</ToggleRow>
@@ -399,7 +538,7 @@ function ReviewWorkspace({ match, job }) {
             </Section>
           )}
 
-          {hasField && layout !== "video" && (
+          {hasField && order.includes("field") && (
             <Section title="Field display">
               <div className="pad">
                 <ToggleRow on={showTrails} onChange={setShowTrails}>Robot trails</ToggleRow>
@@ -445,7 +584,304 @@ function ReviewWorkspace({ match, job }) {
   );
 }
 
-function DetectionOverlay({ dets, vw, vh, overlays }) {
+function AddPanelMenu({ blocked, shown, onAdd }) {
+  const [open, setOpen] = React.useState(false);
+  const [pos, setPos] = React.useState(null);
+  const btnRef = React.useRef(null);
+  const popRef = React.useRef(null);
+
+  React.useEffect(() => {
+    if (!open) return undefined;
+    const onDown = (e) => {
+      if (!popRef.current?.contains(e.target) && !btnRef.current?.contains(e.target)) setOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [open]);
+
+  const items = PANEL_DEFS.filter((d) => !shown.includes(d.id));
+  return (
+    <>
+      <button
+        ref={btnRef}
+        className="btn"
+        disabled={items.length === 0}
+        title={items.length === 0 ? "Every panel is already on the stage" : undefined}
+        onClick={() => {
+          const r = btnRef.current.getBoundingClientRect();
+          setPos({ top: r.bottom + 4, left: Math.min(r.left, window.innerWidth - 252) });
+          setOpen((o) => !o);
+        }}
+      >
+        <Icon name="plus" size={11} /> Add panel
+      </button>
+      {open && (
+        <div className="pk-pop" ref={popRef} style={{ ...pos, width: 240 }}>
+          <div className="pk-list">
+            {items.map((d) => (
+              <button
+                key={d.id}
+                type="button"
+                className="pk-item"
+                disabled={!!blocked[d.id]}
+                onClick={() => { onAdd(d.id); setOpen(false); }}
+              >
+                <Icon name={d.icon} size={12} />
+                <span className="pk-name">{d.label}</span>
+                {blocked[d.id] && <span className="pk-tail pk-dim">{blocked[d.id]}</span>}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+// Combined red + blue heatmap for this match, phase-sectioned. The phase sits
+// in ?phase= so it survives the trip to/from the heatmap explorer.
+function HeatmapPanel({ robots, loading, match, phase, onPhase }) {
+  const forAlliance = (alliance) =>
+    phasePoints(robots.filter((r) => r.alliance === alliance), phase, () => match);
+  const red = forAlliance("red");
+  const blue = forAlliance("blue");
+  return (
+    <>
+      <div className="panel-tools">
+        <Segmented value={phase} onChange={onPhase} items={PHASE_ITEMS} />
+        <span className="grow" />
+        <span className="mono muted" style={{ fontSize: 10.5 }}>
+          {loading ? "loading…" : `${(red.length + blue.length).toLocaleString()} samples`}
+        </span>
+      </div>
+      <div className="panel-scroll">
+        {loading && robots.length === 0 ? (
+          <Empty title="Loading robot tracks…" />
+        ) : (
+          <>
+            <FieldSchematic showLabels={false}>
+              <HeatmapLayer points={red} alliance="red" />
+              <HeatmapLayer points={blue} alliance="blue" />
+            </FieldSchematic>
+            {red.length + blue.length === 0 && (
+              <div className="tbl-note" style={{ textAlign: "center" }}>No samples in this phase.</div>
+            )}
+          </>
+        )}
+      </div>
+    </>
+  );
+}
+
+// Per-match scouting notes, autosaved to the local backend.
+function NotesPanel({ matchKey }) {
+  const [text, setText] = React.useState(null);
+  const [status, setStatus] = React.useState("loading");
+  const timer = React.useRef(null);
+  const latest = React.useRef("");
+
+  React.useEffect(() => {
+    let cancelled = false;
+    apiGet(`/api/matches/${encodeURIComponent(matchKey)}/notes`)
+      .then((d) => {
+        if (cancelled) return;
+        setText(d.content || "");
+        latest.current = d.content || "";
+        setStatus("saved");
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setText("");
+        setStatus("error");
+      });
+    return () => { cancelled = true; window.clearTimeout(timer.current); };
+  }, [matchKey]);
+
+  const onChange = (value) => {
+    setText(value);
+    latest.current = value;
+    setStatus("dirty");
+    window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => {
+      setStatus("saving");
+      apiPut(`/api/matches/${encodeURIComponent(matchKey)}/notes`, { content: value })
+        .then(() => { if (latest.current === value) setStatus("saved"); })
+        .catch(() => setStatus("error"));
+    }, 700);
+  };
+
+  if (text === null) return <div className="sec-empty">Loading notes…</div>;
+  return (
+    <>
+      <textarea
+        className="notes-input"
+        placeholder="Scouting notes for this match — strategy, failure modes, defense assignments…"
+        value={text}
+        onChange={(e) => onChange(e.target.value)}
+      />
+      <div className="notes-foot">
+        {status === "dirty" || status === "saving" ? <span>Saving…</span>
+          : status === "error" ? <span className="err">Couldn't save — is the backend up?</span>
+            : <span>Saved</span>}
+      </div>
+    </>
+  );
+}
+
+// Identity review rail: confirm the starting lineup and clear flagged
+// identity-risk events. Every pin/dismiss re-solves on the server and returns
+// the refreshed payload, which onPayload swaps into state without a refetch.
+// A single `busy` flag disables the whole panel while a request is in flight;
+// failures are swallowed silently (this view has no toast) and leave the data
+// unchanged.
+// A review crop thumbnail. Zoomable crops toggle to a larger inline height on
+// click (no modal); a broken/missing image removes itself.
+// Keyed by `src` at each call site, so a changed source remounts and resets
+// this local state rather than needing a reset effect.
+function CropImg({ src, alt, className, zoomable }) {
+  const [hidden, setHidden] = React.useState(false);
+  const [big, setBig] = React.useState(false);
+  if (hidden) return null;
+  return (
+    <img
+      src={src}
+      alt={alt || ""}
+      loading="lazy"
+      className={`${className}${zoomable && big ? " big" : ""}`}
+      onClick={zoomable ? (e) => { e.stopPropagation(); setBig((b) => !b); } : undefined}
+      onError={() => setHidden(true)}
+    />
+  );
+}
+
+function IdentitySection({ identity, robots, onSeek, onPayload, jobId }) {
+  const [busy, setBusy] = React.useState(false);
+
+  const crops = identity?.crops || { lineup: {} };
+  const cropSrc = React.useCallback(
+    (f) => `/api/jobs/${encodeURIComponent(jobId)}/identity/crops/${encodeURIComponent(f)}`,
+    [jobId],
+  );
+
+  const run = React.useCallback(async (fn) => {
+    setBusy(true);
+    try {
+      const res = await fn();
+      if (res) onPayload(res);
+    } catch {
+      // leave the current view unchanged on failure — no toast in this view
+    } finally {
+      setBusy(false);
+    }
+  }, [onPayload]);
+
+  // Segments grouped by full track_id, ascending by start_frame.
+  const segsByTrack = React.useMemo(() => {
+    const out = {};
+    for (const s of identity?.segments || []) (out[s.track_id] ||= []).push(s);
+    for (const list of Object.values(out)) list.sort((a, b) => a.start_frame - b.start_frame);
+    return out;
+  }, [identity]);
+
+  // Segments carrying non-'prior' (confirmed/manual) evidence — a track with
+  // any such segment is already vouched for and drops off the lineup strip.
+  const pinnedSegs = React.useMemo(() => {
+    const out = new Set();
+    for (const e of identity?.evidence || []) if (e.source !== "prior") out.add(e.segment_id);
+    return out;
+  }, [identity]);
+
+  const teams = identity?.teams || { red: [], blue: [] };
+  const clusters = identity?.clusters || [];
+
+  const teamNum = (key) => String(key || "").replace(/^frc/, "");
+
+  // Robots whose track has no confirmed evidence on any segment.
+  const lineup = React.useMemo(() => {
+    const out = [];
+    const firstRunByTrack = new Map();
+    for (const r of robots) {
+      const prior = firstRunByTrack.get(r.track_id);
+      if (!prior || (r.path[0]?.t ?? Infinity) < (prior.path[0]?.t ?? Infinity)) {
+        firstRunByTrack.set(r.track_id, r);
+      }
+    }
+    for (const r of firstRunByTrack.values()) {
+      const segs = segsByTrack[r.track_id];
+      if (!segs || segs.length === 0) continue;
+      if (segs.some((s) => pinnedSegs.has(s.segment_id))) continue;
+      out.push({ robot: r, first: segs[0] });
+    }
+    return out;
+  }, [robots, segsByTrack, pinnedSegs]);
+
+  if (!identity) return null;
+  if (clusters.length === 0 && lineup.length === 0) return null;
+
+  const pin = (segment_id, team_key) =>
+    run(() => apiPost(`/api/jobs/${jobId}/identity/evidence`, { segment_id, team_key, source: "manual" }));
+
+  const needsReview = clusters.filter((c) => c.status === "needs_review").length;
+  const autoCount = clusters.filter((c) => c.status === "auto").length;
+  const dismissedCount = clusters.filter((c) => c.status === "dismissed").length;
+  const meta = needsReview ? `${needsReview} to review` : "all clear";
+
+  const TeamChips = ({ alliance, current, onPick }) => (
+    <span className="id-teams">
+      {(teams[alliance] || []).map((key) => (
+        <button
+          key={key}
+          type="button"
+          className={`tchip ${key === current ? "on" : ""}`}
+          disabled={busy}
+          onClick={(e) => { e.stopPropagation(); onPick(key); }}
+        >
+          {teamNum(key)}
+        </button>
+      ))}
+    </span>
+  );
+
+  return (
+    <Section title="Identity" meta={meta}>
+      {lineup.length > 0 && (
+        <>
+          <div className="id-subhead">Confirm lineup</div>
+          {lineup.map(({ robot, first }) => {
+            const tid = Number(String(robot.track_id).split("_").pop());
+            const lineupCrop = crops.lineup?.[tid];
+            return (
+              <div key={robot.track_id} className="id-lineup" onClick={() => onSeek(0.5)}>
+                <span className="sw" style={{ background: robot.alliance === "red" ? "var(--red)" : "var(--blue)" }} />
+                {lineupCrop && (
+                  <CropImg key={lineupCrop} src={cropSrc(lineupCrop)} alt={`robot ${robot.label}`} className="id-crop-lineup" zoomable={false} />
+                )}
+                <span className="id-label mono primary">{robot.label}</span>
+                <TeamChips
+                  alliance={robot.alliance}
+                  current={first.team_key}
+                  onPick={(key) => pin(first.segment_id, key)}
+                />
+              </div>
+            );
+          })}
+        </>
+      )}
+
+      <div className="id-review-cta">
+        <Link className={`btn ${needsReview ? "primary" : ""} id-review-btn`} to={`/jobs/${jobId}/identity-review`}>
+          <Icon name="splitview" size={12} />
+          {needsReview ? `Review identity (${needsReview})` : "Open identity review"}
+        </Link>
+        <div className="tbl-note">
+          {needsReview} to review · {autoCount} auto · {dismissedCount} dismissed
+        </div>
+      </div>
+    </Section>
+  );
+}
+
+function DetectionOverlay({ dets, vw, vh, overlays, teamFor }) {
   return (
     <svg className="overlay" viewBox={`0 0 ${vw} ${vh}`} preserveAspectRatio="xMidYMid meet">
       {dets.map((det, i) => {
@@ -453,6 +889,9 @@ function DetectionOverlay({ dets, vw, vh, overlays }) {
         const color = overlays.alliance
           ? (det.label === "red" ? "rgb(255 70 70 / 0.9)" : det.label === "blue" ? "rgb(50 130 255 / 0.9)" : "rgb(255 180 40 / 0.9)")
           : "rgb(42 181 255 / 0.9)";
+        // Prefer the resolved team number from identity segments; fall back to
+        // the alliance label when identity has nothing for this detection.
+        const labelText = overlays.labels ? (teamFor?.(det) || det.label) : "";
         const tagW = (overlays.labels ? 46 : 0) + (overlays.conf ? 40 : 0);
         return (
           <g key={`${det.label}-${i}`}>
@@ -461,7 +900,7 @@ function DetectionOverlay({ dets, vw, vh, overlays }) {
               <>
                 <rect x={x1} y={Math.max(0, y1 - 20)} width={tagW + 8} height="20" fill={color} rx="2" />
                 <text x={x1 + 4} y={Math.max(0, y1 - 20) + 14} fontFamily="Geist Mono, monospace" fontSize="12" fontWeight="600" fill="white">
-                  {overlays.labels ? det.label : ""}{overlays.labels && overlays.conf ? " " : ""}{overlays.conf ? det.confidence.toFixed(2) : ""}
+                  {labelText}{overlays.labels && overlays.conf ? " " : ""}{overlays.conf ? det.confidence.toFixed(2) : ""}
                 </text>
               </>
             )}
@@ -473,6 +912,13 @@ function DetectionOverlay({ dets, vw, vh, overlays }) {
 }
 
 // ─── Transport (master clock UI) ─────────────────────────────
+
+function allianceStateLabel(active, phaseId) {
+  if (phaseId === "switch") return "set";
+  if (active === true) return "active";
+  if (active === false) return "inactive";
+  return "unknown";
+}
 
 export function Transport({ t, duration, playing, match, onScrub, onScrubEnd, onTogglePlay, videoTime, step = 5 }) {
   const phase = rebuiltPhaseAt(t, match);
@@ -497,6 +943,19 @@ export function Transport({ t, duration, playing, match, onScrub, onScrubEnd, on
       onScrubEnd?.();
     }
   };
+  const onTimelineKeyDown = (e) => {
+    let next = null;
+    if (e.key === "ArrowLeft" || e.key === "ArrowDown") next = t - step;
+    if (e.key === "ArrowRight" || e.key === "ArrowUp") next = t + step;
+    if (e.key === "PageDown") next = t - 10;
+    if (e.key === "PageUp") next = t + 10;
+    if (e.key === "Home") next = 0;
+    if (e.key === "End") next = duration;
+    if (next == null) return;
+    e.preventDefault();
+    onScrub(Math.min(duration, Math.max(0, next)));
+    onScrubEnd?.();
+  };
 
   return (
     <div className="transport">
@@ -504,7 +963,7 @@ export function Transport({ t, duration, playing, match, onScrub, onScrubEnd, on
         <div className={`alliance-status red ${phase.redActive ? "is-active" : ""}`}>
           <span className={`live-dot ${phase.redActive ? "on" : ""}`} />
           <span className="alliance-name">Red</span>
-          <span>{phase.redActive ? "active" : phase.id === "switch" ? "set" : "inactive"}</span>
+          <span>{allianceStateLabel(phase.redActive, phase.id)}</span>
         </div>
         <div className="time-core">
           <span className={`phase-name ${phase.id}`}>{phase.name}</span>
@@ -514,7 +973,7 @@ export function Transport({ t, duration, playing, match, onScrub, onScrubEnd, on
         <div className={`alliance-status blue ${phase.blueActive ? "is-active" : ""}`}>
           <span className={`live-dot ${phase.blueActive ? "on" : ""}`} />
           <span className="alliance-name">Blue</span>
-          <span>{phase.blueActive ? "active" : phase.id === "switch" ? "set" : "inactive"}</span>
+          <span>{allianceStateLabel(phase.blueActive, phase.id)}</span>
         </div>
       </div>
 
@@ -525,11 +984,14 @@ export function Transport({ t, duration, playing, match, onScrub, onScrubEnd, on
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
         onPointerCancel={onPointerUp}
+        onKeyDown={onTimelineKeyDown}
         role="slider"
+        tabIndex={0}
         aria-label="Match timeline"
         aria-valuemin={0}
         aria-valuemax={duration}
         aria-valuenow={Math.round(t)}
+        aria-valuetext={`${fmtTime(t)} of ${fmtTime(duration)}`}
       >
         {REBUILT_CUMULATIVE.map((seg) => (
           <div
@@ -560,8 +1022,10 @@ export function Transport({ t, duration, playing, match, onScrub, onScrubEnd, on
         </button>
         <span className="hud-time">{fmtTime(t)} <span>/ {fmtTime(duration)}</span></span>
         <div className="transport-meta">
-          <span>{phase.id === "switch" ? `${phase.nextActive} opens shift 1` : `${phase.matchRemaining.toFixed(0)}s match left`}</span>
-          <span>{phase.seed} auto seed</span>
+          <span>{phase.id === "switch"
+            ? (phase.nextActive ? `${phase.nextActive} opens shift 1` : "shift 1 order unknown")
+            : `${phase.matchRemaining.toFixed(0)}s match left`}</span>
+          <span>{phase.seed ? `${phase.seed} auto seed` : "auto seed unknown"}</span>
           {videoTime != null && <span>video {fmtTime(videoTime)}</span>}
         </div>
       </div>

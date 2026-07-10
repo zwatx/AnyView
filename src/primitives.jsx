@@ -65,11 +65,12 @@ export function AllianceRow({ alliance, teams }) {
 export function ScoreCell({ r, b, played = true }) {
   if (!played || r == null) return <span className="dash">—</span>;
   const rWins = r > b;
+  const bWins = b > r;
   return (
     <span className="score">
       <span className={`r ${rWins ? "win" : ""}`}>{r}</span>
       <span className="x">–</span>
-      <span className={`b ${!rWins ? "win" : ""}`}>{b}</span>
+      <span className={`b ${bWins ? "win" : ""}`}>{b}</span>
     </span>
   );
 }
@@ -98,9 +99,15 @@ export function LinkTabs({ items }) {
 
 export function Segmented({ items, value, onChange }) {
   return (
-    <div className="seg">
+    <div className="seg" role="group">
       {items.map((it) => (
-        <button key={it.id} type="button" className={value === it.id ? "active" : ""} onClick={() => onChange(it.id)}>
+        <button
+          key={it.id}
+          type="button"
+          className={value === it.id ? "active" : ""}
+          aria-pressed={value === it.id}
+          onClick={() => onChange(it.id)}
+        >
           {it.label}
           {typeof it.count === "number" && <span className="count">{it.count}</span>}
         </button>
@@ -111,11 +118,13 @@ export function Segmented({ items, value, onChange }) {
 
 export function Checkbox({ checked, onChange, children }) {
   return (
-    <label
-      className={`chk ${checked ? "on" : ""}`}
-      onClick={(e) => { e.preventDefault(); onChange(!checked); }}
-    >
-      <span className="bx">
+    <label className={`chk ${checked ? "on" : ""}`}>
+      <input
+        type="checkbox"
+        checked={Boolean(checked)}
+        onChange={(event) => onChange(event.target.checked)}
+      />
+      <span className="bx" aria-hidden="true">
         <Icon name="check" size={10} strokeWidth={2.2} />
       </span>
       {children}
@@ -125,10 +134,15 @@ export function Checkbox({ checked, onChange, children }) {
 
 export function ToggleRow({ on, onChange, children }) {
   return (
-    <div className="toggle-row" onClick={() => onChange(!on)}>
+    <button
+      type="button"
+      className="toggle-row"
+      aria-pressed={Boolean(on)}
+      onClick={() => onChange(!on)}
+    >
       <span>{children}</span>
-      <span className={`toggle ${on ? "on" : ""}`} />
-    </div>
+      <span className={`toggle ${on ? "on" : ""}`} aria-hidden="true" />
+    </button>
   );
 }
 
@@ -162,7 +176,7 @@ export function Section({ title, meta, tail, children }) {
   return (
     <section className="sec">
       <div className="sec-head">
-        <span>{title}</span>
+        <h2>{title}</h2>
         {meta && <span className="meta">{meta}</span>}
         {tail && <span className="tail">{tail}</span>}
       </div>

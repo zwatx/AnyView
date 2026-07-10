@@ -109,15 +109,18 @@ export function JobDetailView({ id }) {
   const { navigate } = useRoute();
   const j = data.jobs.find((x) => x.id === id);
   const [actionBusy, setActionBusy] = React.useState(null);
-  const [runLog, setRunLog] = React.useState([]);
-  const [logState, setLogState] = React.useState("loading");
-  const [previewError, setPreviewError] = React.useState(false);
-  const [tracks, setTracks] = React.useState([]);
-  const [tracksLoading, setTracksLoading] = React.useState(false);
+  const [logResult, setLogResult] = React.useState({ jobId: null, state: "loading", logs: [] });
+  const [previewFailureFor, setPreviewFailureFor] = React.useState(null);
+  const [trackResult, setTrackResult] = React.useState({ jobId: null, tracks: [] });
 
   const jobId = j?.id;
   const jobActive = j ? isActiveJob(j) : false;
   const jobStatus = j?.status;
+  const runLog = logResult.jobId === jobId ? logResult.logs : [];
+  const logState = logResult.jobId === jobId ? logResult.state : "loading";
+  const previewError = previewFailureFor === jobId;
+  const tracks = trackResult.jobId === jobId ? trackResult.tracks : [];
+  const tracksLoading = Boolean(jobId && jobStatus === "complete" && trackResult.jobId !== jobId);
 
   React.useEffect(() => {
     if (!jobId) return undefined;
@@ -126,11 +129,10 @@ export function JobDetailView({ id }) {
       try {
         const logs = await apiGet(`/api/jobs/${encodeURIComponent(jobId)}/logs`);
         if (!cancelled) {
-          setRunLog(logs);
-          setLogState("ready");
+          setLogResult({ jobId, state: "ready", logs });
         }
       } catch {
-        if (!cancelled) setLogState("error");
+        if (!cancelled) setLogResult({ jobId, state: "error", logs: [] });
       }
     };
     loadLogs();
@@ -141,16 +143,12 @@ export function JobDetailView({ id }) {
     };
   }, [jobId, jobActive]);
 
-  React.useEffect(() => setPreviewError(false), [jobId]);
-
   React.useEffect(() => {
     if (!jobId || jobStatus !== "complete") return undefined;
     let cancelled = false;
-    setTracksLoading(true);
     apiGet(`/api/jobs/${encodeURIComponent(jobId)}/tracks`)
-      .then((d) => { if (!cancelled) setTracks(d.tracks || []); })
-      .catch(() => { if (!cancelled) setTracks([]); })
-      .finally(() => { if (!cancelled) setTracksLoading(false); });
+      .then((d) => { if (!cancelled) setTrackResult({ jobId, tracks: d.tracks || [] }); })
+      .catch(() => { if (!cancelled) setTrackResult({ jobId, tracks: [] }); });
     return () => { cancelled = true; };
   }, [jobId, jobStatus]);
 
@@ -177,7 +175,10 @@ export function JobDetailView({ id }) {
     const shortId = trackId.replace(`${j.id}_`, "");
     try {
       await apiPost(`/api/jobs/${encodeURIComponent(j.id)}/tracks/${encodeURIComponent(shortId)}/${action}`);
-      setTracks((prev) => prev.map((t) => (t.track_id === trackId ? { ...t, ignored: action === "ignore" ? 1 : 0 } : t)));
+      setTrackResult((prev) => prev.jobId === jobId ? {
+        ...prev,
+        tracks: prev.tracks.map((t) => (t.track_id === trackId ? { ...t, ignored: action === "ignore" ? 1 : 0 } : t)),
+      } : prev);
       toast.success(`Track #${shortId} ${action === "ignore" ? "ignored" : "restored"}`);
     } catch (error) {
       toast.error(`Could not ${action} track`, { description: error.message });
@@ -208,6 +209,13 @@ export function JobDetailView({ id }) {
   };
 
   const deleteJob = async () => {
+    if (isActiveJob(j)) {
+      toast.error("Active jobs cannot be deleted", { description: "Cancel or wait for the worker to stop first." });
+      return;
+    }
+    if (!window.confirm(`Delete ${j.id}?\n\nTracks, identity review data, logs, and generated outputs for this job will be permanently removed.`)) {
+      return;
+    }
     setActionBusy("delete");
     try {
       await apiDelete(`/api/jobs/${encodeURIComponent(j.id)}`);
@@ -221,8 +229,6 @@ export function JobDetailView({ id }) {
   };
 
   const canPreviewVideo = (j.status === "complete" || j.source === "upload" || j.source === "video_path") && !previewError;
-  const match = data.matches.find((m) => m.id === j.match || m.key === j.match);
-
   return (
     <>
       <div className="view-head">
@@ -241,11 +247,11 @@ export function JobDetailView({ id }) {
           {j.status === "queued" && <button className="btn primary" disabled={!!actionBusy} onClick={() => runJobAction("retry")}><Icon name="play" size={12} /> {actionBusy === "retry" ? "Starting…" : "Run now"}</button>}
           {j.status === "failed" && <button className="btn primary" disabled={!!actionBusy} onClick={() => runJobAction("retry")}><Icon name="reload" size={12} /> {actionBusy === "retry" ? "Retrying…" : "Retry"}</button>}
           {j.status === "complete" && (
-            <Link className="btn primary" to={match ? `/matches/${match.id}` : `/jobs/${j.id}/video`}>
+            <Link className="btn primary" to={`/jobs/${j.id}/video`}>
               <Icon name="play" size={12} /> Review
             </Link>
           )}
-          <button className="btn danger" disabled={!!actionBusy} onClick={deleteJob}><Icon name="trash" size={12} /> {actionBusy === "delete" ? "Deleting…" : "Delete"}</button>
+          <button className="btn danger" disabled={!!actionBusy || isActiveJob(j)} onClick={deleteJob}><Icon name="trash" size={12} /> {actionBusy === "delete" ? "Deleting…" : "Delete"}</button>
         </div>
       </div>
 
@@ -276,7 +282,7 @@ export function JobDetailView({ id }) {
                       controls
                       preload="metadata"
                       muted
-                      onError={() => setPreviewError(true)}
+                      onError={() => setPreviewFailureFor(jobId)}
                     />
                   ) : (
                     <Empty
