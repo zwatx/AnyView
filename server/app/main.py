@@ -306,11 +306,7 @@ def _orphan_storage_paths(conn) -> set[Path]:
     """Find app-owned artifacts that no current database row can reach."""
     referenced_uploads: set[Path] = set()
     for ref in conn.execute(
-        """
-        SELECT source_ref AS path FROM inference_jobs WHERE source_ref IS NOT NULL
-        UNION ALL
-        SELECT upload_path AS path FROM job_requests WHERE upload_path IS NOT NULL
-        """
+        "SELECT source_ref AS path FROM inference_jobs WHERE source_ref IS NOT NULL"
     ).fetchall():
         path = _owned_file_path(ref.get("path"), settings.upload_dir)
         if path is not None:
@@ -408,12 +404,8 @@ def follow_event(event_key: str, payload: EventFollowIn) -> dict[str, object]:
 def _owned_job_upload_sources(conn, job_id: str) -> set[Path]:
     """Return job-owned files under uploads, excluding shared match caches."""
     refs = conn.execute(
-        """
-        SELECT source_ref AS path FROM inference_jobs WHERE job_id = ?
-        UNION ALL
-        SELECT upload_path AS path FROM job_requests WHERE request_id = ?
-        """,
-        (job_id, job_id),
+        "SELECT source_ref AS path FROM inference_jobs WHERE job_id = ?",
+        (job_id,),
     ).fetchall()
     sources: set[Path] = set()
     for ref in refs:
@@ -435,11 +427,7 @@ def _unreferenced_upload_sources(conn, candidates: set[Path]) -> set[Path]:
         return set()
     referenced: set[Path] = set()
     refs = conn.execute(
-        """
-        SELECT source_ref AS path FROM inference_jobs WHERE source_ref IS NOT NULL
-        UNION ALL
-        SELECT upload_path AS path FROM job_requests WHERE upload_path IS NOT NULL
-        """
+        "SELECT source_ref AS path FROM inference_jobs WHERE source_ref IS NOT NULL"
     ).fetchall()
     for ref in refs:
         path = _owned_file_path(ref.get("path"), settings.upload_dir)
@@ -492,8 +480,6 @@ def _delete_job_rows(conn, job_id: str) -> set[Path]:
     conn.execute("DELETE FROM tracks WHERE job_id = ?", (job_id,))
     conn.execute("DELETE FROM job_logs WHERE job_id = ?", (job_id,))
     conn.execute("DELETE FROM inference_jobs WHERE job_id = ?", (job_id,))
-    conn.execute("DELETE FROM job_requests WHERE request_id = ?", (job_id,))
-    conn.execute("DELETE FROM local_outbox WHERE entity_table = 'job_requests' AND entity_id = ?", (job_id,))
     return upload_sources
 
 
@@ -525,12 +511,8 @@ def clear_event_data(event_key: str) -> dict[str, object]:
                 SELECT job_id AS id, status FROM inference_jobs
                 WHERE event_key = ?
                    OR match_key IN (SELECT match_key FROM matches WHERE event_key = ?)
-                UNION ALL
-                SELECT request_id AS id, status FROM job_requests
-                WHERE event_key = ?
-                   OR match_key IN (SELECT match_key FROM matches WHERE event_key = ?)
                 """,
-                (event_key, event_key, event_key, event_key),
+                (event_key, event_key),
             ).fetchall()
             active_ids = sorted({
                 row["id"] for row in affected_jobs
@@ -1230,7 +1212,6 @@ def cancel_job(job_id: str) -> dict[str, object]:
         )
         if updated.rowcount != 1:
             raise HTTPException(status_code=409, detail="job state changed while cancelling")
-        conn.execute("UPDATE job_requests SET status = 'cancelled' WHERE request_id = ?", (job_id,))
     return {"ok": True, "job_id": job_id}
 
 
