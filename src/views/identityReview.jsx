@@ -55,9 +55,14 @@ export function IdentityReviewView({ jobId }) {
   const job = data.jobs.find((j) => j.id === jobId);
   const complete = job?.status === "complete";
 
-  const { data: identity, setData: setIdentity, loading: idLoading } =
+  const { data: identity, setData: setIdentity, loading: idLoading, error: idError, retry: retryIdentity } =
     useIdentity(complete ? jobId : null);
-  const { robots, loading: tracksLoading } = useRobotTracks(complete ? { jobId } : null);
+  const {
+    robots,
+    loading: tracksLoading,
+    error: tracksError,
+    retry: retryTracks,
+  } = useRobotTracks(complete ? { jobId } : null);
 
   const [selectedId, setSelectedId] = React.useState(null);
   const [answered, setAnswered] = React.useState(() => new Set());
@@ -306,6 +311,18 @@ export function IdentityReviewView({ jobId }) {
   }
   if (!identity && (idLoading || tracksLoading || !data.loaded)) {
     return <div className="idr-loading">Loading…</div>;
+  }
+  if (idError || tracksError) {
+    return (
+      <div className="view-body" style={{ padding: 16 }}>
+        <Note icon="warn" title="Couldn't load identity review data"
+          detail={[idError, tracksError].filter(Boolean).join(" · ")}
+          action={<button className="btn" onClick={() => {
+            if (idError) retryIdentity();
+            if (tracksError) retryTracks();
+          }}>Retry</button>} />
+      </div>
+    );
   }
   if (!identity) {
     return (
