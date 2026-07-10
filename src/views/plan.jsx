@@ -199,7 +199,7 @@ function PlanColumn({ num, alliance, phase }) {
           <div className="nodata">Loading tracks…</div>
         ) : autos.length > 0 ? (
           <>
-            <FieldSchematic showLabels={false}>
+            <FieldSchematic showLabels={false} summary={`${autos.length} autonomous paths for team ${num}.`}>
               {autos.map((a, i) => (
                 <AutoPath key={a.id} path={a.path} color={OVERLAY_COLORS[i % OVERLAY_COLORS.length]} width={34} opacity={0.85} />
               ))}
@@ -216,7 +216,8 @@ function PlanColumn({ num, alliance, phase }) {
 
       <div className="fieldbox">
         {robots.length > 0 && heatPts.length > 0 ? (
-          <FieldSchematic showLabels={false}>
+          <FieldSchematic showLabels={false}
+            summary={`${heatPts.length} ${phase} heatmap samples for team ${num}.`}>
             <HeatmapLayer points={heatPts} alliance={alliance} resolution={40} />
           </FieldSchematic>
         ) : (

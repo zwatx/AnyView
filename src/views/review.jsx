@@ -196,7 +196,8 @@ const FieldReplayPanel = React.memo(function FieldReplayPanel({
   const time = usePlaybackTime(clock);
   return (
     <div className="panel-scroll">
-      <FieldSchematic showLabels={showLabels}>
+      <FieldSchematic showLabels={showLabels}
+        summary={`${robots.length} visible robots plotted at match time ${fmtTime(time)}.`}>
         {robots.map((robot) => {
           const current = pathPointAt(robot.path, time);
           if (!current) return null;
@@ -863,7 +864,8 @@ const HeatmapPanel = React.memo(function HeatmapPanel({ robots, loading, match, 
           <Empty title="Loading robot tracks…" />
         ) : (
           <>
-            <FieldSchematic showLabels={false}>
+            <FieldSchematic showLabels={false}
+              summary={`${red.length} red and ${blue.length} blue heatmap samples in the ${phase} phase.`}>
               <HeatmapLayer points={red} alliance="red" domainMax={sharedPeak} />
               <HeatmapLayer points={blue} alliance="blue" domainMax={sharedPeak} />
             </FieldSchematic>

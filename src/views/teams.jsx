@@ -205,7 +205,8 @@ export function TeamDetailView({ num }) {
             >
               <div style={{ padding: "10px 0" }}>
                 {hasProjection ? (
-                  <FieldSchematic showLabels={false}>
+                  <FieldSchematic showLabels={false}
+                    summary={`${heatPoints.length} field-position samples for team ${num} in the ${phase} phase.`}>
                     <HeatmapLayer points={heatPoints} intensity={1.1} />
                   </FieldSchematic>
                 ) : (
@@ -342,7 +343,7 @@ export function TeamAutosView({ num }) {
           />
         ) : overlay ? (
           <div style={{ maxWidth: 900, margin: "0 auto", padding: 16 }}>
-            <FieldSchematic showLabels>
+            <FieldSchematic showLabels summary={`${autos.length} autonomous paths for team ${num}.`}>
               {autos.map((a, i) => (
                 <AutoPath key={a.id} path={a.path} color={OVERLAY_COLORS[i % OVERLAY_COLORS.length]} opacity={0.85} />
               ))}
@@ -378,7 +379,8 @@ export function TeamAutosView({ num }) {
                     )}
                     <span className="tail">{a.path.length} samples</span>
                   </div>
-                  <FieldSchematic showLabels={false}>
+                  <FieldSchematic showLabels={false}
+                    summary={`Autonomous path for team ${num} in ${m?.label || a.match_key}.`}>
                     <AutoPath path={a.path} alliance={a.alliance} />
                   </FieldSchematic>
                 </div>

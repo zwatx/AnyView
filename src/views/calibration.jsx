@@ -463,7 +463,8 @@ export function CalibrationEditorView({ id }) {
               <span className="tail">2026 field schematic</span>
             </div>
             <div className="cal-canvas" style={{ background: "var(--bg)" }}>
-              <FieldSchematic showLabels>
+              <FieldSchematic showLabels
+                summary={`Top-down calibration reference with ${pairs.length} paired points.`}>
                 <FieldClickLayer enabled={mode === "pick"} onPick={(pt) => setPending((prev) => ({ ...prev, field: pt }))} />
                 {pairs.map((p, i) => {
                   const c = fcoord(p.field.x, p.field.y);

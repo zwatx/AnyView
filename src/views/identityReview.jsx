@@ -472,7 +472,8 @@ export function IdentityReviewView({ jobId }) {
               </div>
 
               {robots.length > 0 ? (
-                <FieldSchematic showLabels={false}>
+                <FieldSchematic showLabels={false}
+                  summary={`${tids.length} robots involved in this identity review window around ${midT.toFixed(1)} seconds.`}>
                   {robots.map((r) => {
                     const lid = Number(String(r.track_id).split("_").pop());
                     const part = tids.includes(lid);

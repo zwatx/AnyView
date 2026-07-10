@@ -224,7 +224,8 @@ export function HeatmapExplorerView() {
                       {p.tracks.loading ? "loading…" : `${matchCount} matches · ${pts.length.toLocaleString()} samples`}
                     </span>
                   </div>
-                  <FieldSchematic showLabels>
+                  <FieldSchematic showLabels
+                    summary={`${pts.length} heatmap samples for team ${p.team} across ${matchCount} matches.`}>
                     <HeatmapLayer points={pts} resolution={resolution} intensity={intensity} domainMax={sharedPeak} />
                   </FieldSchematic>
                   {!p.tracks.loading && pts.length === 0 && (
