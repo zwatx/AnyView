@@ -58,3 +58,21 @@ def test_model_adapter_is_reused_per_model_configuration(monkeypatch, tmp_path):
     assert first is second
     assert other is not first
     assert len(created) == 2
+
+
+def test_executor_signals_running_work_to_cancel():
+    executor = BoundedExecutor(max_workers=1, max_queue=0, name="test-cancel")
+    started = threading.Event()
+    observed = threading.Event()
+
+    def running():
+        started.set()
+        while not executor.is_cancel_requested("running"):
+            time.sleep(0.005)
+        observed.set()
+
+    assert executor.submit("running", running) is True
+    assert started.wait(timeout=1)
+    assert executor.request_cancel("running") is True
+    assert observed.wait(timeout=1)
+    executor.shutdown()

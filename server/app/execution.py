@@ -18,6 +18,7 @@ class BoundedExecutor:
         self._lock = Lock()
         self._futures: dict[str, Future] = {}
         self._running: set[str] = set()
+        self._cancel_requested: set[str] = set()
 
     def submit_future(
         self, job_id: str, fn: Callable[..., Any], *args, **kwargs
@@ -51,6 +52,7 @@ class BoundedExecutor:
                 if self._futures.get(job_id) is done:
                     self._futures.pop(job_id, None)
                 self._running.discard(job_id)
+                self._cancel_requested.discard(job_id)
             self._slots.release()
 
         future.add_done_callback(release)
@@ -63,6 +65,30 @@ class BoundedExecutor:
         with self._lock:
             future = self._futures.get(job_id)
         return bool(future and future.cancel())
+
+    def request_cancel(self, job_id: str) -> bool:
+        """Cancel queued work or signal cooperative cancellation to running work."""
+        with self._lock:
+            future = self._futures.get(job_id)
+            if future is None or future.done():
+                return False
+            running = job_id in self._running
+            if running:
+                self._cancel_requested.add(job_id)
+        return True if running else future.cancel()
+
+    def is_cancel_requested(self, job_id: str) -> bool:
+        with self._lock:
+            return job_id in self._cancel_requested
+
+    def shutdown(self, wait: bool = True) -> None:
+        with self._lock:
+            queued = [job_id for job_id in self._futures if job_id not in self._running]
+            running = list(self._running)
+            self._cancel_requested.update(running)
+        for job_id in queued:
+            self.cancel(job_id)
+        self._executor.shutdown(wait=wait, cancel_futures=True)
 
     def state(self, job_id: str) -> str | None:
         with self._lock:
