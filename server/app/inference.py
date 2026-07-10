@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import shutil
 import threading
@@ -633,7 +634,7 @@ def write_job_outputs(
     match_duration_seconds: float | None = None,
     match_bounds_detection: dict[str, object] | None = None,
 ) -> dict[str, str]:
-    """Write the detections JSON (and copy the source video) into data/outputs."""
+    """Write detections and a job-owned source-video link into data/outputs."""
     settings.output_dir.mkdir(parents=True, exist_ok=True)
     detections_path = settings.output_dir / f"{job_id}_detections.json"
     detection_data = {
@@ -659,7 +660,12 @@ def write_job_outputs(
     out = {"detections_path": str(detections_path)}
     if source_path and source_path.exists():
         source_copy_path = settings.output_dir / f"{job_id}_source{source_path.suffix or '.mp4'}"
-        if not source_copy_path.exists():
+        source_copy_path.unlink(missing_ok=True)
+        try:
+            os.link(source_path, source_copy_path)
+        except OSError:
+            # Direct inference may point at another filesystem. Preserve
+            # playback there, while normal uploads use a zero-copy hard link.
             shutil.copy2(source_path, source_copy_path)
         out["source_video_path"] = str(source_copy_path)
     return out
