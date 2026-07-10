@@ -847,6 +847,24 @@ function CropImg({ src, alt, className, zoomable }) {
   );
 }
 
+function TeamChips({ teams, alliance, current, onPick, busy }) {
+  return (
+    <span className="id-teams">
+      {(teams[alliance] || []).map((key) => (
+        <button
+          key={key}
+          type="button"
+          className={`tchip ${key === current ? "on" : ""}`}
+          disabled={busy}
+          onClick={(event) => { event.stopPropagation(); onPick(key); }}
+        >
+          {String(key || "").replace(/^frc/, "")}
+        </button>
+      ))}
+    </span>
+  );
+}
+
 function IdentitySection({ identity, robots, onSeek, onPayload, jobId }) {
   const [busy, setBusy] = React.useState(false);
 
@@ -887,8 +905,6 @@ function IdentitySection({ identity, robots, onSeek, onPayload, jobId }) {
   const teams = identity?.teams || { red: [], blue: [] };
   const clusters = identity?.clusters || [];
 
-  const teamNum = (key) => String(key || "").replace(/^frc/, "");
-
   // Robots whose track has no confirmed evidence on any segment.
   const lineup = React.useMemo(() => {
     const out = [];
@@ -919,22 +935,6 @@ function IdentitySection({ identity, robots, onSeek, onPayload, jobId }) {
   const dismissedCount = clusters.filter((c) => c.status === "dismissed").length;
   const meta = needsReview ? `${needsReview} to review` : "all clear";
 
-  const TeamChips = ({ alliance, current, onPick }) => (
-    <span className="id-teams">
-      {(teams[alliance] || []).map((key) => (
-        <button
-          key={key}
-          type="button"
-          className={`tchip ${key === current ? "on" : ""}`}
-          disabled={busy}
-          onClick={(e) => { e.stopPropagation(); onPick(key); }}
-        >
-          {teamNum(key)}
-        </button>
-      ))}
-    </span>
-  );
-
   return (
     <Section title="Identity" meta={meta}>
       {lineup.length > 0 && (
@@ -951,9 +951,11 @@ function IdentitySection({ identity, robots, onSeek, onPayload, jobId }) {
                 )}
                 <span className="id-label mono primary">{robot.label}</span>
                 <TeamChips
+                  teams={teams}
                   alliance={robot.alliance}
                   current={first.team_key}
                   onPick={(key) => pin(first.segment_id, key)}
+                  busy={busy}
                 />
               </div>
             );
