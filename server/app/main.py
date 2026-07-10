@@ -24,7 +24,6 @@ from .execution import inference_executor
 from .inference import InferenceCancelled, _append_job_log, run_video_inference
 from .identity import solve_job
 from .models import AppSettingsIn, CalibrationIn, EventFollowIn, IdentityEvidenceIn, JobRequestIn, LocalVideoInferenceIn, MatchNotesIn, StorageCleanIn, TbaSettingsIn, TbaSyncIn, TbaTestIn, WatchBotIn
-from .outbox import enqueue_change
 from .sync import run_sync, sync_status
 from .tba import get_tba_settings, match_auto_summary, set_setting, sync_tba_event_detail, sync_tba_events, test_tba_connection
 from .watchbot import (
@@ -1100,7 +1099,6 @@ def _queue_remote_job_request(job_id: str, payload: JobRequestIn, now: str) -> N
                 now,
             ),
         )
-    enqueue_change("job_requests", job_id)
 
 
 @app.post("/api/jobs")
@@ -1569,7 +1567,6 @@ def create_job_request_for_remote_sync(payload: JobRequestIn) -> dict[str, objec
                     now,
                 ),
             )
-    enqueue_change("job_requests", request_id)
     return {"ok": True, "request_id": request_id}
 
 
@@ -1719,7 +1716,6 @@ def create_calibration(payload: CalibrationIn) -> dict[str, object]:
                 now,
             ),
         )
-    enqueue_change("calibrations", cal_id)
     return {"ok": True, "calibration_id": cal_id, **fit}
 
 

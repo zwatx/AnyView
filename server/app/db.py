@@ -464,6 +464,9 @@ CREATE INDEX IF NOT EXISTS idx_match_alliances_team_match
 
 
 def _migrate(conn) -> None:
+    # Cloud sync has never shipped. Discard its unreachable pending queue so
+    # local edits do not accumulate records that no worker can deliver.
+    conn.execute("DELETE FROM local_outbox")
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(tracks)").fetchall()}
     if "ignored" not in cols:
         conn.execute("ALTER TABLE tracks ADD COLUMN ignored INTEGER NOT NULL DEFAULT 0")
