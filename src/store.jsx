@@ -602,6 +602,46 @@ function shapeTracks(tracks) {
     }));
 }
 
+function useApiResource(key, url) {
+  const [attempt, setAttempt] = React.useState(0);
+  const [result, setResult] = React.useState({ key: null, state: "idle", data: null, error: null });
+  React.useEffect(() => {
+    if (!key) return undefined;
+    let cancelled = false;
+    apiGet(url)
+      .then((data) => {
+        if (!cancelled) setResult({ key, state: "ready", data, error: null });
+      })
+      .catch((error) => {
+        if (!cancelled) setResult({
+          key,
+          state: "error",
+          data: null,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    return () => { cancelled = true; };
+  }, [key, url, attempt]);
+  const retry = React.useCallback(() => {
+    setResult((previous) => previous.key === key
+      ? { key, state: "loading", data: null, error: null }
+      : previous);
+    setAttempt((value) => value + 1);
+  }, [key]);
+  const setData = React.useCallback(
+    (data) => setResult({ key, state: "ready", data, error: null }),
+    [key],
+  );
+  const current = result.key === key;
+  return {
+    loading: Boolean(key && (!current || result.state === "loading")),
+    data: current ? result.data : null,
+    error: current ? result.error : null,
+    retry,
+    setData,
+  };
+}
+
 export function useRobotTracks(query) {
   const params = query?.jobId
     ? `job_id=${encodeURIComponent(query.jobId)}`
@@ -610,37 +650,17 @@ export function useRobotTracks(query) {
       : query?.teamKey
         ? `team_key=${encodeURIComponent(query.teamKey)}`
         : null;
-  const [result, setResult] = React.useState({ params: null, robots: [] });
-  React.useEffect(() => {
-    if (!params) return undefined;
-    let cancelled = false;
-    apiGet(`/api/track-points?${params}`)
-      .then((data) => { if (!cancelled) setResult({ params, robots: shapeTracks(data.tracks) }); })
-      .catch(() => { if (!cancelled) setResult({ params, robots: [] }); });
-    return () => { cancelled = true; };
-  }, [params]);
-  if (!params) return { loading: false, robots: [] };
-  return result.params === params
-    ? { loading: false, robots: result.robots }
-    : { loading: true, robots: [] };
+  const result = useApiResource(params, params ? `/api/track-points?${params}` : null);
+  return { ...result, robots: shapeTracks(result.data?.tracks) };
 }
 
 // ─── Detections (per-frame boxes for the video overlay) ─────
 
 export function useDetections(jobId) {
-  const [result, setResult] = React.useState({ jobId: null, data: null });
-  React.useEffect(() => {
-    if (!jobId) return undefined;
-    let cancelled = false;
-    apiGet(`/api/jobs/${encodeURIComponent(jobId)}/detections`)
-      .then((data) => { if (!cancelled) setResult({ jobId, data }); })
-      .catch(() => { if (!cancelled) setResult({ jobId, data: null }); });
-    return () => { cancelled = true; };
-  }, [jobId]);
-  if (!jobId) return { loading: false, data: null };
-  return result.jobId === jobId
-    ? { loading: false, data: result.data }
-    : { loading: true, data: null };
+  return useApiResource(
+    jobId,
+    jobId ? `/api/jobs/${encodeURIComponent(jobId)}/detections` : null,
+  );
 }
 
 // ─── Identity (risk events, segments, evidence for the review UI) ──
@@ -649,20 +669,10 @@ export function useDetections(jobId) {
 // it in without a refetch.
 
 export function useIdentity(jobId) {
-  const [result, setResult] = React.useState({ jobId: null, data: null });
-  React.useEffect(() => {
-    if (!jobId) return undefined;
-    let cancelled = false;
-    apiGet(`/api/jobs/${encodeURIComponent(jobId)}/identity`)
-      .then((data) => { if (!cancelled) setResult({ jobId, data }); })
-      .catch(() => { if (!cancelled) setResult({ jobId, data: null }); });
-    return () => { cancelled = true; };
-  }, [jobId]);
-  const setData = React.useCallback((data) => setResult({ jobId, data }), [jobId]);
-  if (!jobId) return { loading: false, data: null, setData };
-  return result.jobId === jobId
-    ? { loading: false, data: result.data, setData }
-    : { loading: true, data: null, setData };
+  return useApiResource(
+    jobId,
+    jobId ? `/api/jobs/${encodeURIComponent(jobId)}/identity` : null,
+  );
 }
 
 // Frame with the greatest video_ts <= t (frames are ordered by video_ts).
