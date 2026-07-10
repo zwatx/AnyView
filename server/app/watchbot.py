@@ -882,6 +882,18 @@ def runner_snapshot(watch_bot_id: str) -> dict[str, object] | None:
     return runner.snapshot() if runner and runner.is_alive() else None
 
 
+def shutdown_watch_bots(timeout: float = 10.0) -> int:
+    """Signal every runner and wait briefly for stream resources to close."""
+    with _RUNNERS_LOCK:
+        runners = list(_RUNNERS.values())
+    for runner in runners:
+        runner.stop()
+    deadline = time.monotonic() + timeout
+    for runner in runners:
+        runner.join(timeout=max(0.0, deadline - time.monotonic()))
+    return sum(runner.is_alive() for runner in runners)
+
+
 def reset_watch_bots_on_startup() -> None:
     """Runners don't survive a server restart — reflect that in the DB."""
     with tx() as conn:

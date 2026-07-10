@@ -31,6 +31,7 @@ from .watchbot import (
     download_video,
     reset_watch_bots_on_startup,
     runner_snapshot,
+    shutdown_watch_bots,
     start_watch_bot,
     stop_watch_bot,
 )
@@ -59,7 +60,13 @@ async def lifespan(_app: FastAPI):
         for job in interrupted_jobs:
             _append_job_log(conn, job["job_id"], "warn", "Job interrupted by application restart; retry is available")
     reset_watch_bots_on_startup()
-    yield
+    try:
+        yield
+    finally:
+        try:
+            await run_in_threadpool(shutdown_watch_bots)
+        finally:
+            await run_in_threadpool(inference_executor.shutdown)
 
 
 _ALLOWED_UI_ORIGINS = {

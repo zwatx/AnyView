@@ -1,5 +1,6 @@
 from fastapi.testclient import TestClient
 
+from server.app import main
 from server.app.config import settings
 from server.app.db import one, tx, utcnow
 from server.app.main import app
@@ -122,6 +123,11 @@ def test_startup_marks_interrupted_worker_retryable(tmp_path, monkeypatch, temp_
     _seed_job_graph("job_interrupted", status="processing")
     monkeypatch.setattr(settings, "upload_dir", tmp_path / "uploads")
     monkeypatch.setattr(settings, "work_dir", tmp_path / "work")
+    shutdowns = []
+    monkeypatch.setattr(main, "shutdown_watch_bots", lambda: shutdowns.append("watchbots"))
+    monkeypatch.setattr(
+        main.inference_executor, "shutdown", lambda: shutdowns.append("inference")
+    )
 
     with TestClient(app) as client:
         assert client.get("/api/health").status_code == 200
@@ -132,6 +138,7 @@ def test_startup_marks_interrupted_worker_retryable(tmp_path, monkeypatch, temp_
     assert one(
         "SELECT 1 AS found FROM job_logs WHERE job_id = 'job_interrupted' AND message LIKE 'Job interrupted%'"
     )["found"] == 1
+    assert shutdowns == ["watchbots", "inference"]
 
 
 def test_event_delete_rejects_active_local_and_request_jobs(temp_db):
