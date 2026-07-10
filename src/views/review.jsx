@@ -353,6 +353,10 @@ function ReviewWorkspace({ match, job, defaultPanels }) {
   const visibleDets = currentDets.filter((d) => d.confidence >= confMin);
   const phase = rebuiltPhaseAt(t, match);
   const heatPhase = PHASE_ITEMS.some((p) => p.id === query.phase) ? query.phase : "all";
+  const setHeatPhase = React.useCallback(
+    (value) => setQuery({ phase: value === "all" ? null : value }),
+    [setQuery],
+  );
 
   const stageBusy = (tracksLoading || detLoading) && !hasVideo && !hasField;
   const complete = job.status === "complete";
@@ -416,7 +420,7 @@ function ReviewWorkspace({ match, job, defaultPanels }) {
           loading={tracksLoading}
           match={match}
           phase={heatPhase}
-          onPhase={(v) => setQuery({ phase: v === "all" ? null : v })}
+          onPhase={setHeatPhase}
         />
       );
     }
@@ -686,12 +690,22 @@ function AddPanelMenu({ blocked, shown, onAdd }) {
 
 // Combined red + blue heatmap for this match, phase-sectioned. The phase sits
 // in ?phase= so it survives the trip to/from the heatmap explorer.
-function HeatmapPanel({ robots, loading, match, phase, onPhase }) {
-  const forAlliance = (alliance) =>
-    phasePoints(robots.filter((r) => r.alliance === alliance), phase, () => match);
-  const red = forAlliance("red");
-  const blue = forAlliance("blue");
-  const sharedPeak = Math.max(heatmapPeak(red), heatmapPeak(blue));
+const HeatmapPanel = React.memo(function HeatmapPanel({ robots, loading, match, phase, onPhase }) {
+  const [red, blue] = React.useMemo(() => {
+    const redRobots = [];
+    const blueRobots = [];
+    for (const robot of robots) {
+      (robot.alliance === "red" ? redRobots : blueRobots).push(robot);
+    }
+    return [
+      phasePoints(redRobots, phase, () => match),
+      phasePoints(blueRobots, phase, () => match),
+    ];
+  }, [robots, phase, match]);
+  const sharedPeak = React.useMemo(
+    () => Math.max(heatmapPeak(red), heatmapPeak(blue)),
+    [red, blue],
+  );
   return (
     <>
       <div className="panel-tools">
@@ -718,7 +732,7 @@ function HeatmapPanel({ robots, loading, match, phase, onPhase }) {
       </div>
     </>
   );
-}
+});
 
 // Per-match scouting notes, autosaved to the local backend.
 function NotesPanel({ matchKey }) {
