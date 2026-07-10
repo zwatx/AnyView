@@ -1,18 +1,11 @@
 from fastapi.testclient import TestClient
 
 from server.app.config import settings
-from server.app.db import one, tx, utcnow
+from server.app.db import one, rows
 from server.app.main import app
 
 
 def test_cloud_sync_endpoints_report_local_only_mode(temp_db):
-    with tx() as conn:
-        conn.execute(
-            "INSERT INTO local_outbox"
-            " (outbox_id, entity_table, entity_id, operation, payload_json, status, created_at)"
-            " VALUES ('out_stale', 'calibrations', 'cal_1', 'upsert', '{}', 'pending', ?)",
-            (utcnow(),),
-        )
     client = TestClient(app)
 
     status = client.get("/api/sync/status")
@@ -48,7 +41,14 @@ def test_missing_local_model_does_not_queue_fake_remote_work(tmp_path, monkeypat
     assert "cloud inference is not configured" in job.json()["detail"]
     assert remote.status_code == 501
     assert one("SELECT COUNT(*) AS count FROM inference_jobs")["count"] == 0
-    assert one("SELECT COUNT(*) AS count FROM job_requests")["count"] == 0
+
+
+def test_retired_cloud_tables_are_absent(temp_db):
+    existing = {row["name"] for row in rows("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert existing.isdisjoint({
+        "sync_revisions", "data_freshness", "tba_cache_state", "models",
+        "job_requests", "team_match_stats", "local_outbox",
+    })
 
 
 def test_settings_drop_unimplemented_tba_options(temp_db):

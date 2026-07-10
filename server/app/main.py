@@ -535,7 +535,6 @@ def clear_event_data(event_key: str) -> dict[str, object]:
             calibrations = conn.execute("DELETE FROM calibrations WHERE event_key = ?", (event_key,)).rowcount
             conn.execute(f"DELETE FROM match_alliances WHERE match_key IN ({event_matches})", (event_key,))
             conn.execute(f"DELETE FROM match_videos WHERE match_key IN ({event_matches})", (event_key,))
-            conn.execute(f"DELETE FROM team_match_stats WHERE match_key IN ({event_matches})", (event_key,))
             notes = conn.execute(
                 f"DELETE FROM match_notes WHERE match_key IN ({event_matches})", (event_key,)
             ).rowcount

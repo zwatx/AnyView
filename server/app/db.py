@@ -163,23 +163,6 @@ CREATE TABLE IF NOT EXISTS calibrations (
   updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS job_requests (
-  request_id TEXT PRIMARY KEY,
-  source_type TEXT NOT NULL,
-  event_key TEXT,
-  match_key TEXT,
-  source_url TEXT,
-  upload_path TEXT,
-  calibration_id TEXT,
-  model_id TEXT,
-  params_json TEXT NOT NULL DEFAULT '{}',
-  status TEXT NOT NULL DEFAULT 'queued_for_remote',
-  remote_job_id TEXT,
-  local_dirty INTEGER NOT NULL DEFAULT 1,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS inference_jobs (
   job_id TEXT PRIMARY KEY,
   request_id TEXT,
@@ -365,27 +348,6 @@ CREATE TABLE IF NOT EXISTS match_notes (
   updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS team_match_stats (
-  match_key TEXT NOT NULL,
-  team_key TEXT NOT NULL,
-  stats_json TEXT NOT NULL,
-  cloud_revision INTEGER NOT NULL DEFAULT 0,
-  updated_at TEXT NOT NULL,
-  PRIMARY KEY (match_key, team_key)
-);
-
-CREATE TABLE IF NOT EXISTS local_outbox (
-  outbox_id TEXT PRIMARY KEY,
-  entity_table TEXT NOT NULL,
-  entity_id TEXT NOT NULL,
-  operation TEXT NOT NULL,
-  payload_json TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending',
-  created_at TEXT NOT NULL,
-  synced_at TEXT,
-  error TEXT
-);
-
 CREATE INDEX IF NOT EXISTS idx_track_points_track_frame
   ON track_points(track_id, frame_index);
 CREATE INDEX IF NOT EXISTS idx_tracks_job
@@ -422,9 +384,13 @@ CREATE INDEX IF NOT EXISTS idx_match_alliances_team_match
 
 
 def _migrate(conn) -> None:
-    # Cloud sync has never shipped. Discard its unreachable pending queue so
-    # local edits do not accumulate records that no worker can deliver.
-    conn.execute("DELETE FROM local_outbox")
+    # Cloud sync and computed stats never shipped. Remove their unreachable
+    # tables so a local-only database reflects the product that actually runs.
+    for table in (
+        "sync_revisions", "data_freshness", "tba_cache_state", "models",
+        "job_requests", "team_match_stats", "local_outbox",
+    ):
+        conn.execute(f"DROP TABLE IF EXISTS {table}")
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(tracks)").fetchall()}
     if "ignored" not in cols:
         conn.execute("ALTER TABLE tracks ADD COLUMN ignored INTEGER NOT NULL DEFAULT 0")
