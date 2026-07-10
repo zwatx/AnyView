@@ -45,6 +45,7 @@ DEFAULTS = {
     "min_match_seconds": 30.0,  # ignore blips shorter than this
     "max_match_seconds": 240.0, # hard stop (163 s match + buffer)
     "calibration_id": None,
+    "auto_pair_schedule": True,
     "refine_after_capture": True,  # re-run the recording at refine_fps once the match ends
     "refine_fps": 20.0,            # upload-grade sampling rate for the refinement pass
 }
@@ -181,7 +182,11 @@ class _MatchCapture:
         self.fps = fps
         self.start_video_ts = start_video_ts
         self.job_id = f"job_{uuid4().hex[:12]}"
-        self.match_key = guess_match_key(runner.event_key) if runner.event_key else None
+        self.match_key = (
+            guess_match_key(runner.event_key)
+            if runner.event_key and runner.opts.get("auto_pair_schedule", True)
+            else None
+        )
         stamp = datetime.now().strftime("%H%M%S")
         settings.upload_dir.mkdir(parents=True, exist_ok=True)
         self.video_path = settings.upload_dir / f"{runner.watch_bot_id}_{stamp}_{self.job_id}.mp4"

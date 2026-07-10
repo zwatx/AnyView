@@ -33,8 +33,6 @@ export function TrackView() {
   const [confirmedCrossEventCalId, setConfirmedCrossEventCalId] = React.useState("");
   const [detect, setDetect] = React.useState(true);
   const [autoPair, setAutoPair] = React.useState(true);
-  const [writeAnnotated, setWriteAnnotated] = React.useState(true);
-  const [saveRaw, setSaveRaw] = React.useState(false);
   const [conf, setConf] = React.useState(0.5);
   const [iou, setIou] = React.useState(0.55);
   const [maxFps, setMaxFps] = React.useState(20);
@@ -124,6 +122,7 @@ export function TrackView() {
             iou_threshold: iou,
             infer_fps: maxFps,
             max_width: maxW,
+            auto_pair_schedule: autoPair,
             ...(calMode === "existing" && calId ? { calibration_id: calId } : {}),
           },
         });
@@ -158,16 +157,13 @@ export function TrackView() {
         source_url: source === "upload" ? uploadName : source === "youtube" ? sourceUrl.trim() : null,
         upload_path: uploadPath,
         calibration_id: calMode === "existing" ? calId || null : null,
-        model_id: "yolo11m",
+        model_id: "onnx-local",
         params: {
           confidence: conf,
           iou_threshold: iou,
           max_fps: maxFps,
           max_width: maxW,
           detect_match_bounds: detect,
-          auto_pair_schedule: autoPair,
-          write_annotated_mp4: writeAnnotated,
-          save_raw_detections_json: saveRaw,
           calibration_mode: calMode,
         },
       });
@@ -398,7 +394,7 @@ export function TrackView() {
                     <input type="range" min="0" max="1" step="0.01" value={conf} onChange={(e) => setConf(+e.target.value)} />
                     <span className="mono" style={{ minWidth: 36 }}>{conf.toFixed(2)}</span>
                   </div>
-                  <span className="help">Can be re-filtered per frame in the review player</span>
+                  <span className="help">Minimum detector confidence used to build robot tracks</span>
                 </label>
                 <label className="field">
                   <span className="l">NMS IoU threshold</span>
@@ -429,8 +425,7 @@ export function TrackView() {
                   {source !== "watch" && (
                     <Checkbox checked={detect} onChange={setDetect}>Detect match start &amp; stop, trim output</Checkbox>
                   )}
-                  <Checkbox checked={writeAnnotated} onChange={setWriteAnnotated}>Write annotated mp4 to <code>data/outputs</code></Checkbox>
-                  <Checkbox checked={saveRaw} onChange={setSaveRaw}>Save raw detections JSON</Checkbox>
+                  <span className="help">Uses the configured local ONNX model. Source video and detections JSON are retained; overlays render in the review player.</span>
                 </div>
               </div>
             )}
