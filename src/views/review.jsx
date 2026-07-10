@@ -218,6 +218,47 @@ const FieldReplayPanel = React.memo(function FieldReplayPanel({
   );
 });
 
+const VideoReplayPanel = React.memo(function VideoReplayPanel({
+  clock, videoRef, videoSrc, videoOffset, detData, confMin, overlays,
+  teamForDetection, onVideoError, onEnded,
+}) {
+  const time = usePlaybackTime(clock);
+  const currentFrame = detData
+    ? findFrameAtTime(detData.frames, time + videoOffset)
+    : null;
+  const detections = (currentFrame?.detections || [])
+    .filter((detection) => detection.confidence >= confMin);
+  return (
+    <div className="review-video">
+      <video
+        ref={videoRef}
+        key={videoSrc}
+        src={videoSrc}
+        preload="metadata"
+        muted
+        playsInline
+        onError={() => onVideoError(videoSrc)}
+        onLoadedMetadata={(event) => {
+          event.target.currentTime = clock.getSnapshot() + videoOffset;
+        }}
+        onEnded={() => onEnded(false)}
+      />
+      {overlays.boxes && detections.length > 0 && (
+        <DetectionOverlay
+          dets={detections}
+          vw={detData?.video_width || 1280}
+          vh={detData?.video_height || 720}
+          overlays={overlays}
+          teamFor={(detection) => teamForDetection(
+            detection.track_id,
+            currentFrame?.frame_index,
+          )}
+        />
+      )}
+    </div>
+  );
+});
+
 function ReviewWorkspace({ match, job, defaultPanels }) {
   const { query, setQuery } = useRoute();
   const tracksRequest = useRobotTracks(job.status === "complete" ? { jobId: job.id } : null);
@@ -419,28 +460,18 @@ function ReviewWorkspace({ match, job, defaultPanels }) {
   const panelBody = (id) => {
     if (id === "video") {
       return (
-        <div className="review-video">
-          <video
-            ref={videoRef}
-            key={videoSrc}
-            src={videoSrc}
-            preload="metadata"
-            muted
-            playsInline
-            onError={() => setVideoFailureFor(videoSrc)}
-            onLoadedMetadata={(e) => { e.target.currentTime = clock.getSnapshot() + videoOffset; }}
-            onEnded={() => setPlaying(false)}
-          />
-          {overlays.boxes && visibleDets.length > 0 && (
-            <DetectionOverlay
-              dets={visibleDets}
-              vw={detData?.video_width || 1280}
-              vh={detData?.video_height || 720}
-              overlays={overlays}
-              teamFor={(d) => teamForDetection(d.track_id, currentFrame?.frame_index)}
-            />
-          )}
-        </div>
+        <VideoReplayPanel
+          clock={clock}
+          videoRef={videoRef}
+          videoSrc={videoSrc}
+          videoOffset={videoOffset}
+          detData={detData}
+          confMin={confMin}
+          overlays={overlays}
+          teamForDetection={teamForDetection}
+          onVideoError={setVideoFailureFor}
+          onEnded={setPlaying}
+        />
       );
     }
     if (id === "field") {
