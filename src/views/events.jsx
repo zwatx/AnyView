@@ -255,7 +255,6 @@ export function EventDetailView({ eventKey, tab }) {
         { to: `/events/${ev.id}`, label: "Matches", count: all.length, active: tab === "matches" },
         { to: `/events/${ev.id}/teams`, label: "Teams", count: eventTeams.length, active: tab === "teams" },
         { to: `/events/${ev.id}/calibrations`, label: "Calibrations", count: eventCals.length, active: tab === "calibrations" },
-        { to: `/events/${ev.id}/rankings`, label: "Rankings", active: tab === "rankings" },
       ]} />
 
       {tab === "matches" && <EventMatchesTab all={all} />}
@@ -265,7 +264,7 @@ export function EventDetailView({ eventKey, tab }) {
       )}
       {tab === "rankings" && (
         <div className="view-body">
-          <Empty title="Rankings not synced" sub="Enable rankings + OPR/DPR sync in Settings to pull standings from TBA." />
+          <Empty title="Rankings unavailable" sub="This local build does not import TBA rankings or OPR/DPR yet." />
         </div>
       )}
       {!["matches", "teams", "calibrations", "rankings"].includes(tab) && (
