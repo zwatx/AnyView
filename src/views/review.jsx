@@ -153,6 +153,22 @@ const PANEL_DEFS = [
   { id: "notes", label: "Notes", icon: "edit" },
 ];
 
+function pathWindow(points, start, end) {
+  let lo = 0;
+  let hi = points.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (points[mid].t < start) lo = mid + 1; else hi = mid;
+  }
+  const first = lo;
+  hi = points.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (points[mid].t <= end) lo = mid + 1; else hi = mid;
+  }
+  return points.slice(first, lo);
+}
+
 function ReviewWorkspace({ match, job, defaultPanels }) {
   const { query, setQuery } = useRoute();
   const tracksRequest = useRobotTracks(job.status === "complete" ? { jobId: job.id } : null);
@@ -377,7 +393,7 @@ function ReviewWorkspace({ match, job, defaultPanels }) {
               const cur = pathPointAt(r.path, t);
               if (!cur) return null;
               const trail = showTrails
-                ? r.path.filter((p) => p.t >= t - trailLen && p.t <= t)
+                ? pathWindow(r.path, t - trailLen, t)
                 : [];
               return (
                 <RobotPip
