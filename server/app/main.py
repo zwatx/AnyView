@@ -1506,8 +1506,9 @@ class _UploadDiskFull(Exception):
     pass
 
 
-def _copy_upload_limited(source, destination: Path) -> int:
+def _copy_upload_limited(source, destination: Path) -> tuple[int, str]:
     copied = 0
+    digest = hashlib.sha256()
     with destination.open("wb") as output:
         while chunk := source.read(1024 * 1024):
             copied += len(chunk)
@@ -1516,7 +1517,8 @@ def _copy_upload_limited(source, destination: Path) -> int:
             if shutil.disk_usage(destination.parent).free < len(chunk) + _UPLOAD_DISK_RESERVE_BYTES:
                 raise _UploadDiskFull
             output.write(chunk)
-    return copied
+            digest.update(chunk)
+    return copied, digest.hexdigest()
 
 @app.post("/api/uploads")
 async def upload_video(file: UploadFile = File(...)) -> dict[str, object]:
@@ -1526,21 +1528,35 @@ async def upload_video(file: UploadFile = File(...)) -> dict[str, object]:
         raise HTTPException(status_code=415, detail="upload must be an MP4, MOV, AVI, or MKV video")
     if file.content_type and file.content_type not in _VIDEO_UPLOAD_CONTENT_TYPES:
         raise HTTPException(status_code=415, detail="upload content type is not a supported video")
-    dest = settings.upload_dir / f"upl_{uuid4().hex}{ext}"
+    staging = settings.upload_dir / f".upload_{uuid4().hex}.part"
     try:
-        copied = await run_in_threadpool(_copy_upload_limited, file.file, dest)
+        copied, digest = await run_in_threadpool(_copy_upload_limited, file.file, staging)
     except _UploadTooLarge as exc:
-        dest.unlink(missing_ok=True)
+        staging.unlink(missing_ok=True)
         raise HTTPException(status_code=413, detail="video exceeds the 2 GB upload limit") from exc
     except _UploadDiskFull as exc:
-        dest.unlink(missing_ok=True)
+        staging.unlink(missing_ok=True)
         raise HTTPException(status_code=507, detail="not enough free disk space for this upload") from exc
     except Exception:
-        dest.unlink(missing_ok=True)
+        staging.unlink(missing_ok=True)
         raise
     finally:
         await file.close()
-    return {"ok": True, "path": str(dest), "filename": file.filename, "bytes": copied}
+    with _job_source_lock:
+        existing = next(settings.upload_dir.glob(f"blob_{digest}.*"), None)
+        if existing is None:
+            dest = settings.upload_dir / f"blob_{digest}{ext}"
+            staging.replace(dest)
+        else:
+            dest = existing
+            staging.unlink(missing_ok=True)
+    return {
+        "ok": True,
+        "path": str(dest),
+        "filename": file.filename,
+        "bytes": copied,
+        "deduplicated": existing is not None,
+    }
 
 
 # ─── Calibrations ─────────────────────────────────────────────

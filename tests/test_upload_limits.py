@@ -53,3 +53,18 @@ def test_upload_streams_supported_video_to_owned_directory(tmp_path, monkeypatch
     assert len(files) == 1
     assert files[0].suffix == ".mp4"
     assert files[0].read_bytes() == b"1234"
+
+
+def test_upload_reuses_existing_content_blob(tmp_path, monkeypatch, temp_db):
+    upload_dir = tmp_path / "uploads"
+    monkeypatch.setattr(settings, "upload_dir", upload_dir)
+    monkeypatch.setattr(main, "_UPLOAD_DISK_RESERVE_BYTES", 0)
+    client = TestClient(app)
+
+    first = client.post("/api/uploads", files={"file": ("a.mp4", b"same", "video/mp4")})
+    second = client.post("/api/uploads", files={"file": ("b.mov", b"same", "video/quicktime")})
+
+    assert first.json()["path"] == second.json()["path"]
+    assert first.json()["deduplicated"] is False
+    assert second.json()["deduplicated"] is True
+    assert len(list(upload_dir.iterdir())) == 1
