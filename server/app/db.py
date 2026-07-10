@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import gzip
 import json
 import sqlite3
 import threading
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from .config import settings
 
@@ -520,8 +521,61 @@ def _pre_migrate(conn) -> None:
             conn.execute("ALTER TABLE track_events RENAME TO track_events_legacy")
 
 
+_LEGACY_EVENT_RETENTION = timedelta(days=30)
+
+
+def _archive_expired_legacy_events(conn, now: datetime) -> bool:
+    """Export and drop the retired diagnostic table after its retention window."""
+    columns = conn.execute("PRAGMA table_info(track_events_legacy)").fetchall()
+    if not columns or "created_at" not in {column["name"] for column in columns}:
+        return False
+    summary = conn.execute(
+        "SELECT COUNT(*) AS count, MAX(created_at) AS newest FROM track_events_legacy"
+    ).fetchone()
+    if not summary or not summary["count"] or not summary["newest"]:
+        return False
+    try:
+        newest = datetime.fromisoformat(str(summary["newest"]).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if newest.tzinfo is None:
+        newest = newest.replace(tzinfo=timezone.utc)
+    if now - newest.astimezone(timezone.utc) < _LEGACY_EVENT_RETENTION:
+        return False
+
+    archive_dir = settings.db_path.parent / "exports"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    archive = archive_dir / f"track_events_legacy_v1_{newest:%Y%m%d}.jsonl.gz"
+    staging = archive.with_suffix(f"{archive.suffix}.tmp")
+    exported = 0
+    try:
+        with gzip.open(staging, "wt", encoding="utf-8") as output:
+            output.write(json.dumps({
+                "_meta": {
+                    "format": "frc-strategy-scout.track-events-legacy",
+                    "version": 1,
+                    "rows": summary["count"],
+                    "newest_created_at": summary["newest"],
+                    "exported_at": now.isoformat(),
+                }
+            }) + "\n")
+            for row in conn.execute("SELECT * FROM track_events_legacy"):
+                output.write(json.dumps(row, separators=(",", ":")) + "\n")
+                exported += 1
+        if exported != summary["count"]:
+            raise RuntimeError("legacy track-event export row count mismatch")
+        staging.replace(archive)
+    except Exception:
+        staging.unlink(missing_ok=True)
+        raise
+    conn.execute("DROP TABLE track_events_legacy")
+    return True
+
+
 def init_db() -> None:
-    now = utcnow()
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
+    archived_legacy_events = False
     with tx() as conn:
         # Journal mode is persistent database metadata; set it once at startup
         # instead of renegotiating it on every short request connection.
@@ -529,6 +583,7 @@ def init_db() -> None:
         _pre_migrate(conn)
         conn.executescript(SCHEMA)
         _migrate(conn)
+        archived_legacy_events = _archive_expired_legacy_events(conn, now_dt)
         conn.execute(
             """
             INSERT OR IGNORE INTO sync_revisions
@@ -545,3 +600,11 @@ def init_db() -> None:
             """,
             ("onnx-local", "Local ONNX", "onnxruntime", str(settings.model_path), '["robot","red","blue"]', 0.5, 1, now),
         )
+    if archived_legacy_events:
+        with _transaction_lock:
+            conn = _get_conn()
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                conn.execute("VACUUM")
+            finally:
+                conn.close()

@@ -250,7 +250,11 @@ def test_pre_migrate_preserves_old_track_events_as_legacy(tmp_path, monkeypatch)
 
     conn = sqlite3.connect(str(db_file))
     conn.execute("CREATE TABLE track_events (id INTEGER PRIMARY KEY, track_id TEXT, kind TEXT, created_at TEXT)")
-    conn.execute("INSERT INTO track_events (track_id, kind, created_at) VALUES ('j_1', 'reacquired_near_anchor', '2026-05-19')")
+    conn.execute(
+        "INSERT INTO track_events (track_id, kind, created_at)"
+        " VALUES ('j_1', 'reacquired_near_anchor', ?)",
+        (utcnow(),),
+    )
     conn.commit()
     conn.close()
 
