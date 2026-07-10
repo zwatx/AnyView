@@ -177,6 +177,41 @@ def test_event_delete_rejects_active_local_and_request_jobs(temp_db):
     assert one("SELECT status FROM job_requests WHERE request_id = 'req_active'")["status"] == "running"
 
 
+def test_event_delete_clears_notes_and_shared_match_cache(tmp_path, monkeypatch, temp_db):
+    upload_dir = tmp_path / "uploads"
+    upload_dir.mkdir()
+    monkeypatch.setattr(settings, "upload_dir", upload_dir)
+    cache = upload_dir / "match_2026test_qm1_download.mp4"
+    cache.write_bytes(b"cached match")
+    now = utcnow()
+    with tx() as conn:
+        conn.execute(
+            "INSERT INTO events (event_key, name, status, followed, updated_at)"
+            " VALUES ('2026test', 'Test', 'live', 1, ?)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO matches"
+            " (match_key, event_key, comp_level, match_number, status, updated_at)"
+            " VALUES ('2026test_qm1', '2026test', 'qm', 1, 'complete', ?)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO match_notes (match_key, content, updated_at)"
+            " VALUES ('2026test_qm1', 'private note', ?)",
+            (now,),
+        )
+
+    response = TestClient(app).delete("/api/events/2026test/data")
+
+    assert response.status_code == 200
+    assert response.json()["notes"] == 1
+    assert one("SELECT followed FROM events WHERE event_key = '2026test'")["followed"] == 0
+    assert one("SELECT 1 AS found FROM matches WHERE match_key = '2026test_qm1'") is None
+    assert one("SELECT 1 AS found FROM match_notes WHERE match_key = '2026test_qm1'") is None
+    assert not cache.exists()
+
+
 def test_job_delete_removes_unreferenced_owned_upload(tmp_path, monkeypatch, temp_db):
     upload_dir = tmp_path / "uploads"
     upload_dir.mkdir()
