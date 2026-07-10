@@ -162,6 +162,14 @@ def _default_inference_settings() -> dict[str, object]:
     }
 
 
+def _supported_tba_options(options: object) -> dict[str, bool]:
+    values = options if isinstance(options, dict) else {}
+    return {
+        "auto_create_match_slots": values.get("auto_create_match_slots") is not False,
+        "pull_youtube_urls": values.get("pull_youtube_urls") is not False,
+    }
+
+
 def _storage_targets() -> dict[str, dict[str, object]]:
     return {
         "uploads": {"label": "data/uploads", "path": settings.upload_dir, "mode": "open"},
@@ -198,7 +206,7 @@ def _settings_payload() -> dict[str, object]:
         "tba": {
             # never echo the key itself back to the client
             "tba_key_configured": bool(tba.get("auth_key")),
-            "options": tba.get("options") or {},
+            "options": _supported_tba_options(tba.get("options")),
             "last_test": tba.get("last_test"),
             "last_sync": tba.get("last_sync"),
         },
@@ -244,7 +252,7 @@ def get_settings() -> dict[str, object]:
 @app.put("/api/settings")
 def update_settings(payload: AppSettingsIn) -> dict[str, object]:
     if payload.tba is not None:
-        set_setting("tba.options", payload.tba)
+        set_setting("tba.options", _supported_tba_options(payload.tba))
     if payload.inference_defaults is not None:
         defaults = {**_default_inference_settings(), **payload.inference_defaults}
         set_setting("inference.defaults", defaults)

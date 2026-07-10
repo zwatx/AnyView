@@ -49,3 +49,22 @@ def test_missing_local_model_does_not_queue_fake_remote_work(tmp_path, monkeypat
     assert remote.status_code == 501
     assert one("SELECT COUNT(*) AS count FROM inference_jobs")["count"] == 0
     assert one("SELECT COUNT(*) AS count FROM job_requests")["count"] == 0
+
+
+def test_settings_drop_unimplemented_tba_options(temp_db):
+    response = TestClient(app).put(
+        "/api/settings",
+        json={
+            "tba": {
+                "auto_create_match_slots": False,
+                "pull_youtube_urls": True,
+                "pull_rankings_opr_dpr": True,
+            }
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["tba"]["options"] == {
+        "auto_create_match_slots": False,
+        "pull_youtube_urls": True,
+    }
