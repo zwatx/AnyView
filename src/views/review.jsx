@@ -259,6 +259,25 @@ const VideoReplayPanel = React.memo(function VideoReplayPanel({
   );
 });
 
+const ClockTransport = React.memo(function ClockTransport({
+  clock, duration, playing, match, onScrub, onScrubEnd, onTogglePlay,
+  videoOffset, hasVideo,
+}) {
+  const time = usePlaybackTime(clock);
+  return (
+    <Transport
+      t={time}
+      duration={duration}
+      playing={playing}
+      match={match}
+      onScrub={onScrub}
+      onScrubEnd={onScrubEnd}
+      onTogglePlay={onTogglePlay}
+      videoTime={hasVideo ? time + videoOffset : null}
+    />
+  );
+});
+
 function ReviewWorkspace({ match, job, defaultPanels }) {
   const { query, setQuery } = useRoute();
   const tracksRequest = useRobotTracks(job.status === "complete" ? { jobId: job.id } : null);
@@ -405,6 +424,10 @@ function ReviewWorkspace({ match, job, defaultPanels }) {
     if (!next) setQuery({ t: current > 0.5 ? current.toFixed(1) : null });
     setPlaying(next);
   }, [clock, playing, videoVisible, videoOffset, setQuery]);
+  const commitClockToUrl = React.useCallback(() => {
+    const current = clock.getSnapshot();
+    setQuery({ t: current > 0.5 ? current.toFixed(1) : null });
+  }, [clock, setQuery]);
 
   // ── display state ──
   const [overlays, setOverlays] = React.useState({ boxes: true, labels: true, conf: false, alliance: true });
@@ -587,11 +610,11 @@ function ReviewWorkspace({ match, job, defaultPanels }) {
 
           {complete && (order.includes("video") || order.includes("field")) && (
             <div className="review-transport">
-              <Transport
-                t={t} duration={duration} playing={playing} match={match}
-                onScrub={seek} onScrubEnd={() => setQuery({ t: t > 0.5 ? t.toFixed(1) : null })}
+              <ClockTransport
+                clock={clock} duration={duration} playing={playing} match={match}
+                onScrub={seek} onScrubEnd={commitClockToUrl}
                 onTogglePlay={togglePlay}
-                videoTime={hasVideo ? videoTime : null}
+                videoOffset={videoOffset} hasVideo={hasVideo}
               />
             </div>
           )}
