@@ -1,9 +1,9 @@
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import dataclass, field
+from itertools import combinations, permutations
 from typing import Iterable
-
-import numpy as np
 
 from .model_adapter import Detection
 
@@ -21,112 +21,23 @@ def _iou(a: tuple[float, float, float, float], b: tuple[float, float, float, flo
     return inter / union if union else 0.0
 
 
+def _field_distance(a: Detection, b: Detection) -> float | None:
+    if a.field_x is None or a.field_y is None or b.field_x is None or b.field_y is None:
+        return None
+    return ((a.field_x - b.field_x) ** 2 + (a.field_y - b.field_y) ** 2) ** 0.5
+
+
 def _bbox_center_y(det: Detection) -> float:
     return (det.bbox[1] + det.bbox[3]) / 2.0
 
 
-class _BoxKalman:
-    """Constant-velocity Kalman filter over bbox [cx, cy, w, h].
-
-    Noise scales with box height (ByteTrack convention) so far-away robots
-    get proportionally tighter filtering. dt is measured in source-frame
-    indices, which keeps behavior consistent across frame sampling rates.
-    """
-
-    _STD_POS = 1.0 / 20.0
-    _STD_VEL = 1.0 / 160.0
-    # velocity decay per source frame while coasting without measurements;
-    # keeps short occlusion prediction useful without long-gap runaway
-    _COAST_DECAY = 0.98
-
-    def __init__(self, bbox: tuple[float, float, float, float]) -> None:
-        cx, cy, w, h = self._to_cxcywh(bbox)
-        self.x = np.array([cx, cy, w, h, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
-        std = [
-            2 * self._STD_POS * h, 2 * self._STD_POS * h,
-            2 * self._STD_POS * h, 2 * self._STD_POS * h,
-            10 * self._STD_VEL * h, 10 * self._STD_VEL * h,
-            10 * self._STD_VEL * h, 10 * self._STD_VEL * h,
-        ]
-        self.P = np.diag(np.square(std))
-
-    @staticmethod
-    def _to_cxcywh(bbox: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
-        x1, y1, x2, y2 = bbox
-        return (x1 + x2) / 2.0, (y1 + y2) / 2.0, max(1.0, x2 - x1), max(1.0, y2 - y1)
-
-    def predict(self, dt: float, coasting: bool = False) -> None:
-        if dt <= 0:
-            return
-        if coasting:
-            decay = self._COAST_DECAY ** dt
-            self.x[4:] *= decay
-        F = np.eye(8)
-        for i in range(4):
-            F[i, i + 4] = dt
-        h = max(1.0, self.x[3])
-        q_pos = (self._STD_POS * h) ** 2 * dt
-        q_vel = (self._STD_VEL * h) ** 2 * dt
-        Q = np.diag([q_pos] * 4 + [q_vel] * 4)
-        self.x = F @ self.x
-        self.P = F @ self.P @ F.T + Q
-        self.x[2] = max(1.0, self.x[2])
-        self.x[3] = max(1.0, self.x[3])
-
-    def update(self, bbox: tuple[float, float, float, float]) -> None:
-        z = np.array(self._to_cxcywh(bbox), dtype=np.float64)
-        H = np.zeros((4, 8))
-        H[:4, :4] = np.eye(4)
-        h = max(1.0, self.x[3])
-        R = np.diag([(self._STD_POS * h) ** 2] * 4)
-        y = z - H @ self.x
-        S = H @ self.P @ H.T + R
-        K = self.P @ H.T @ np.linalg.inv(S)
-        self.x = self.x + K @ y
-        self.P = (np.eye(8) - K @ H) @ self.P
-        self.x[2] = max(1.0, self.x[2])
-        self.x[3] = max(1.0, self.x[3])
-
-    def bbox(self) -> tuple[float, float, float, float]:
-        cx, cy, w, h = self.x[:4]
-        return (cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0)
-
-
-class _FieldKalman:
-    """Constant-velocity Kalman filter over normalized field position."""
-
-    _STD_POS = 0.008     # homography + bbox noise, in field units (0..1)
-    _STD_VEL = 0.002     # per source frame
-    _COAST_DECAY = 0.98
-
-    def __init__(self, fx: float, fy: float) -> None:
-        self.x = np.array([fx, fy, 0.0, 0.0], dtype=np.float64)
-        self.P = np.diag([self._STD_POS ** 2 * 4] * 2 + [self._STD_VEL ** 2 * 100] * 2)
-
-    def predict(self, dt: float, coasting: bool = False) -> None:
-        if dt <= 0:
-            return
-        if coasting:
-            self.x[2:] *= self._COAST_DECAY ** dt
-        F = np.eye(4)
-        F[0, 2] = F[1, 3] = dt
-        Q = np.diag([self._STD_POS ** 2 * dt] * 2 + [self._STD_VEL ** 2 * dt] * 2)
-        self.x = F @ self.x
-        self.P = F @ self.P @ F.T + Q
-
-    def update(self, fx: float, fy: float) -> None:
-        z = np.array([fx, fy], dtype=np.float64)
-        H = np.zeros((2, 4))
-        H[:2, :2] = np.eye(2)
-        R = np.diag([self._STD_POS ** 2] * 2)
-        y = z - H @ self.x
-        S = H @ self.P @ H.T + R
-        K = self.P @ H.T @ np.linalg.inv(S)
-        self.x = self.x + K @ y
-        self.P = (np.eye(4) - K @ H) @ self.P
-
-    def pos(self) -> tuple[float, float]:
-        return float(self.x[0]), float(self.x[1])
+def _alliance(label: str | None) -> str | None:
+    value = (label or "").strip().lower()
+    if "red" in value:
+        return "red"
+    if "blue" in value:
+        return "blue"
+    return None
 
 
 @dataclass
@@ -137,86 +48,84 @@ class Track:
     lost_frames: int = 0
     reacquired_count: int = 0
     ignored: bool = False
+    vx: float = 0.0
+    vy: float = 0.0
     history: list[tuple[int, Detection]] = field(default_factory=list)
-    kf: _BoxKalman | None = None
-    fkf: _FieldKalman | None = None
-
-    def predicted_bbox(self) -> tuple[float, float, float, float]:
-        return self.kf.bbox() if self.kf is not None else self.detection.bbox
-
-    def predicted_field(self) -> tuple[float, float] | None:
-        if self.fkf is not None:
-            return self.fkf.pos()
-        if self.detection.field_x is not None and self.detection.field_y is not None:
-            return self.detection.field_x, self.detection.field_y
-        return None
+    state: str = "active"
+    anchor_field_x: float | None = None
+    anchor_field_y: float | None = None
+    field_vx: float = 0.0
+    field_vy: float = 0.0
 
 
-class ByteTrackLayer:
-    """ByteTrack-style association layer with Kalman motion models.
+@dataclass
+class TentativeDetection:
+    detection: Detection
+    reason: str
 
-    Caps at 6 simultaneous robots (IDs 1-6). IDs 1-3 are reserved for red,
-    4-6 for blue. Initial IDs are assigned by alliance and vertical position:
-    red robots sorted highest-on-screen first get 1-3, blue robots sorted
-    lowest-on-screen first get 4-6.
 
-    Each track carries a constant-velocity Kalman filter in bbox space and
-    (when a homography is active) in field space. Association is scored
-    against the *predicted* state, so tracks follow robots through
-    occlusions instead of waiting at the last seen box. Matched detections
-    are overwritten with the filtered state, which smooths the boxes and
-    field positions the rest of the app consumes.
+class HybridRobotTracker:
+    """Conservative FRC tracker that prefers lost IDs over risky jumps.
+
+    The tracker remembers each robot's last trusted field position for a long
+    time. Long-lost tracks may only reacquire near that anchor, which prevents a
+    missing robot's ID from jumping across the field when detections stutter.
     """
 
     MAX_ROBOTS = 6
-
-    # conflict episode hysteresis: enter a same-color proximity episode when
-    # predicted positions come within CONFLICT_ENTER of each other, close it
-    # once they separate past CONFLICT_EXIT (field units), or an IoU fallback
-    # when field coords are unavailable.
-    CONFLICT_ENTER = 0.10
-    CONFLICT_EXIT = 0.16
-    CONFLICT_IOU_ENTER = 0.3
-    CONFLICT_IOU_EXIT = 0.15
 
     def __init__(
         self,
         high_confidence: float = 0.5,
         low_confidence: float = 0.1,
         iou_threshold: float = 0.2,
-        field_gate: float = 0.12,
-        max_lost_frames: int = 30,
         fps: float = 30.0,
-        max_lost_seconds: float = 4.0,
-        recovery_field_gate: float = 0.5,
-        recovery_iou_threshold: float = 0.08,
+        coast_seconds: float = 0.75,
+        reacquire_seconds: float = 4.0,
+        long_lost_seconds: float = 30.0,
+        active_field_gate: float = 0.12,
+        reacquire_field_gate: float = 0.2,
+        long_lost_anchor_gate: float = 0.16,
+        max_field_speed_per_second: float = 0.65,
+        active_field_jitter: float = 0.035,
+        no_cross_field_gate: float = 0.18,
+        assignment_margin: float = 0.35,
+        lost_competitor_margin: float = 0.035,
+        bbox_motion_weight: float = 0.002,
+        active_bbox_jitter: float = 24.0,
+        max_bbox_speed_per_second: float = 650.0,
+        coast_prediction_seconds: float = 0.1,
     ) -> None:
         self.high_confidence = high_confidence
         self.low_confidence = low_confidence
         self.iou_threshold = iou_threshold
-        self.field_gate = field_gate
-        self.fps = fps or 30.0
-        self.max_lost_frames = max(max_lost_frames, int(fps * max_lost_seconds))
-        self.recovery_field_gate = recovery_field_gate
-        self.recovery_iou_threshold = recovery_iou_threshold
+        self.fps = max(1.0, fps or 30.0)
+        self.coast_frames = max(1, int(self.fps * coast_seconds))
+        self.reacquire_frames = max(self.coast_frames + 1, int(self.fps * reacquire_seconds))
+        self.long_lost_frames = max(self.reacquire_frames + 1, int(self.fps * long_lost_seconds))
+        self.active_field_gate = active_field_gate
+        self.reacquire_field_gate = reacquire_field_gate
+        self.long_lost_anchor_gate = long_lost_anchor_gate
+        self.max_field_speed_per_second = max_field_speed_per_second
+        self.active_field_jitter = active_field_jitter
+        self.no_cross_field_gate = no_cross_field_gate
+        self.assignment_margin = assignment_margin
+        self.lost_competitor_margin = lost_competitor_margin
+        self.bbox_motion_weight = bbox_motion_weight
+        self.active_bbox_jitter = active_bbox_jitter
+        self.max_bbox_speed_per_second = max_bbox_speed_per_second
+        self.coast_prediction_seconds = max(0.0, coast_prediction_seconds)
         self._red_ids: list[int] = [3, 2, 1]
         self._blue_ids: list[int] = [6, 5, 4]
         self.tracks: dict[int, Track] = {}
-        self._kf_frame: dict[int, int] = {}  # track_id → frame the KF was last advanced to
-        # identity-risk instrumentation (pure bookkeeping, no image ops)
-        self.events: list[dict] = []
-        self._released_ids: set[int] = set()  # ids freed mid-match → spawn risk
-        self._open_conflicts: dict[frozenset[int], dict] = {}  # active episodes
+        self.tentative_detections: list[TentativeDetection] = []
+        self.events: list[dict[str, object]] = []
 
-    def _assign_id(self, alliance: str) -> int | None:
+    def _assign_id(self, alliance: str | None) -> int | None:
         if alliance == "red":
             return self._red_ids.pop() if self._red_ids else None
         if alliance == "blue":
             return self._blue_ids.pop() if self._blue_ids else None
-        if self._red_ids:
-            return self._red_ids.pop()
-        if self._blue_ids:
-            return self._blue_ids.pop()
         return None
 
     def _release_id(self, track_id: int) -> None:
@@ -224,372 +133,580 @@ class ByteTrackLayer:
         if track_id not in pool:
             pool.append(track_id)
             pool.sort(reverse=True)
-        self._released_ids.add(track_id)
+
+    @staticmethod
+    def _bbox_center(det: Detection) -> tuple[float, float]:
+        x1, y1, x2, y2 = det.bbox
+        return ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
+
+    def _state_for(self, track: Track, frame_index: int) -> str:
+        missing = frame_index - track.last_frame
+        if missing <= 0:
+            return "active"
+        if missing <= self.coast_frames:
+            return "coasting"
+        if missing <= self.reacquire_frames:
+            return "lost"
+        if missing <= self.long_lost_frames:
+            return "lost_anchor"
+        return "retired"
+
+    def _field_prediction(self, track: Track, frame_delta: int) -> tuple[float | None, float | None]:
+        if track.detection.field_x is None or track.detection.field_y is None:
+            return track.anchor_field_x, track.anchor_field_y
+        if frame_delta > self.reacquire_frames:
+            return track.anchor_field_x, track.anchor_field_y
+        dt = max(0.0, frame_delta / self.fps)
+        if frame_delta <= self.coast_frames:
+            dt = min(dt, self.coast_prediction_seconds)
+        return (
+            max(0.0, min(1.0, track.detection.field_x + track.field_vx * dt)),
+            max(0.0, min(1.0, track.detection.field_y + track.field_vy * dt)),
+        )
+
+    def _active_motion_gate(self, missing: int) -> float:
+        dt = max(1 / self.fps, missing / self.fps)
+        speed_gate = self.active_field_jitter + self.max_field_speed_per_second * dt
+        return min(self.active_field_gate, speed_gate)
+
+    def _active_bbox_motion_gate(self, missing: int) -> float:
+        dt = max(1 / self.fps, missing / self.fps)
+        return self.active_bbox_jitter + self.max_bbox_speed_per_second * dt
+
+    def _candidate_score(self, track: Track, det: Detection, frame_index: int) -> tuple[float, str, float | None] | None:
+        alliance = _alliance(det.label)
+        if alliance == "red" and track.track_id > 3:
+            return None
+        if alliance == "blue" and track.track_id <= 3:
+            return None
+        if alliance is None:
+            return None
+
+        missing = max(0, frame_index - track.last_frame)
+        state = self._state_for(track, frame_index)
+        if state == "retired":
+            return None
+
+        field_dist = _field_distance(track.detection, det)
+        pred_x, pred_y = self._field_prediction(track, missing)
+        bbox_motion_penalty = 0.0
+        predicted_bbox = self._predicted_bbox(track, missing)
+        pred_cx, pred_cy = self._bbox_center(Detection(
+            bbox=predicted_bbox,
+            confidence=track.detection.confidence,
+            class_id=track.detection.class_id,
+            label=track.detection.label,
+            field_x=track.detection.field_x,
+            field_y=track.detection.field_y,
+        ))
+        det_cx, det_cy = self._bbox_center(det)
+        bbox_motion_dist = ((pred_cx - det_cx) ** 2 + (pred_cy - det_cy) ** 2) ** 0.5
+        if state in {"active", "coasting"} and bbox_motion_dist > self._active_bbox_motion_gate(missing):
+            return None
+        bbox_motion_penalty = bbox_motion_dist * self.bbox_motion_weight
+
+        if pred_x is not None and pred_y is not None and det.field_x is not None and det.field_y is not None:
+            field_dist = ((pred_x - det.field_x) ** 2 + (pred_y - det.field_y) ** 2) ** 0.5
+            implied_speed = field_dist / max(1 / self.fps, missing / self.fps)
+            if state in {"active", "coasting"}:
+                gate = self._active_motion_gate(missing)
+                if field_dist > gate or implied_speed > self.max_field_speed_per_second:
+                    return None
+            elif state == "lost":
+                if field_dist > self.reacquire_field_gate:
+                    return None
+            else:
+                anchor_x, anchor_y = track.anchor_field_x, track.anchor_field_y
+                if anchor_x is None or anchor_y is None:
+                    return None
+                anchor_dist = ((anchor_x - det.field_x) ** 2 + (anchor_y - det.field_y) ** 2) ** 0.5
+                if anchor_dist > self.long_lost_anchor_gate:
+                    return None
+                field_dist = anchor_dist
+        else:
+            iou = _iou(predicted_bbox, det.bbox)
+            if state in {"lost", "lost_anchor"}:
+                return None
+            if iou < self.iou_threshold:
+                old_cx, old_cy = self._bbox_center(track.detection)
+                new_cx, new_cy = self._bbox_center(det)
+                if ((old_cx - new_cx) ** 2 + (old_cy - new_cy) ** 2) ** 0.5 > 90:
+                    return None
+            field_dist = 1.0 - iou
+
+        state_bonus = {"active": 3.0, "coasting": 2.5, "lost": 1.4, "lost_anchor": 0.4}.get(state, 0.0)
+        confidence_bonus = det.confidence * 0.25
+        return state_bonus + confidence_bonus - (field_dist or 0.0) * 5.0 - bbox_motion_penalty - missing / self.fps * 0.03, state, field_dist
+
+    def _predicted_bbox(self, track: Track, frame_delta: int) -> tuple[float, float, float, float]:
+        dx = track.vx * frame_delta
+        dy = track.vy * frame_delta
+        x1, y1, x2, y2 = track.detection.bbox
+        return (x1 + dx, y1 + dy, x2 + dx, y2 + dy)
+
+    def predicted_detection(self, track: Track, frame_index: int) -> Detection:
+        frame_delta = max(0, frame_index - track.last_frame)
+        det = copy(track.detection)
+        det.bbox = self._predicted_bbox(track, frame_delta)
+        pred_x, pred_y = self._field_prediction(track, frame_delta)
+        det.field_x = pred_x
+        det.field_y = pred_y
+        det.confidence = min(det.confidence, 0.01)
+        return det
+
+    def _best_assignment(
+        self,
+        track_ids: list[int],
+        dets: list[Detection],
+        frame_index: int,
+    ) -> tuple[list[tuple[int, int, str]], set[int]]:
+        candidates: dict[tuple[int, int], tuple[float, str, float | None]] = {}
+        for ti, track_id in enumerate(track_ids):
+            track = self.tracks[track_id]
+            for di, det in enumerate(dets):
+                score = self._candidate_score(track, det, frame_index)
+                if score is not None:
+                    candidates[(ti, di)] = score
+
+        for di in range(len(dets)):
+            lost_claims = [
+                (ti, value)
+                for (ti, candidate_di), value in candidates.items()
+                if candidate_di == di and value[1] in {"lost", "lost_anchor"} and value[2] is not None
+            ]
+            if len(lost_claims) < 2:
+                continue
+            distances = sorted(value[2] for _, value in lost_claims if value[2] is not None)
+            if len(distances) >= 2 and distances[1] - distances[0] < self.lost_competitor_margin:
+                for ti, _ in lost_claims:
+                    del candidates[(ti, di)]
+                self.tentative_detections.append(TentativeDetection(dets[di], "ambiguous_lost_anchor_assignment"))
+                self.events.append({
+                    "event_type": "blocked_lost_anchor_assignment",
+                    "frame_index": frame_index,
+                    "reason": "ambiguous_lost_anchor_assignment",
+                })
+                continue
+            best_dist = distances[0]
+            for ti, value in lost_claims:
+                field_dist = value[2]
+                if field_dist is not None and field_dist > best_dist + self.lost_competitor_margin:
+                    del candidates[(ti, di)]
+
+        best_score = float("-inf")
+        best_pairs: list[tuple[int, int, str]] = []
+        second_best_score = float("-inf")
+        track_indices = range(len(track_ids))
+        det_indices = range(len(dets))
+
+        def crosses_nearby_tracks(pairs: list[tuple[int, int, str]]) -> bool:
+            for i, (track_a_id, det_a_idx, _) in enumerate(pairs):
+                track_a = self.tracks[track_a_id]
+                det_a = dets[det_a_idx]
+                if track_a.detection.field_x is None or track_a.detection.field_y is None:
+                    continue
+                if det_a.field_x is None or det_a.field_y is None:
+                    continue
+                for track_b_id, det_b_idx, _ in pairs[i + 1:]:
+                    track_b = self.tracks[track_b_id]
+                    det_b = dets[det_b_idx]
+                    if track_b.detection.field_x is None or track_b.detection.field_y is None:
+                        continue
+                    if det_b.field_x is None or det_b.field_y is None:
+                        continue
+                    prev_dx = track_a.detection.field_x - track_b.detection.field_x
+                    prev_dy = track_a.detection.field_y - track_b.detection.field_y
+                    prev_dist = (prev_dx ** 2 + prev_dy ** 2) ** 0.5
+                    if prev_dist > self.no_cross_field_gate:
+                        continue
+                    next_dx = det_a.field_x - det_b.field_x
+                    next_dy = det_a.field_y - det_b.field_y
+                    if abs(prev_dx) >= abs(prev_dy):
+                        if prev_dx * next_dx < 0:
+                            return True
+                    elif prev_dy * next_dy < 0:
+                        return True
+            return False
+
+        def motion_model_disagrees(pairs: list[tuple[int, int, str]]) -> bool:
+            active_pairs = {track_id: det_idx for track_id, det_idx, state in pairs if state in {"active", "coasting"}}
+            if len(active_pairs) < 2:
+                return False
+            for track_id, det_idx in active_pairs.items():
+                track = self.tracks[track_id]
+                det = dets[det_idx]
+                missing = max(0, frame_index - track.last_frame)
+                own_bbox = self._predicted_bbox(track, missing)
+                own_cx, own_cy = self._bbox_center(Detection(
+                    bbox=own_bbox,
+                    confidence=track.detection.confidence,
+                    class_id=track.detection.class_id,
+                    label=track.detection.label,
+                    field_x=track.detection.field_x,
+                    field_y=track.detection.field_y,
+                ))
+                det_cx, det_cy = self._bbox_center(det)
+                own_bbox_dist = ((own_cx - det_cx) ** 2 + (own_cy - det_cy) ** 2) ** 0.5
+                own_field_dist = None
+                pred_x, pred_y = self._field_prediction(track, missing)
+                if pred_x is not None and pred_y is not None and det.field_x is not None and det.field_y is not None:
+                    own_field_dist = ((pred_x - det.field_x) ** 2 + (pred_y - det.field_y) ** 2) ** 0.5
+
+                for other_id, other_det_idx in active_pairs.items():
+                    if other_id == track_id or other_det_idx == det_idx:
+                        continue
+                    other = self.tracks[other_id]
+                    other_missing = max(0, frame_index - other.last_frame)
+                    other_bbox = self._predicted_bbox(other, other_missing)
+                    other_cx, other_cy = self._bbox_center(Detection(
+                        bbox=other_bbox,
+                        confidence=other.detection.confidence,
+                        class_id=other.detection.class_id,
+                        label=other.detection.label,
+                        field_x=other.detection.field_x,
+                        field_y=other.detection.field_y,
+                    ))
+                    other_bbox_dist = ((other_cx - det_cx) ** 2 + (other_cy - det_cy) ** 2) ** 0.5
+                    other_field_dist = None
+                    other_pred_x, other_pred_y = self._field_prediction(other, other_missing)
+                    if other_pred_x is not None and other_pred_y is not None and det.field_x is not None and det.field_y is not None:
+                        other_field_dist = ((other_pred_x - det.field_x) ** 2 + (other_pred_y - det.field_y) ** 2) ** 0.5
+
+                    bbox_prefers_other = other_bbox_dist + 12 < own_bbox_dist
+                    field_prefers_other = (
+                        own_field_dist is not None
+                        and other_field_dist is not None
+                        and other_field_dist + self.active_field_jitter < own_field_dist
+                    )
+                    if bbox_prefers_other and (field_prefers_other or own_field_dist is None):
+                        return True
+            return False
+
+        for size in range(min(len(track_ids), len(dets)), 0, -1):
+            for chosen_tracks in combinations(track_indices, size):
+                for chosen_dets in permutations(det_indices, size):
+                    total = 0.0
+                    pairs: list[tuple[int, int, str]] = []
+                    valid = True
+                    for ti, di in zip(chosen_tracks, chosen_dets, strict=True):
+                        candidate = candidates.get((ti, di))
+                        if candidate is None:
+                            valid = False
+                            break
+                        score, state, _ = candidate
+                        total += score
+                        pairs.append((track_ids[ti], di, state))
+                    if not valid or crosses_nearby_tracks(pairs) or motion_model_disagrees(pairs):
+                        continue
+                    if total > best_score:
+                        second_best_score = best_score
+                        best_score = total
+                        best_pairs = pairs
+                    elif total > second_best_score:
+                        second_best_score = total
+            if best_pairs:
+                break
+        if len(best_pairs) > 1 and second_best_score > float("-inf") and best_score - second_best_score < self.assignment_margin:
+            ambiguous_dets = {di for _, di, _ in best_pairs}
+            for di in ambiguous_dets:
+                self.tentative_detections.append(TentativeDetection(dets[di], "ambiguous_overlap_assignment"))
+            self.events.append({
+                "event_type": "blocked_overlap_swap",
+                "frame_index": frame_index,
+                "reason": "ambiguous_overlap_assignment",
+            })
+            return [], set()
+        return best_pairs, {di for _, di, _ in best_pairs}
+
+    def _mark_unmatched_tracks(self, frame_index: int, unmatched_track_ids: set[int]) -> None:
+        for track_id in list(unmatched_track_ids):
+            track = self.tracks[track_id]
+            previous_state = track.state
+            track.lost_frames = frame_index - track.last_frame
+            track.state = self._state_for(track, frame_index)
+            if track.state != previous_state and track.state in {"lost", "lost_anchor"}:
+                self.events.append({"event_type": track.state, "track_id": track_id, "frame_index": frame_index})
+            if track.state == "retired":
+                del self.tracks[track_id]
+                self._release_id(track_id)
+                self.events.append({"event_type": "retired", "track_id": track_id, "frame_index": frame_index})
+
+    def _update_track(self, track: Track, det: Detection, frame_index: int, state_before: str) -> None:
+        previous = track.detection
+        frame_delta = max(1, frame_index - track.last_frame)
+        old_cx, old_cy = self._bbox_center(previous)
+        new_cx, new_cy = self._bbox_center(det)
+        track.vx = track.vx * 0.65 + ((new_cx - old_cx) / frame_delta) * 0.35
+        track.vy = track.vy * 0.65 + ((new_cy - old_cy) / frame_delta) * 0.35
+        if previous.field_x is not None and previous.field_y is not None and det.field_x is not None and det.field_y is not None:
+            dt = max(1 / self.fps, frame_delta / self.fps)
+            track.field_vx = track.field_vx * 0.65 + ((det.field_x - previous.field_x) / dt) * 0.35
+            track.field_vy = track.field_vy * 0.65 + ((det.field_y - previous.field_y) / dt) * 0.35
+            track.anchor_field_x = det.field_x
+            track.anchor_field_y = det.field_y
+        track.detection = det
+        track.last_frame = frame_index
+        track.lost_frames = 0
+        track.state = "active"
+        track.history.append((frame_index, det))
+        if state_before in {"lost", "lost_anchor", "coasting"}:
+            track.reacquired_count += 1
+            self.events.append({"event_type": "reacquired_near_anchor", "track_id": track.track_id, "frame_index": frame_index})
+
+    def update(self, frame_index: int, detections: Iterable[Detection], frame: object | None = None) -> list[Track]:
+        self.tentative_detections = []
+        usable = [d for d in detections if d.confidence >= self.low_confidence and _alliance(d.label) is not None]
+        high = [d for d in usable if d.confidence >= self.high_confidence]
+
+        matched_track_ids: set[int] = set()
+        matched_det_ids: set[int] = set()
+
+        for alliance, ids in (("red", [1, 2, 3]), ("blue", [4, 5, 6])):
+            alliance_dets = [d for d in usable if _alliance(d.label) == alliance]
+            alliance_track_ids = [tid for tid in ids if tid in self.tracks]
+            pairs, used_indices = self._best_assignment(alliance_track_ids, alliance_dets, frame_index)
+            for track_id, det_idx, state_before in pairs:
+                det = alliance_dets[det_idx]
+                self._update_track(self.tracks[track_id], det, frame_index, state_before)
+                matched_track_ids.add(track_id)
+                matched_det_ids.add(id(det))
+
+            new_dets = [d for i, d in enumerate(alliance_dets) if i not in used_indices and d.confidence >= self.high_confidence]
+            reserved_unmatched_ids = [
+                tid
+                for tid in alliance_track_ids
+                if tid not in matched_track_ids and self._state_for(self.tracks[tid], frame_index) != "retired"
+            ]
+            for det in new_dets:
+                if reserved_unmatched_ids:
+                    self.tentative_detections.append(TentativeDetection(det, "reserved_lost_anchor_blocks_new_id"))
+                    self.events.append({
+                        "event_type": "blocked_long_jump",
+                        "frame_index": frame_index,
+                        "reason": "reserved_lost_anchor_blocks_new_id",
+                        "reserved_track_ids": reserved_unmatched_ids,
+                    })
+                    continue
+                tid = self._assign_id(alliance)
+                if tid is None:
+                    self.tentative_detections.append(TentativeDetection(det, "no_safe_slot_available"))
+                    self.events.append({"event_type": "tentative_unassigned", "frame_index": frame_index, "reason": "no_safe_slot_available"})
+                    continue
+                self.tracks[tid] = Track(
+                    track_id=tid,
+                    detection=det,
+                    last_frame=frame_index,
+                    history=[(frame_index, det)],
+                    anchor_field_x=det.field_x,
+                    anchor_field_y=det.field_y,
+                    state="active",
+                )
+                matched_track_ids.add(tid)
+                matched_det_ids.add(id(det))
+
+        for det in usable:
+            if id(det) not in matched_det_ids and det.confidence >= self.high_confidence:
+                self.tentative_detections.append(TentativeDetection(det, "blocked_long_jump_or_ambiguous"))
+                self.events.append({"event_type": "blocked_long_jump", "frame_index": frame_index, "reason": "blocked_long_jump_or_ambiguous"})
+
+        self._mark_unmatched_tracks(frame_index, set(self.tracks) - matched_track_ids)
+        return [track for track in self.tracks.values() if track.state in {"active", "coasting"}]
+
+
+class ByteTrackLayer:
+    """ByteTrack-style association layer for post-homography robot tracks.
+
+    Caps at 6 simultaneous robots (IDs 1-6). IDs 1-3 are reserved for red,
+    4-6 for blue. Initial IDs are assigned by alliance and vertical position:
+    red robots sorted highest-on-screen first get 1-3, blue robots sorted
+    lowest-on-screen first get 4-6.
+    """
+
+    MAX_ROBOTS = 6
+
+    def __init__(
+        self,
+        high_confidence: float = 0.5,
+        low_confidence: float = 0.1,
+        iou_threshold: float = 0.2,
+        field_gate: float = 0.2,
+        max_lost_frames: int = 30,
+        fps: float = 30.0,
+        max_lost_seconds: float | None = 0.45,
+        recovery_field_gate: float = 0.28,
+        recovery_iou_threshold: float = 0.4,
+    ) -> None:
+        self.high_confidence = high_confidence
+        self.low_confidence = low_confidence
+        self.iou_threshold = iou_threshold
+        self.field_gate = field_gate
+        self.max_lost_frames = max(1, int(fps * max_lost_seconds)) if max_lost_seconds is not None else max_lost_frames
+        self.recovery_field_gate = recovery_field_gate
+        self.recovery_iou_threshold = recovery_iou_threshold
+        self._red_ids: list[int] = [3, 2, 1]
+        self._blue_ids: list[int] = [6, 5, 4]
+        self.tracks: dict[int, Track] = {}
+
+    def _assign_id(self, alliance: str | None) -> int | None:
+        if alliance == "red":
+            return self._red_ids.pop() if self._red_ids else None
+        if alliance == "blue":
+            return self._blue_ids.pop() if self._blue_ids else None
+        return None
+
+    def _release_id(self, track_id: int) -> None:
+        pool = self._red_ids if track_id <= 3 else self._blue_ids
+        if track_id not in pool:
+            pool.append(track_id)
+            pool.sort(reverse=True)
 
     def ignore_track(self, track_id: int) -> bool:
         if track_id in self.tracks:
             self.tracks[track_id].ignored = True
             del self.tracks[track_id]
-            self._kf_frame.pop(track_id, None)
             self._release_id(track_id)
             return True
         return False
 
-    def _score(
-        self, track: Track, det: Detection, field_gate: float, iou_gate: float
-    ) -> float | None:
-        """Score a track/detection pair against the track's predicted state."""
-        # alliance gate: IDs 1-3 are red, 4-6 blue; a robot never changes color
-        label = det.label.lower()
-        if label in ("red", "blue"):
-            track_alliance = "red" if track.track_id <= 3 else "blue"
-            if label != track_alliance:
-                return None
-        pred_field = track.predicted_field()
-        if pred_field is not None and det.field_x is not None and det.field_y is not None:
-            dist = ((pred_field[0] - det.field_x) ** 2 + (pred_field[1] - det.field_y) ** 2) ** 0.5
-            if dist <= field_gate:
-                return 2.0 - dist
-        iou = _iou(track.predicted_bbox(), det.bbox)
-        if iou < iou_gate:
-            return None
-        return iou
-
-    def _apply_match(self, track: Track, det: Detection, frame_index: int) -> None:
-        if track.lost_frames:
-            track.reacquired_count += 1
-        if track.kf is None:
-            track.kf = _BoxKalman(det.bbox)
-        else:
-            track.kf.update(det.bbox)
-            det.bbox = track.kf.bbox()  # smoothed box replaces the raw one
-        if det.field_x is not None and det.field_y is not None:
-            if track.fkf is None:
-                track.fkf = _FieldKalman(det.field_x, det.field_y)
-            else:
-                track.fkf.update(det.field_x, det.field_y)
-                fx, fy = track.fkf.pos()
-                det.field_x = float(min(1.0, max(0.0, fx)))
-                det.field_y = float(min(1.0, max(0.0, fy)))
-        track.detection = det
-        track.last_frame = frame_index
-        track.lost_frames = 0
-        track.history.append((frame_index, det))
-
-    def _associate(
-        self,
-        candidates: list[Detection],
-        track_ids: set[int],
-        matched_dets: set[int],
-        frame_index: int,
-        field_gate: float,
-        iou_gate: float,
-    ) -> None:
-        """Greedy globally-best-first assignment between candidates and tracks."""
-        pairs: list[tuple[float, int, int]] = []
-        for det_idx, det in enumerate(candidates):
-            if id(det) in matched_dets:
-                continue
-            for track_id in track_ids:
-                score = self._score(self.tracks[track_id], det, field_gate, iou_gate)
-                if score is not None:
-                    pairs.append((score, track_id, det_idx))
-        pairs.sort(reverse=True)
-        used_dets: set[int] = set()
-        for score, track_id, det_idx in pairs:
-            if track_id not in track_ids or det_idx in used_dets:
-                continue
-            det = candidates[det_idx]
-            self._apply_match(self.tracks[track_id], det, frame_index)
-            track_ids.discard(track_id)
-            used_dets.add(det_idx)
-            matched_dets.add(id(det))
-
-    @staticmethod
-    def _alliance_of(track_id: int) -> str:
-        return "red" if track_id <= 3 else "blue"
-
-    def _emit(self, event_type: str, frame_start: int, frame_end: int,
-              track_ids: list[int], risk: float, components: dict) -> None:
-        """Record one identity-risk event. Pure bookkeeping."""
-        self.events.append({
-            "event_type": event_type,
-            "frame_start": frame_start,
-            "frame_end": frame_end,
-            "track_ids": sorted(track_ids),
-            "risk": round(float(max(0.0, min(1.0, risk))), 4),
-            "components": components,
-        })
-
-    def _record_recovery(self, track_id: int, frame_index: int, gap_frames: int,
-                         candidates: list[int],
-                         pred: tuple[float, float] | None = None) -> None:
-        """A lost track re-matched (any pass) — a possible identity swap.
-
-        With NO same-color candidates there was nothing to swap with, so the
-        identity cannot have changed: we emit nothing. (The detector drops
-        robots for single samples constantly; on real footage these zero-
-        candidate blips are the overwhelming majority of recoveries and only
-        fragment segments for no benefit.) Otherwise risk grows with the number
-        of simultaneous candidates, the lost gap (seconds), and the jump
-        distance. `pred` is the pre-match predicted field position (before the
-        matched detection overwrote it), for an honest jump measurement.
-        """
-        if not candidates:
-            return
-        track = self.tracks[track_id]
-        det = track.detection
-        jump = None
-        if pred is not None and det.field_x is not None and det.field_y is not None:
-            jump = ((pred[0] - det.field_x) ** 2 + (pred[1] - det.field_y) ** 2) ** 0.5
-        gap_seconds = gap_frames / self.fps if self.fps else float(gap_frames)
-        # more simultaneous same-color candidates + longer gap + bigger jump
-        # ⇒ more ambiguous. Monotonic, tunable, bounded 0..1.
-        cand_term = min(1.0, 0.4 + 0.2 * len(candidates))
-        gap_term = min(1.0, gap_seconds / 4.0)
-        jump_term = min(1.0, jump / self.recovery_field_gate) if jump is not None else 0.5
-        risk = cand_term * (0.4 + 0.3 * gap_term + 0.3 * jump_term)
-
-        # Fold into an open same-scuffle conflict episode instead of emitting a
-        # separate event: a recovery mid-scuffle is churn inside the same physical
-        # tangle, and a stand-alone recovery event just fragments segments and
-        # spams the queue. We fold when an open episode already involves the
-        # recovered track AND either its participant pair covers the recovery's
-        # same-color participants, or the recovery lands inside the episode's span.
-        fold_key = self._foldable_episode(track_id, candidates, frame_index)
-        if fold_key is not None:
-            ep = self._open_conflicts[fold_key]
-            ep["frame_end"] = max(ep["frame_end"], frame_index)
-            ep["risk_floor"] = max(ep.get("risk_floor", 0.0), risk)
-            ep.setdefault("participants", set(fold_key)).update({track_id, *candidates})
-            ep.setdefault("folded", []).append({
-                "recovered": track_id,
-                "gap_frames": gap_frames,
-                "gap_seconds": round(gap_seconds, 3),
-                "jump": round(jump, 4) if jump is not None else None,
-                "candidates": sorted(candidates),
-                "n_candidates": len(candidates),
-            })
-            return
-
-        # participants = everyone whose identity is in question: the recovered
-        # track AND its same-color candidates. The solver only lets listed slots
-        # change at an event, and a permutation can never change a single slot
-        # alone — so a multi-participant recovery is exactly what lets the solver
-        # swap identities here (and margin-flag the boundary when it is close).
-        self._emit(
-            "recovery", frame_index, frame_index, sorted({track_id, *candidates}), risk,
-            {
-                "recovered": track_id,
-                "gap_frames": gap_frames,
-                "gap_seconds": round(gap_seconds, 3),
-                "jump": round(jump, 4) if jump is not None else None,
-                "candidates": sorted(candidates),
-                "n_candidates": len(candidates),
-            },
-        )
-
-    def _foldable_episode(
-        self, track_id: int, candidates: list[int], frame_index: int
-    ) -> frozenset[int] | None:
-        """Find an open conflict episode this recovery belongs to, or None.
-
-        Only same-color episodes involving the recovered track qualify (conflict
-        episodes are same-color pairs, and `candidates` are already same-color, so
-        the same-alliance restriction is automatic). Fold when the pair covers the
-        recovery's participants OR the recovery frame falls inside the open span.
-        """
-        part = {track_id, *candidates}
-        for key, ep in self._open_conflicts.items():
-            if track_id not in key:
-                continue
-            if part <= set(key) or ep["frame_start"] <= frame_index <= ep["frame_end"]:
-                return key
-        return None
-
-    def _update_conflicts(self, frame_index: int) -> None:
-        """Open/close same-color proximity episodes with hysteresis.
-
-        Compares predicted field positions (fallback: predicted-bbox IoU) of
-        every same-color track pair. One episode per pair spans the frames they
-        stay close; it closes when they separate or either goes lost.
-        """
-        by_color: dict[str, list[int]] = {"red": [], "blue": []}
-        for tid, track in self.tracks.items():
-            if track.lost_frames == 0:
-                by_color[self._alliance_of(tid)].append(tid)
-
-        seen: set[frozenset[int]] = set()
-        for tids in by_color.values():
-            for i in range(len(tids)):
-                for j in range(i + 1, len(tids)):
-                    a, b = tids[i], tids[j]
-                    key = frozenset((a, b))
-                    seen.add(key)
-                    sep, use_iou = self._separation(self.tracks[a], self.tracks[b])
-                    enter = self.CONFLICT_IOU_ENTER if use_iou else self.CONFLICT_ENTER
-                    exit_ = self.CONFLICT_IOU_EXIT if use_iou else self.CONFLICT_EXIT
-                    # for IoU higher = closer; for field distance lower = closer
-                    is_close = sep >= enter if use_iou else sep <= enter
-                    is_far = sep < exit_ if use_iou else sep > exit_
-                    episode = self._open_conflicts.get(key)
-                    if episode is None:
-                        if is_close:
-                            self._open_conflicts[key] = {
-                                "frame_start": frame_index, "frame_end": frame_index,
-                                "min_sep": sep, "use_iou": use_iou,
-                            }
-                    else:
-                        episode["frame_end"] = frame_index
-                        if use_iou:
-                            episode["min_sep"] = max(episode["min_sep"], sep)
-                        else:
-                            episode["min_sep"] = min(episode["min_sep"], sep)
-                        if is_far:
-                            self._close_conflict(key)
-        # close episodes whose pair is no longer both active (one went lost)
-        for key in list(self._open_conflicts):
-            if key not in seen:
-                self._close_conflict(key)
-
-    def _separation(self, a: Track, b: Track) -> tuple[float, bool]:
-        """Return (separation, use_iou). Field distance when both have field
-        positions, else predicted-bbox IoU (use_iou=True)."""
-        pa, pb = a.predicted_field(), b.predicted_field()
-        if pa is not None and pb is not None:
-            return ((pa[0] - pb[0]) ** 2 + (pa[1] - pb[1]) ** 2) ** 0.5, False
-        return _iou(a.predicted_bbox(), b.predicted_bbox()), True
-
-    def _close_conflict(self, key: frozenset[int]) -> None:
-        episode = self._open_conflicts.pop(key, None)
-        if episode is None:
-            return
-        min_sep = episode["min_sep"]
-        if episode["use_iou"]:
-            # IoU 0.3..1.0 → risk 0.3..1.0-ish (closer overlap = more crossable)
-            risk = min(1.0, min_sep)
-        else:
-            # separation 0..CONFLICT_ENTER → risk 1..0 (touching = max risk)
-            risk = max(0.0, 1.0 - min_sep / self.CONFLICT_ENTER)
-        # a folded recovery raises the episode's risk to at least its own — the
-        # scuffle is at least as ambiguous as any swap that happened inside it
-        risk = max(risk, episode.get("risk_floor", 0.0))
-        components = {
-            "min_sep": round(min_sep, 4),
-            "metric": "iou" if episode["use_iou"] else "field",
-        }
-        folded = episode.get("folded")
-        if folded:
-            components["recoveries"] = folded
-        # participants include any tracks pulled in by folded recoveries so the
-        # solver still sees every slot whose identity the scuffle put in question
-        participants = sorted(episode.get("participants", set(key)))
-        self._emit(
-            "conflict", episode["frame_start"], episode["frame_end"],
-            participants, risk, components,
-        )
-
-    def finalize_events(self, frame_index: int) -> None:
-        """Flush any conflict episodes still open at end of processing."""
-        for key in list(self._open_conflicts):
-            self._open_conflicts[key]["frame_end"] = frame_index
-            self._close_conflict(key)
-
-    def update(self, frame_index: int, detections: Iterable[Detection]) -> list[Track]:
-        # advance every track's motion model to this frame
-        for track_id, track in self.tracks.items():
-            last = self._kf_frame.get(track_id, track.last_frame)
-            dt = frame_index - last
-            coasting = track.lost_frames > 0
-            if track.kf is not None:
-                track.kf.predict(dt, coasting=coasting)
-            if track.fkf is not None:
-                track.fkf.predict(dt, coasting=coasting)
-            self._kf_frame[track_id] = frame_index
-
+    def update(self, frame_index: int, detections: Iterable[Detection], frame: object | None = None) -> list[Track]:
         usable = [d for d in detections if d.confidence >= self.low_confidence]
         high = [d for d in usable if d.confidence >= self.high_confidence]
         low = [d for d in usable if d.confidence < self.high_confidence]
         unmatched_tracks = set(self.tracks.keys())
         matched_dets: set[int] = set()
 
-        # snapshot lost tracks + gaps BEFORE any association, so a reacquisition
-        # (in the normal OR recovery pass) can be attributed and scored against
-        # who else was simultaneously ambiguous. A lost track re-matching is a
-        # possible identity swap regardless of which pass caught it.
-        lost_before = {
-            tid: self.tracks[tid].lost_frames
-            for tid in unmatched_tracks
-            if self.tracks[tid].lost_frames > 0
-        }
-        # predicted field pos before matching overwrites it (for jump distance)
-        pred_before = {tid: self.tracks[tid].predicted_field() for tid in lost_before}
+        def predicted_bbox(track: Track) -> tuple[float, float, float, float]:
+            if track.lost_frames <= 0:
+                return track.detection.bbox
+            dx = track.vx * track.lost_frames
+            dy = track.vy * track.lost_frames
+            x1, y1, x2, y2 = track.detection.bbox
+            return (x1 + dx, y1 + dy, x2 + dx, y2 + dy)
 
-        self._associate(high, unmatched_tracks, matched_dets, frame_index,
-                        self.field_gate, self.iou_threshold)
-        self._associate(low, unmatched_tracks, matched_dets, frame_index,
-                        self.field_gate, self.iou_threshold)
+        def associate(candidates: list[Detection]) -> None:
+            nonlocal unmatched_tracks
+            for det_idx, det in enumerate(candidates):
+                best_track_id = None
+                best_score = -1.0
+                for track_id in list(unmatched_tracks):
+                    track = self.tracks[track_id]
+                    if track.lost_frames > 0:
+                        continue
+                    alliance = _alliance(det.label)
+                    if alliance == "red" and track_id > 3:
+                        continue
+                    if alliance == "blue" and track_id <= 3:
+                        continue
+                    if alliance is None:
+                        continue
+                    dist = _field_distance(track.detection, det)
+                    if dist is not None and dist <= self.field_gate:
+                        score = 2.0 - dist
+                    else:
+                        iou = _iou(track.detection.bbox, det.bbox)
+                        if iou < self.iou_threshold:
+                            continue
+                        score = iou
+                    if score > best_score:
+                        best_score = score
+                        best_track_id = track_id
+                if best_track_id:
+                    track = self.tracks[best_track_id]
+                    if track.lost_frames:
+                        track.reacquired_count += 1
+                    previous = track.detection
+                    frame_delta = max(1, frame_index - track.last_frame)
+                    track.detection = det
+                    track.last_frame = frame_index
+                    track.lost_frames = 0
+                    old_cx = (previous.bbox[0] + previous.bbox[2]) / 2
+                    old_cy = (previous.bbox[1] + previous.bbox[3]) / 2
+                    new_cx = (det.bbox[0] + det.bbox[2]) / 2
+                    new_cy = (det.bbox[1] + det.bbox[3]) / 2
+                    track.vx = (track.vx * 0.55) + (((new_cx - old_cx) / frame_delta) * 0.45)
+                    track.vy = (track.vy * 0.55) + (((new_cy - old_cy) / frame_delta) * 0.45)
+                    track.history.append((frame_index, det))
+                    unmatched_tracks.remove(best_track_id)
+                    matched_dets.add(id(det))
 
-        # recovery pass: lost tracks still unmatched get wider gates
+        associate(high)
+        associate(low)
+
         lost_track_ids = {tid for tid in unmatched_tracks if self.tracks[tid].lost_frames > 0}
         if lost_track_ids:
-            self._associate(high, lost_track_ids, matched_dets, frame_index,
-                            self.recovery_field_gate, self.recovery_iou_threshold)
-            # anything matched in recovery has last_frame == frame_index now
-            unmatched_tracks = {
-                tid for tid in unmatched_tracks if self.tracks[tid].last_frame != frame_index
-            }
-
-        # emit a recovery event for every lost track reacquired this frame
-        for tid, gap in lost_before.items():
-            if self.tracks[tid].last_frame == frame_index:
-                color = self._alliance_of(tid)
-                candidates = [
-                    other for other in lost_before
-                    if other != tid and self._alliance_of(other) == color
-                ]
-                self._record_recovery(tid, frame_index, gap, candidates, pred_before[tid])
+            for det in high:
+                if id(det) in matched_dets:
+                    continue
+                best_track_id = None
+                best_score = -1.0
+                for track_id in list(lost_track_ids):
+                    track = self.tracks[track_id]
+                    alliance = _alliance(det.label)
+                    if alliance == "red" and track_id > 3:
+                        continue
+                    if alliance == "blue" and track_id <= 3:
+                        continue
+                    if alliance is None:
+                        continue
+                    dist = _field_distance(track.detection, det)
+                    predicted = predicted_bbox(track)
+                    iou = _iou(predicted, det.bbox)
+                    if dist is not None:
+                        if dist > self.recovery_field_gate or iou < self.iou_threshold:
+                            continue
+                        score = 2.0 - dist
+                    else:
+                        if iou < self.recovery_iou_threshold:
+                            continue
+                        score = iou - (track.lost_frames * 0.05)
+                    if score > best_score:
+                        best_score = score
+                        best_track_id = track_id
+                if best_track_id:
+                    track = self.tracks[best_track_id]
+                    track.reacquired_count += 1
+                    previous = track.detection
+                    frame_delta = max(1, frame_index - track.last_frame)
+                    track.detection = det
+                    track.last_frame = frame_index
+                    track.lost_frames = 0
+                    old_cx = (previous.bbox[0] + previous.bbox[2]) / 2
+                    old_cy = (previous.bbox[1] + previous.bbox[3]) / 2
+                    new_cx = (det.bbox[0] + det.bbox[2]) / 2
+                    new_cy = (det.bbox[1] + det.bbox[3]) / 2
+                    track.vx = (track.vx * 0.4) + (((new_cx - old_cx) / frame_delta) * 0.6)
+                    track.vy = (track.vy * 0.4) + (((new_cy - old_cy) / frame_delta) * 0.6)
+                    track.history.append((frame_index, det))
+                    unmatched_tracks.remove(best_track_id)
+                    lost_track_ids.discard(best_track_id)
+                    matched_dets.add(id(det))
 
         new_dets = [d for d in high if id(d) not in matched_dets]
         if new_dets and (self._red_ids or self._blue_ids):
             red_dets = sorted(
-                [d for d in new_dets if d.label.lower() == "red"],
+                [d for d in new_dets if _alliance(d.label) == "red"],
                 key=_bbox_center_y,
             )
             blue_dets = sorted(
-                [d for d in new_dets if d.label.lower() == "blue"],
+                [d for d in new_dets if _alliance(d.label) == "blue"],
                 key=lambda d: -_bbox_center_y(d),
             )
-            other_dets = [d for d in new_dets if d.label.lower() not in ("red", "blue")]
-            for det in red_dets + blue_dets + other_dets:
-                tid = self._assign_id(det.label.lower())
+            for det in red_dets + blue_dets:
+                tid = self._assign_id(_alliance(det.label))
                 if tid is None:
                     break
-                if tid in self._released_ids:
-                    # re-created after being freed mid-match: identity is a pure
-                    # guess (vertical-order prior no longer applies), so high risk
-                    self._emit("spawn", frame_index, frame_index, [tid], 0.85,
-                               {"reason": "respawn_after_release"})
-                    self._released_ids.discard(tid)
-                track = Track(
+                self.tracks[tid] = Track(
                     track_id=tid,
                     detection=det,
                     last_frame=frame_index,
                     history=[(frame_index, det)],
-                    kf=_BoxKalman(det.bbox),
                 )
-                if det.field_x is not None and det.field_y is not None:
-                    track.fkf = _FieldKalman(det.field_x, det.field_y)
-                self.tracks[tid] = track
-                self._kf_frame[tid] = frame_index
 
         for track_id in list(unmatched_tracks):
             track = self.tracks[track_id]
             track.lost_frames = frame_index - track.last_frame
             if track.lost_frames > self.max_lost_frames:
                 del self.tracks[track_id]
-                self._kf_frame.pop(track_id, None)
                 self._release_id(track_id)
 
-        self._update_conflicts(frame_index)
         return list(self.tracks.values())
