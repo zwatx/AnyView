@@ -100,7 +100,8 @@ export function TeamDetailView({ num }) {
   const trackedMatches = teamMatches.filter((m) => m.tracked);
   const projectedMatches = teamMatches.filter((m) => m.has_projection);
   const hasProjection = projectedMatches.length > 0;
-  const { robots } = useRobotTracks(hasProjection ? { teamKey: String(num) } : null);
+  const trackRequest = useRobotTracks(hasProjection ? { teamKey: String(num) } : null);
+  const { robots } = trackRequest;
   const [phase, setPhase] = React.useState("all");
 
   if (!t) {
@@ -145,6 +146,10 @@ export function TeamDetailView({ num }) {
       </div>
 
       <div className="view-body">
+        {trackRequest.error && (
+          <Note icon="warn" title="Robot paths couldn't be loaded" detail={trackRequest.error}
+            action={<button className="btn sm" onClick={trackRequest.retry}>Retry</button>} />
+        )}
         <div className="two-col" style={{ paddingTop: 16 }}>
           <div className="col">
             <Section title="Match history" meta={`${teamMatches.length} matches`}>
@@ -280,7 +285,8 @@ export const OVERLAY_COLORS = [
 
 // A team's auto segment (t = 0..autoEnd) for each tracked match.
 export function useTeamAutos(num, enabled = true) {
-  const { robots, loading } = useRobotTracks(enabled ? { teamKey: String(num) } : null);
+  const request = useRobotTracks(enabled ? { teamKey: String(num) } : null);
+  const { robots, loading } = request;
   const autos = React.useMemo(() => (
     robots
       .map((r) => ({
@@ -289,13 +295,13 @@ export function useTeamAutos(num, enabled = true) {
       }))
       .filter((r) => r.path.length > 1)
   ), [robots]);
-  return { autos, loading };
+  return { ...request, autos, loading };
 }
 
 export function TeamAutosView({ num }) {
   const data = useData();
   const t = data.getTeam(num);
-  const { autos, loading } = useTeamAutos(num);
+  const { autos, loading, error, retry } = useTeamAutos(num);
   const [overlay, setOverlay] = React.useState(false);
 
   if (!t && !data.loading) {
@@ -322,7 +328,10 @@ export function TeamAutosView({ num }) {
       </div>
 
       <div className="view-body">
-        {loading ? (
+        {error ? (
+          <Empty title="Auto paths couldn't be loaded" sub={error}
+            action={<button className="btn" onClick={retry}>Retry</button>} />
+        ) : loading ? (
           <Empty title="Loading robot tracks…" />
         ) : autos.length === 0 ? (
           <Empty
