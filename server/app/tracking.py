@@ -170,6 +170,15 @@ class ByteTrackLayer:
 
     MAX_ROBOTS = 6
 
+    # conflict episode hysteresis: enter a same-color proximity episode when
+    # predicted positions come within CONFLICT_ENTER of each other, close it
+    # once they separate past CONFLICT_EXIT (field units), or an IoU fallback
+    # when field coords are unavailable.
+    CONFLICT_ENTER = 0.10
+    CONFLICT_EXIT = 0.16
+    CONFLICT_IOU_ENTER = 0.3
+    CONFLICT_IOU_EXIT = 0.15
+
     def __init__(
         self,
         high_confidence: float = 0.5,
@@ -186,6 +195,7 @@ class ByteTrackLayer:
         self.low_confidence = low_confidence
         self.iou_threshold = iou_threshold
         self.field_gate = field_gate
+        self.fps = fps or 30.0
         self.max_lost_frames = max(max_lost_frames, int(fps * max_lost_seconds))
         self.recovery_field_gate = recovery_field_gate
         self.recovery_iou_threshold = recovery_iou_threshold
@@ -193,6 +203,10 @@ class ByteTrackLayer:
         self._blue_ids: list[int] = [6, 5, 4]
         self.tracks: dict[int, Track] = {}
         self._kf_frame: dict[int, int] = {}  # track_id → frame the KF was last advanced to
+        # identity-risk instrumentation (pure bookkeeping, no image ops)
+        self.events: list[dict] = []
+        self._released_ids: set[int] = set()  # ids freed mid-match → spawn risk
+        self._open_conflicts: dict[frozenset[int], dict] = {}  # active episodes
 
     def _assign_id(self, alliance: str) -> int | None:
         if alliance == "red":
@@ -210,6 +224,7 @@ class ByteTrackLayer:
         if track_id not in pool:
             pool.append(track_id)
             pool.sort(reverse=True)
+        self._released_ids.add(track_id)
 
     def ignore_track(self, track_id: int) -> bool:
         if track_id in self.tracks:
@@ -290,6 +305,196 @@ class ByteTrackLayer:
             used_dets.add(det_idx)
             matched_dets.add(id(det))
 
+    @staticmethod
+    def _alliance_of(track_id: int) -> str:
+        return "red" if track_id <= 3 else "blue"
+
+    def _emit(self, event_type: str, frame_start: int, frame_end: int,
+              track_ids: list[int], risk: float, components: dict) -> None:
+        """Record one identity-risk event. Pure bookkeeping."""
+        self.events.append({
+            "event_type": event_type,
+            "frame_start": frame_start,
+            "frame_end": frame_end,
+            "track_ids": sorted(track_ids),
+            "risk": round(float(max(0.0, min(1.0, risk))), 4),
+            "components": components,
+        })
+
+    def _record_recovery(self, track_id: int, frame_index: int, gap_frames: int,
+                         candidates: list[int],
+                         pred: tuple[float, float] | None = None) -> None:
+        """A lost track re-matched (any pass) — a possible identity swap.
+
+        With NO same-color candidates there was nothing to swap with, so the
+        identity cannot have changed: we emit nothing. (The detector drops
+        robots for single samples constantly; on real footage these zero-
+        candidate blips are the overwhelming majority of recoveries and only
+        fragment segments for no benefit.) Otherwise risk grows with the number
+        of simultaneous candidates, the lost gap (seconds), and the jump
+        distance. `pred` is the pre-match predicted field position (before the
+        matched detection overwrote it), for an honest jump measurement.
+        """
+        if not candidates:
+            return
+        track = self.tracks[track_id]
+        det = track.detection
+        jump = None
+        if pred is not None and det.field_x is not None and det.field_y is not None:
+            jump = ((pred[0] - det.field_x) ** 2 + (pred[1] - det.field_y) ** 2) ** 0.5
+        gap_seconds = gap_frames / self.fps if self.fps else float(gap_frames)
+        # more simultaneous same-color candidates + longer gap + bigger jump
+        # ⇒ more ambiguous. Monotonic, tunable, bounded 0..1.
+        cand_term = min(1.0, 0.4 + 0.2 * len(candidates))
+        gap_term = min(1.0, gap_seconds / 4.0)
+        jump_term = min(1.0, jump / self.recovery_field_gate) if jump is not None else 0.5
+        risk = cand_term * (0.4 + 0.3 * gap_term + 0.3 * jump_term)
+
+        # Fold into an open same-scuffle conflict episode instead of emitting a
+        # separate event: a recovery mid-scuffle is churn inside the same physical
+        # tangle, and a stand-alone recovery event just fragments segments and
+        # spams the queue. We fold when an open episode already involves the
+        # recovered track AND either its participant pair covers the recovery's
+        # same-color participants, or the recovery lands inside the episode's span.
+        fold_key = self._foldable_episode(track_id, candidates, frame_index)
+        if fold_key is not None:
+            ep = self._open_conflicts[fold_key]
+            ep["frame_end"] = max(ep["frame_end"], frame_index)
+            ep["risk_floor"] = max(ep.get("risk_floor", 0.0), risk)
+            ep.setdefault("participants", set(fold_key)).update({track_id, *candidates})
+            ep.setdefault("folded", []).append({
+                "recovered": track_id,
+                "gap_frames": gap_frames,
+                "gap_seconds": round(gap_seconds, 3),
+                "jump": round(jump, 4) if jump is not None else None,
+                "candidates": sorted(candidates),
+                "n_candidates": len(candidates),
+            })
+            return
+
+        # participants = everyone whose identity is in question: the recovered
+        # track AND its same-color candidates. The solver only lets listed slots
+        # change at an event, and a permutation can never change a single slot
+        # alone — so a multi-participant recovery is exactly what lets the solver
+        # swap identities here (and margin-flag the boundary when it is close).
+        self._emit(
+            "recovery", frame_index, frame_index, sorted({track_id, *candidates}), risk,
+            {
+                "recovered": track_id,
+                "gap_frames": gap_frames,
+                "gap_seconds": round(gap_seconds, 3),
+                "jump": round(jump, 4) if jump is not None else None,
+                "candidates": sorted(candidates),
+                "n_candidates": len(candidates),
+            },
+        )
+
+    def _foldable_episode(
+        self, track_id: int, candidates: list[int], frame_index: int
+    ) -> frozenset[int] | None:
+        """Find an open conflict episode this recovery belongs to, or None.
+
+        Only same-color episodes involving the recovered track qualify (conflict
+        episodes are same-color pairs, and `candidates` are already same-color, so
+        the same-alliance restriction is automatic). Fold when the pair covers the
+        recovery's participants OR the recovery frame falls inside the open span.
+        """
+        part = {track_id, *candidates}
+        for key, ep in self._open_conflicts.items():
+            if track_id not in key:
+                continue
+            if part <= set(key) or ep["frame_start"] <= frame_index <= ep["frame_end"]:
+                return key
+        return None
+
+    def _update_conflicts(self, frame_index: int) -> None:
+        """Open/close same-color proximity episodes with hysteresis.
+
+        Compares predicted field positions (fallback: predicted-bbox IoU) of
+        every same-color track pair. One episode per pair spans the frames they
+        stay close; it closes when they separate or either goes lost.
+        """
+        by_color: dict[str, list[int]] = {"red": [], "blue": []}
+        for tid, track in self.tracks.items():
+            if track.lost_frames == 0:
+                by_color[self._alliance_of(tid)].append(tid)
+
+        seen: set[frozenset[int]] = set()
+        for tids in by_color.values():
+            for i in range(len(tids)):
+                for j in range(i + 1, len(tids)):
+                    a, b = tids[i], tids[j]
+                    key = frozenset((a, b))
+                    seen.add(key)
+                    sep, use_iou = self._separation(self.tracks[a], self.tracks[b])
+                    enter = self.CONFLICT_IOU_ENTER if use_iou else self.CONFLICT_ENTER
+                    exit_ = self.CONFLICT_IOU_EXIT if use_iou else self.CONFLICT_EXIT
+                    # for IoU higher = closer; for field distance lower = closer
+                    is_close = sep >= enter if use_iou else sep <= enter
+                    is_far = sep < exit_ if use_iou else sep > exit_
+                    episode = self._open_conflicts.get(key)
+                    if episode is None:
+                        if is_close:
+                            self._open_conflicts[key] = {
+                                "frame_start": frame_index, "frame_end": frame_index,
+                                "min_sep": sep, "use_iou": use_iou,
+                            }
+                    else:
+                        episode["frame_end"] = frame_index
+                        if use_iou:
+                            episode["min_sep"] = max(episode["min_sep"], sep)
+                        else:
+                            episode["min_sep"] = min(episode["min_sep"], sep)
+                        if is_far:
+                            self._close_conflict(key)
+        # close episodes whose pair is no longer both active (one went lost)
+        for key in list(self._open_conflicts):
+            if key not in seen:
+                self._close_conflict(key)
+
+    def _separation(self, a: Track, b: Track) -> tuple[float, bool]:
+        """Return (separation, use_iou). Field distance when both have field
+        positions, else predicted-bbox IoU (use_iou=True)."""
+        pa, pb = a.predicted_field(), b.predicted_field()
+        if pa is not None and pb is not None:
+            return ((pa[0] - pb[0]) ** 2 + (pa[1] - pb[1]) ** 2) ** 0.5, False
+        return _iou(a.predicted_bbox(), b.predicted_bbox()), True
+
+    def _close_conflict(self, key: frozenset[int]) -> None:
+        episode = self._open_conflicts.pop(key, None)
+        if episode is None:
+            return
+        min_sep = episode["min_sep"]
+        if episode["use_iou"]:
+            # IoU 0.3..1.0 → risk 0.3..1.0-ish (closer overlap = more crossable)
+            risk = min(1.0, min_sep)
+        else:
+            # separation 0..CONFLICT_ENTER → risk 1..0 (touching = max risk)
+            risk = max(0.0, 1.0 - min_sep / self.CONFLICT_ENTER)
+        # a folded recovery raises the episode's risk to at least its own — the
+        # scuffle is at least as ambiguous as any swap that happened inside it
+        risk = max(risk, episode.get("risk_floor", 0.0))
+        components = {
+            "min_sep": round(min_sep, 4),
+            "metric": "iou" if episode["use_iou"] else "field",
+        }
+        folded = episode.get("folded")
+        if folded:
+            components["recoveries"] = folded
+        # participants include any tracks pulled in by folded recoveries so the
+        # solver still sees every slot whose identity the scuffle put in question
+        participants = sorted(episode.get("participants", set(key)))
+        self._emit(
+            "conflict", episode["frame_start"], episode["frame_end"],
+            participants, risk, components,
+        )
+
+    def finalize_events(self, frame_index: int) -> None:
+        """Flush any conflict episodes still open at end of processing."""
+        for key in list(self._open_conflicts):
+            self._open_conflicts[key]["frame_end"] = frame_index
+            self._close_conflict(key)
+
     def update(self, frame_index: int, detections: Iterable[Detection]) -> list[Track]:
         # advance every track's motion model to this frame
         for track_id, track in self.tracks.items():
@@ -308,12 +513,24 @@ class ByteTrackLayer:
         unmatched_tracks = set(self.tracks.keys())
         matched_dets: set[int] = set()
 
+        # snapshot lost tracks + gaps BEFORE any association, so a reacquisition
+        # (in the normal OR recovery pass) can be attributed and scored against
+        # who else was simultaneously ambiguous. A lost track re-matching is a
+        # possible identity swap regardless of which pass caught it.
+        lost_before = {
+            tid: self.tracks[tid].lost_frames
+            for tid in unmatched_tracks
+            if self.tracks[tid].lost_frames > 0
+        }
+        # predicted field pos before matching overwrites it (for jump distance)
+        pred_before = {tid: self.tracks[tid].predicted_field() for tid in lost_before}
+
         self._associate(high, unmatched_tracks, matched_dets, frame_index,
                         self.field_gate, self.iou_threshold)
         self._associate(low, unmatched_tracks, matched_dets, frame_index,
                         self.field_gate, self.iou_threshold)
 
-        # recovery pass: lost tracks get wider gates against high-conf dets
+        # recovery pass: lost tracks still unmatched get wider gates
         lost_track_ids = {tid for tid in unmatched_tracks if self.tracks[tid].lost_frames > 0}
         if lost_track_ids:
             self._associate(high, lost_track_ids, matched_dets, frame_index,
@@ -322,6 +539,16 @@ class ByteTrackLayer:
             unmatched_tracks = {
                 tid for tid in unmatched_tracks if self.tracks[tid].last_frame != frame_index
             }
+
+        # emit a recovery event for every lost track reacquired this frame
+        for tid, gap in lost_before.items():
+            if self.tracks[tid].last_frame == frame_index:
+                color = self._alliance_of(tid)
+                candidates = [
+                    other for other in lost_before
+                    if other != tid and self._alliance_of(other) == color
+                ]
+                self._record_recovery(tid, frame_index, gap, candidates, pred_before[tid])
 
         new_dets = [d for d in high if id(d) not in matched_dets]
         if new_dets and (self._red_ids or self._blue_ids):
@@ -338,6 +565,12 @@ class ByteTrackLayer:
                 tid = self._assign_id(det.label.lower())
                 if tid is None:
                     break
+                if tid in self._released_ids:
+                    # re-created after being freed mid-match: identity is a pure
+                    # guess (vertical-order prior no longer applies), so high risk
+                    self._emit("spawn", frame_index, frame_index, [tid], 0.85,
+                               {"reason": "respawn_after_release"})
+                    self._released_ids.discard(tid)
                 track = Track(
                     track_id=tid,
                     detection=det,
@@ -358,4 +591,5 @@ class ByteTrackLayer:
                 self._kf_frame.pop(track_id, None)
                 self._release_id(track_id)
 
+        self._update_conflicts(frame_index)
         return list(self.tracks.values())

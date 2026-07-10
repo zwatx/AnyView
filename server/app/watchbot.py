@@ -13,10 +13,13 @@ import cv2
 
 from .config import settings
 from .db import dumps, loads, one, rows, tx, utcnow
+from .execution import inference_executor
+from .identity import solve_job
 from .inference import (
     DetectionPipeline,
     append_log,
     crop_to_section,
+    get_model_adapter,
     load_calibration,
     run_video_inference,
     write_job_outputs,
@@ -58,15 +61,35 @@ _DIRECT_SUFFIXES = (".m3u8", ".mp4", ".ts", ".mkv", ".flv", ".mov", ".avi")
 
 
 def _yt_dlp_cmd() -> list[str] | None:
-    exe = shutil.which("yt-dlp")
-    if exe:
-        return [exe]
+    import sys
+    # Prefer the yt-dlp that ships in this project's venv (next to the running
+    # interpreter). A stale yt-dlp elsewhere on PATH — e.g. a system/conda one —
+    # can fail YouTube's signature extraction and silently return only a 360p
+    # stream, so PATH lookup is the last resort, not the first.
+    venv_exe = Path(sys.executable).with_name("yt-dlp")
+    if venv_exe.exists():
+        return [str(venv_exe)]
     try:
         import yt_dlp  # noqa: F401
-        import sys
         return [sys.executable, "-m", "yt_dlp"]
     except ImportError:
-        return None
+        pass
+    exe = shutil.which("yt-dlp")
+    return [exe] if exe else None
+
+
+# yt-dlp needs ffmpeg to merge YouTube's separate 1080p video + audio streams.
+# When the server runs with a restricted PATH (no /opt/homebrew, /usr/local),
+# it silently can't find ffmpeg and falls back to a 360p progressive stream —
+# so locate ffmpeg ourselves and pass --ffmpeg-location.
+def _ffmpeg_location() -> str | None:
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    for candidate in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"):
+        if Path(candidate).exists():
+            return candidate
+    return None
 
 
 def resolve_stream_url(url: str) -> str:
@@ -103,9 +126,15 @@ def download_video(url: str, job_id: str) -> Path:
         raise RuntimeError("yt-dlp is not installed — needed to download video URLs (pip install yt-dlp)")
     settings.upload_dir.mkdir(parents=True, exist_ok=True)
     dest = settings.upload_dir / f"{job_id}_download.mp4"
+    # Prefer merged 1080p (separate video+audio streams give true 1080p on
+    # YouTube, where progressive mp4 tops out at 360-720p); fall back to the
+    # best progressive stream when a merge tool isn't available.
+    ffmpeg = _ffmpeg_location()
     result = subprocess.run(
         cmd + [
-            "-f", "best[ext=mp4][height<=1080]/best[height<=1080]/best",
+            "-f", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+            "--merge-output-format", "mp4",
+            *(["--ffmpeg-location", ffmpeg] if ffmpeg else []),
             "--no-playlist", "-o", str(dest), url,
         ],
         capture_output=True, text=True, timeout=1800,
@@ -144,6 +173,9 @@ def guess_match_key(event_key: str | None) -> str | None:
 class _MatchCapture:
     """Everything owned by one detected match: recording, inference worker, job row."""
 
+    WORKER_JOIN_TIMEOUT = 120.0
+    WORKER_ABORT_JOIN_TIMEOUT = 2.0
+
     def __init__(self, runner: "WatchBotRunner", frame_shape, fps: float, start_video_ts: float) -> None:
         self.runner = runner
         self.fps = fps
@@ -161,6 +193,11 @@ class _MatchCapture:
         self.queue: queue.Queue = queue.Queue(maxsize=64)
         self.frames: list[dict] = []
         self.dropped = 0
+        self.worker_error: BaseException | None = None
+        self.worker_done = threading.Event()
+        self.worker_stop = threading.Event()
+        self.accepting_frames = True
+        self.finalized = False
         self.last_robot_count = 0
         self.last_robot_ts = start_video_ts
         # fps here is the tracker's lost-timeout unit — source frames, not the
@@ -210,6 +247,9 @@ class _MatchCapture:
         self.writer.write(frame)
 
     def submit_for_inference(self, frame, frame_index: int, video_ts: float) -> None:
+        self.ensure_worker_healthy()
+        if not self.accepting_frames:
+            return
         item = (frame.copy(), frame_index, video_ts)
         try:
             self.queue.put_nowait(item)
@@ -227,30 +267,79 @@ class _MatchCapture:
                 pass
 
     def _inference_loop(self) -> None:
-        while True:
-            item = self.queue.get()
-            if item is None:
+        try:
+            while not self.worker_stop.is_set():
+                item = self.queue.get()
+                if item is None:
+                    return
+                frame, frame_index, video_ts = item
+                rel_ts = video_ts - self.start_video_ts
+                dets = self.pipeline.process(
+                    frame, frame_index, rel_ts, max_width=self.runner.opts["max_width"],
+                )
+                self.frames.append({
+                    "frame_index": frame_index,
+                    "video_ts": round(rel_ts, 4),
+                    "detections": dets,
+                })
+                self.last_robot_count = len(dets)
+                if len(dets) >= 2:
+                    self.last_robot_ts = video_ts
+        except BaseException as exc:
+            self.worker_error = exc
+        finally:
+            self.accepting_frames = False
+            self.worker_done.set()
+
+    def ensure_worker_healthy(self) -> None:
+        if self.worker_error is not None:
+            raise RuntimeError(f"live inference worker failed: {self.worker_error}") from self.worker_error
+        if self.worker_done.is_set() and not self.finalized:
+            raise RuntimeError("live inference worker stopped unexpectedly")
+
+    def _signal_worker_stop(self) -> None:
+        """Stop accepting frames and enqueue a sentinel without ever blocking."""
+        self.accepting_frames = False
+        for _ in range(self.queue.maxsize + 1):
+            try:
+                self.queue.put_nowait(None)
                 return
-            frame, frame_index, video_ts = item
-            rel_ts = video_ts - self.start_video_ts
-            dets = self.pipeline.process(
-                frame, frame_index, rel_ts, max_width=self.runner.opts["max_width"],
+            except queue.Full:
+                try:
+                    self.queue.get_nowait()
+                    self.dropped += 1
+                except queue.Empty:
+                    continue
+
+    def _mark_failed(self, exc: BaseException) -> None:
+        message = str(exc) or exc.__class__.__name__
+        with tx() as conn:
+            conn.execute(
+                "UPDATE inference_jobs SET status = 'failed', error = ?, updated_at = ? WHERE job_id = ?",
+                (message, utcnow(), self.job_id),
             )
-            self.frames.append({
-                "frame_index": frame_index,
-                "video_ts": round(rel_ts, 4),
-                "detections": dets,
-            })
-            self.last_robot_count = len(dets)
-            if len(dets) >= 2:
-                self.last_robot_ts = video_ts
+        append_log(self.job_id, "err", f"Match finalize failed: {message}")
 
     def finalize(self, reason: str) -> None:
-        self.writer.release()
-        self.queue.put(None)
-        self.worker.join(timeout=120)
-        elapsed = self.frames[-1]["video_ts"] if self.frames else 0.0
+        if self.finalized:
+            return
+        self.finalized = True
         try:
+            self.writer.release()
+            self._signal_worker_stop()
+            self.worker.join(timeout=self.WORKER_JOIN_TIMEOUT)
+            if self.worker.is_alive():
+                self.worker_stop.set()
+                self._signal_worker_stop()
+                self.worker.join(timeout=self.WORKER_ABORT_JOIN_TIMEOUT)
+            if self.worker.is_alive():
+                raise RuntimeError("live inference worker did not stop before persistence")
+            if self.worker_error is not None:
+                raise RuntimeError(
+                    f"live inference worker failed: {self.worker_error}"
+                ) from self.worker_error
+
+            elapsed = self.frames[-1]["video_ts"] if self.frames else 0.0
             outputs = write_job_outputs(
                 self.job_id,
                 frames=self.frames,
@@ -286,16 +375,14 @@ class _MatchCapture:
                 + (f", {self.dropped} frames dropped under load" if self.dropped else ""),
             )
             if self.runner.opts.get("refine_after_capture") and self.frames and self.video_path.exists():
-                threading.Thread(
-                    target=self._refine, name=f"wb-refine-{self.job_id}", daemon=True,
-                ).start()
-        except Exception as exc:
-            with tx() as conn:
-                conn.execute(
-                    "UPDATE inference_jobs SET status = 'failed', error = ?, updated_at = ? WHERE job_id = ?",
-                    (str(exc), utcnow(), self.job_id),
-                )
-            append_log(self.job_id, "err", f"Match finalize failed: {exc}")
+                if not inference_executor.submit(f"refine:{self.job_id}", self._refine):
+                    append_log(
+                        self.job_id, "warn",
+                        "Refinement deferred: the bounded inference queue is full; live results remain active",
+                    )
+        except BaseException as exc:
+            self._mark_failed(exc)
+            raise
 
     def _refine(self) -> None:
         """Re-run the full recording at upload-grade sampling, replacing the live results.
@@ -305,9 +392,9 @@ class _MatchCapture:
         accuracy gap with upload jobs. The live results stay in place until the
         refinement lands, and are restored untouched if it fails.
         """
-        live_snapshot = one(
-            "SELECT status, params_json FROM inference_jobs WHERE job_id = ?", (self.job_id,)
-        )
+        stage_job_id = f"{self.job_id}_refine_{uuid4().hex[:8]}"
+        with tx() as conn:
+            manual_pins = DetectionPipeline._snapshot_manual_pins(conn, self.job_id)
         refine_fps = float(self.runner.opts.get("refine_fps") or 20.0)
         with _REFINE_LOCK:
             append_log(self.job_id, "info",
@@ -317,7 +404,7 @@ class _MatchCapture:
                     video_path=str(self.video_path),
                     event_key=self.runner.event_key,
                     match_key=self.match_key,
-                    job_id=self.job_id,
+                    job_id=stage_job_id,
                     calibration_id=self.runner.opts.get("calibration_id"),
                     confidence=self.runner.opts["confidence"],
                     iou_threshold=self.runner.opts["iou_threshold"],
@@ -325,45 +412,193 @@ class _MatchCapture:
                     max_width=self.runner.opts["max_width"],
                 )
             except Exception as exc:
-                # restore the live results — refinement must never break a job
-                if live_snapshot:
-                    with tx() as conn:
-                        conn.execute(
-                            """
-                            UPDATE inference_jobs
-                            SET status = ?, params_json = ?, progress = 1, error = NULL, updated_at = ?
-                            WHERE job_id = ?
-                            """,
-                            (live_snapshot["status"], live_snapshot["params_json"],
-                             utcnow(), self.job_id),
-                        )
+                self._discard_staged_job(stage_job_id)
                 append_log(self.job_id, "warn",
                            f"Refinement failed — keeping live results: {exc}")
                 return
-            # run_video_inference rewrote params_json; merge the watch-bot
-            # provenance and live-pass stats back in
-            row = one("SELECT params_json FROM inference_jobs WHERE job_id = ?", (self.job_id,))
-            params = loads(row.get("params_json"), {}) if row else {}
-            params.update({
-                "watch_bot_id": self.runner.watch_bot_id,
-                "stream_url": self.runner.stream_url,
-                "refined": True,
-                "refine_fps": refine_fps,
-                "live_frames_processed": len(self.frames),
-                "live_total_detections": self.pipeline.total_detections,
-                "live_dropped_inference_frames": self.dropped,
-            })
-            with tx() as conn:
-                conn.execute(
-                    "UPDATE inference_jobs SET params_json = ?, updated_at = ? WHERE job_id = ?",
-                    (dumps(params), utcnow(), self.job_id),
-                )
+            try:
+                # Apply human answers and solve them against the staged segments
+                # before publishing, while the original generation stays reviewable.
+                with tx() as conn:
+                    DetectionPipeline._restore_manual_pins(
+                        conn, stage_job_id, manual_pins, utcnow()
+                    )
+                solve_job(stage_job_id)
+
+                row = one("SELECT params_json FROM inference_jobs WHERE job_id = ?", (stage_job_id,))
+                params = loads(row.get("params_json"), {}) if row else {}
+                params.update({
+                    "watch_bot_id": self.runner.watch_bot_id,
+                    "stream_url": self.runner.stream_url,
+                    "refined": True,
+                    "refine_fps": refine_fps,
+                    "live_frames_processed": len(self.frames),
+                    "live_total_detections": self.pipeline.total_detections,
+                    "live_dropped_inference_frames": self.dropped,
+                })
+                self._promote_staged_job(stage_job_id, params)
+            except Exception as exc:
+                self._discard_staged_job(stage_job_id)
+                append_log(self.job_id, "warn",
+                           f"Refinement publish failed — keeping live results: {exc}")
+                return
             append_log(self.job_id, "ok",
                        f"Refinement complete: {result['frames_processed']:,} frames "
                        f"({result['effective_fps']:.1f} fps effective), "
                        f"{result['total_detections']:,} detections, {result['tracks']} tracks "
                        f"(live pass had {len(self.frames):,} frames"
                        + (f", {self.dropped} dropped" if self.dropped else "") + ")")
+
+    def _discard_staged_job(self, stage_job_id: str) -> None:
+        """Best-effort cleanup; never touches the published live generation."""
+        try:
+            with tx() as conn:
+                track_ids = [
+                    row["track_id"] for row in conn.execute(
+                        "SELECT track_id FROM tracks WHERE job_id = ?", (stage_job_id,)
+                    ).fetchall()
+                ]
+                for track_id in track_ids:
+                    conn.execute("DELETE FROM track_points WHERE track_id = ?", (track_id,))
+                for table in (
+                    "review_clusters", "identity_event_evidence", "identity_evidence",
+                    "track_segments", "track_events", "tracks", "job_logs",
+                ):
+                    conn.execute(f"DELETE FROM {table} WHERE job_id = ?", (stage_job_id,))
+                conn.execute("DELETE FROM inference_jobs WHERE job_id = ?", (stage_job_id,))
+        except Exception:
+            pass
+        for path in settings.output_dir.glob(f"{stage_job_id}_*"):
+            if path.is_dir():
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                path.unlink(missing_ok=True)
+
+    def _promote_staged_job(self, stage_job_id: str, params: dict) -> None:
+        """Atomically publish a complete staged refinement generation."""
+        target = self.job_id
+        token = uuid4().hex[:8]
+        moves: list[tuple[Path | None, Path, Path | None]] = []
+
+        # Crop filenames embed cluster ids. Rewrite them while still hidden in
+        # the stage directory, then swap the whole directory at publish time.
+        stage_crop_dir = settings.output_dir / f"{stage_job_id}_crops"
+        if stage_crop_dir.exists():
+            for crop in list(stage_crop_dir.iterdir()):
+                renamed = crop.name.replace(stage_job_id, target)
+                if renamed != crop.name:
+                    crop.rename(crop.with_name(renamed))
+
+        staged_paths = {path.name.replace(stage_job_id, target, 1): path
+                        for path in settings.output_dir.glob(f"{stage_job_id}_*")}
+        # A stage with no review crops must also remove the old crop generation.
+        staged_paths.setdefault(f"{target}_crops", None)
+        path_rewrites: dict[str, str] = {}
+
+        try:
+            for target_name, staged in staged_paths.items():
+                destination = settings.output_dir / target_name
+                backup = None
+                if destination.exists():
+                    backup = settings.output_dir / f".{target_name}.refine_backup_{token}"
+                    destination.replace(backup)
+                if staged is not None:
+                    old = str(staged)
+                    staged.replace(destination)
+                    path_rewrites[old] = str(destination)
+                moves.append((staged, destination, backup))
+
+            for key in ("detections_path", "source_video_path"):
+                if params.get(key) in path_rewrites:
+                    params[key] = path_rewrites[params[key]]
+
+            with tx() as conn:
+                staged_job = conn.execute(
+                    "SELECT model_id, completed_at FROM inference_jobs WHERE job_id = ? AND status = 'complete'",
+                    (stage_job_id,),
+                ).fetchone()
+                if staged_job is None:
+                    raise RuntimeError("staged refinement is not complete")
+
+                old_track_ids = [
+                    row["track_id"] for row in conn.execute(
+                        "SELECT track_id FROM tracks WHERE job_id = ?", (target,)
+                    ).fetchall()
+                ]
+                for track_id in old_track_ids:
+                    conn.execute("DELETE FROM track_points WHERE track_id = ?", (track_id,))
+                for table in (
+                    "review_clusters", "identity_event_evidence", "identity_evidence",
+                    "track_segments", "track_events", "tracks",
+                ):
+                    conn.execute(f"DELETE FROM {table} WHERE job_id = ?", (target,))
+
+                conn.execute(
+                    "UPDATE track_points SET track_id = replace(track_id, ?, ?)"
+                    " WHERE track_id IN (SELECT track_id FROM tracks WHERE job_id = ?)",
+                    (stage_job_id, target, stage_job_id),
+                )
+                conn.execute(
+                    "UPDATE tracks SET track_id = replace(track_id, ?, ?), job_id = ? WHERE job_id = ?",
+                    (stage_job_id, target, target, stage_job_id),
+                )
+                conn.execute(
+                    "UPDATE track_events SET event_id = replace(event_id, ?, ?), job_id = ? WHERE job_id = ?",
+                    (stage_job_id, target, target, stage_job_id),
+                )
+                conn.execute(
+                    "UPDATE track_segments SET segment_id = replace(segment_id, ?, ?),"
+                    " track_id = replace(track_id, ?, ?), job_id = ? WHERE job_id = ?",
+                    (stage_job_id, target, stage_job_id, target, target, stage_job_id),
+                )
+                conn.execute(
+                    "UPDATE identity_evidence SET evidence_id = replace(evidence_id, ?, ?),"
+                    " segment_id = replace(segment_id, ?, ?), job_id = ? WHERE job_id = ?",
+                    (stage_job_id, target, stage_job_id, target, target, stage_job_id),
+                )
+                conn.execute(
+                    "UPDATE identity_event_evidence SET evidence_id = replace(evidence_id, ?, ?),"
+                    " event_id = replace(event_id, ?, ?), job_id = ? WHERE job_id = ?",
+                    (stage_job_id, target, stage_job_id, target, target, stage_job_id),
+                )
+                conn.execute(
+                    "UPDATE review_clusters SET cluster_id = replace(cluster_id, ?, ?),"
+                    " event_ids_json = replace(event_ids_json, ?, ?), job_id = ? WHERE job_id = ?",
+                    (stage_job_id, target, stage_job_id, target, target, stage_job_id),
+                )
+                conn.execute("DELETE FROM job_logs WHERE job_id = ?", (stage_job_id,))
+                conn.execute("DELETE FROM inference_jobs WHERE job_id = ?", (stage_job_id,))
+                updated = conn.execute(
+                    """
+                    UPDATE inference_jobs
+                    SET model_id = ?, status = 'complete', progress = 1,
+                        params_json = ?, error = NULL, completed_at = ?, updated_at = ?
+                    WHERE job_id = ?
+                    """,
+                    (staged_job["model_id"], dumps(params), staged_job["completed_at"],
+                     utcnow(), target),
+                )
+                if updated.rowcount != 1:
+                    raise RuntimeError("published watch job disappeared during refinement")
+        except Exception:
+            # Put the exact live files back if the DB swap did not commit.
+            for staged, destination, backup in reversed(moves):
+                if destination.exists() and staged is not None:
+                    destination.replace(staged)
+                if backup is not None and backup.exists():
+                    backup.replace(destination)
+            raise
+        else:
+            for _staged, _destination, backup in moves:
+                if backup is None or not backup.exists():
+                    continue
+                try:
+                    if backup.is_dir():
+                        shutil.rmtree(backup, ignore_errors=True)
+                    else:
+                        backup.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 class WatchBotRunner(threading.Thread):
@@ -453,7 +688,7 @@ class WatchBotRunner(threading.Thread):
             raise RuntimeError(f"model not found at {settings.model_path}")
         self._log("info", f"Deploying watch bot on {self.stream_url}")
         # model classes: 0 = Blue Robots, 1 = Red Robots
-        self.adapter = OnnxModelAdapter(settings.model_path, labels=["blue", "red"])
+        self.adapter = get_model_adapter(settings.model_path, labels=["blue", "red"])
         self.homography, self.section = load_calibration(self.opts.get("calibration_id"))
         if self.opts.get("calibration_id") and self.homography is None:
             self._log("warn", f"Calibration {self.opts['calibration_id']} has no usable homography — captures will run without top-down")
@@ -528,6 +763,7 @@ class WatchBotRunner(threading.Thread):
                                     + (f" ({capture.match_key})" if capture.match_key else ""))
             else:
                 # MATCH — record every frame, submit sampled frames for inference
+                capture.ensure_worker_healthy()
                 capture.add_frame(frame, video_ts)
                 if frame_index % infer_interval == 0:
                     capture.submit_for_inference(frame, frame_index, video_ts)

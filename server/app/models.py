@@ -15,11 +15,19 @@ class TbaTestIn(BaseModel):
     auth_key: str | None = None
 
 
+class EventFollowIn(BaseModel):
+    followed: bool
+
+
 class AppSettingsIn(BaseModel):
     # `tba` carries sync option flags (auto_create_match_slots, …);
     # the auth key itself is set via PUT /api/settings/tba.
     tba: dict | None = None
     inference_defaults: dict | None = None
+
+
+class StorageCleanIn(BaseModel):
+    confirm: str
 
 
 class CalibrationIn(BaseModel):
@@ -31,6 +39,13 @@ class CalibrationIn(BaseModel):
     image_points: list[list[float]] = []
     field_points: list[list[float]] = []
     image_size: list[float] | None = None
+    # Normalized {"x1","y1","x2","y2"} crop marking the main field view in a
+    # broadcast layout; None clears it. Omit the field to leave it unchanged.
+    section_of_interest: dict | None = None
+
+
+class MatchNotesIn(BaseModel):
+    content: str = ""
 
 
 class JobRequestIn(BaseModel):
@@ -56,6 +71,8 @@ class LocalVideoInferenceIn(BaseModel):
     max_fps: float | None = None
     max_width: int | None = None
     max_frames: int | None = None
+    detect_match_bounds: bool = False
+    match_duration_seconds: float | None = None
 
 
 class WatchBotIn(BaseModel):
@@ -66,3 +83,9 @@ class WatchBotIn(BaseModel):
     settings: dict = {}
     # deploy (start watching) immediately after creating
     start: bool = True
+
+
+class IdentityEvidenceIn(BaseModel):
+    segment_id: str
+    team_key: str
+    source: str = "manual"

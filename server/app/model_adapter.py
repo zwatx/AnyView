@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+import threading
 
 import numpy as np
 import cv2
@@ -28,6 +28,7 @@ class OnnxModelAdapter:
     def __init__(self, model_path: Path, labels: list[str] | None = None) -> None:
         self.model_path = model_path
         self.labels = labels or ["robot"]
+        self._run_lock = threading.Lock()
         try:
             import onnxruntime as ort
             self.session = ort.InferenceSession(
@@ -151,18 +152,21 @@ class OnnxModelAdapter:
         iou_threshold: float = 0.45,
         flip_tta: bool = False,
     ) -> list[Detection]:
-        blob, sx, sy, px, py = self._preprocess(frame)
-        outputs = self.session.run(None, {self.input_name: blob})
-        detections = self._postprocess(outputs[0], sx, sy, px, py, confidence, iou_threshold)
-        if flip_tta:
-            # a horizontally mirrored pass catches robots the first pass
-            # misses (~10% recall gain); duplicates merge in the final NMS
-            w = frame.shape[1]
-            blob, sx, sy, px, py = self._preprocess(cv2.flip(frame, 1))
+        # ONNX Runtime sessions are reusable, but serializing a model's calls
+        # avoids multiplying its own internal CPU pools across batch/watch jobs.
+        with self._run_lock:
+            blob, sx, sy, px, py = self._preprocess(frame)
             outputs = self.session.run(None, {self.input_name: blob})
-            for det in self._postprocess(outputs[0], sx, sy, px, py, confidence, iou_threshold):
-                x1, y1, x2, y2 = det.bbox
-                det.bbox = (w - x2, y1, w - x1, y2)
-                detections.append(det)
-            detections = self._nms(detections, iou_threshold)
+            detections = self._postprocess(outputs[0], sx, sy, px, py, confidence, iou_threshold)
+            if flip_tta:
+                # a horizontally mirrored pass catches robots the first pass
+                # misses (~10% recall gain); duplicates merge in the final NMS
+                w = frame.shape[1]
+                blob, sx, sy, px, py = self._preprocess(cv2.flip(frame, 1))
+                outputs = self.session.run(None, {self.input_name: blob})
+                for det in self._postprocess(outputs[0], sx, sy, px, py, confidence, iou_threshold):
+                    x1, y1, x2, y2 = det.bbox
+                    det.bbox = (w - x2, y1, w - x1, y2)
+                    detections.append(det)
+                detections = self._nms(detections, iou_threshold)
         return detections

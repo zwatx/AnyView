@@ -2,10 +2,19 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
 from .config import settings
+
+
+# SQLite serializes writes internally, and this local app gains nothing from
+# opening/closing several connections at the exact same instant. On macOS,
+# sustained concurrent polling can otherwise wedge SQLite's reusable-file-
+# descriptor mutex while one request closes a WAL connection and others open
+# new ones. Keep each short transaction atomic at the process boundary.
+_transaction_lock = threading.RLock()
 
 
 def utcnow() -> str:
@@ -32,22 +41,23 @@ def _dict_factory(cursor, row):
 def _get_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(str(settings.db_path), timeout=10)
     conn.row_factory = _dict_factory
-    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=10000")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
 
 @contextmanager
 def tx():
-    conn = _get_conn()
-    try:
-        yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+    with _transaction_lock:
+        conn = _get_conn()
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
 
 def one(sql: str, params=()) -> dict | None:
@@ -100,6 +110,7 @@ CREATE TABLE IF NOT EXISTS events (
   end_date TEXT,
   status TEXT NOT NULL DEFAULT 'unknown',
   official INTEGER NOT NULL DEFAULT 1,
+  followed INTEGER NOT NULL DEFAULT 0,
   raw_tba_json TEXT,
   cloud_revision INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL
@@ -184,6 +195,7 @@ CREATE TABLE IF NOT EXISTS calibrations (
   image_points_json TEXT NOT NULL DEFAULT '[]',
   field_points_json TEXT NOT NULL DEFAULT '[]',
   homography_json TEXT,
+  section_of_interest_json TEXT,
   rms_error REAL,
   verified INTEGER NOT NULL DEFAULT 0,
   local_dirty INTEGER NOT NULL DEFAULT 1,
@@ -291,14 +303,88 @@ CREATE TABLE IF NOT EXISTS track_points (
   cloud_revision INTEGER NOT NULL DEFAULT 0
 );
 
+-- identity-risk events emitted by the tracker (Phase 1 robot-identity resolution).
+-- One row per recovery / conflict episode / respawn; the solver fills margin,
+-- chosen_json, and status.
 CREATE TABLE IF NOT EXISTS track_events (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  track_id TEXT NOT NULL,
+  event_id TEXT PRIMARY KEY,
+  job_id TEXT NOT NULL,
   event_type TEXT NOT NULL,
-  frame_index INTEGER,
-  video_ts REAL,
+  frame_start INTEGER,
+  frame_end INTEGER,
+  video_ts_start REAL,
+  video_ts_end REAL,
+  track_ids_json TEXT NOT NULL DEFAULT '[]',
+  risk REAL NOT NULL DEFAULT 0,
+  details_json TEXT NOT NULL DEFAULT '{}',
+  margin REAL,
+  chosen_json TEXT,
+  status TEXT NOT NULL DEFAULT 'auto',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+-- Each track cut at every event that involves it. team_key/confidence are
+-- solver output.
+CREATE TABLE IF NOT EXISTS track_segments (
+  segment_id TEXT PRIMARY KEY,
+  job_id TEXT NOT NULL,
+  track_id TEXT NOT NULL,
+  start_frame INTEGER,
+  end_frame INTEGER,
+  team_key TEXT,
+  confidence REAL,
+  updated_at TEXT NOT NULL
+);
+
+-- Evidence attaching a segment to a team, weighted log-odds-style.
+CREATE TABLE IF NOT EXISTS identity_evidence (
+  evidence_id TEXT PRIMARY KEY,
+  job_id TEXT NOT NULL,
+  segment_id TEXT NOT NULL,
+  team_key TEXT NOT NULL,
+  source TEXT NOT NULL,
+  weight REAL NOT NULL DEFAULT 0,
   details_json TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL
+);
+
+-- Evidence attaching a *pairing* to an event boundary (Phase-3 motion cues).
+-- map_json = {post_slot: pre_slot} over the event's participating slots: the
+-- solver rewards the transition that realizes exactly that slot-to-slot handoff.
+CREATE TABLE IF NOT EXISTS identity_event_evidence (
+  evidence_id TEXT PRIMARY KEY,
+  job_id TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  map_json TEXT NOT NULL DEFAULT '{}',
+  source TEXT NOT NULL,
+  weight REAL NOT NULL DEFAULT 0,
+  details_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+
+-- Review clusters group the tracker's raw risk events (which still define
+-- segment cuts + Viterbi boundaries) into the units the review queue and review
+-- actions operate on. One physical scuffle emits many events but is ONE cluster.
+-- Rebuilt from scratch on every solve (delete+rebuild per job); terminal
+-- statuses ('resolved'/'dismissed') carry over from an overlapping prior cluster.
+CREATE TABLE IF NOT EXISTS review_clusters (
+  cluster_id TEXT PRIMARY KEY,
+  job_id TEXT NOT NULL,
+  alliance TEXT NOT NULL,
+  frame_start INTEGER,
+  frame_end INTEGER,
+  video_ts_start REAL,
+  video_ts_end REAL,
+  track_ids_json TEXT NOT NULL DEFAULT '[]',
+  risk REAL NOT NULL DEFAULT 0,
+  margin REAL,
+  impact REAL NOT NULL DEFAULT 0,
+  rank INTEGER,
+  status TEXT NOT NULL DEFAULT 'auto',
+  event_ids_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS watch_bots (
@@ -311,6 +397,12 @@ CREATE TABLE IF NOT EXISTS watch_bots (
   settings_json TEXT NOT NULL DEFAULT '{}',
   local_dirty INTEGER NOT NULL DEFAULT 1,
   cloud_revision INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS match_notes (
+  match_key TEXT PRIMARY KEY,
+  content TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL
 );
 
@@ -334,6 +426,39 @@ CREATE TABLE IF NOT EXISTS local_outbox (
   synced_at TEXT,
   error TEXT
 );
+
+CREATE INDEX IF NOT EXISTS idx_track_points_track_frame
+  ON track_points(track_id, frame_index);
+CREATE INDEX IF NOT EXISTS idx_tracks_job
+  ON tracks(job_id, track_id);
+CREATE INDEX IF NOT EXISTS idx_tracks_match
+  ON tracks(match_key, job_id);
+CREATE INDEX IF NOT EXISTS idx_tracks_team
+  ON tracks(team_key, match_key);
+CREATE INDEX IF NOT EXISTS idx_inference_jobs_match_status
+  ON inference_jobs(match_key, status, completed_at);
+CREATE INDEX IF NOT EXISTS idx_inference_jobs_status_updated
+  ON inference_jobs(status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_track_segments_track_frames
+  ON track_segments(track_id, start_frame, end_frame);
+CREATE INDEX IF NOT EXISTS idx_track_segments_job_team
+  ON track_segments(job_id, team_key);
+CREATE INDEX IF NOT EXISTS idx_track_events_job_frame
+  ON track_events(job_id, frame_start);
+CREATE INDEX IF NOT EXISTS idx_identity_evidence_job_segment
+  ON identity_evidence(job_id, segment_id);
+CREATE INDEX IF NOT EXISTS idx_identity_event_evidence_job_event
+  ON identity_event_evidence(job_id, event_id);
+CREATE INDEX IF NOT EXISTS idx_review_clusters_job_status_rank
+  ON review_clusters(job_id, status, rank);
+CREATE INDEX IF NOT EXISTS idx_job_logs_job_sequence
+  ON job_logs(job_id, sequence);
+CREATE INDEX IF NOT EXISTS idx_matches_event_schedule
+  ON matches(event_key, comp_level, set_number, match_number);
+CREATE INDEX IF NOT EXISTS idx_event_teams_team_event
+  ON event_teams(team_key, event_key);
+CREATE INDEX IF NOT EXISTS idx_match_alliances_team_match
+  ON match_alliances(team_key, match_key);
 """
 
 
@@ -341,11 +466,67 @@ def _migrate(conn) -> None:
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(tracks)").fetchall()}
     if "ignored" not in cols:
         conn.execute("ALTER TABLE tracks ADD COLUMN ignored INTEGER NOT NULL DEFAULT 0")
+    event_cols = {row["name"] for row in conn.execute("PRAGMA table_info(events)").fetchall()}
+    if "followed" not in event_cols:
+        conn.execute("ALTER TABLE events ADD COLUMN followed INTEGER NOT NULL DEFAULT 0")
+    cal_cols = {row["name"] for row in conn.execute("PRAGMA table_info(calibrations)").fetchall()}
+    if "section_of_interest_json" not in cal_cols:
+        conn.execute("ALTER TABLE calibrations ADD COLUMN section_of_interest_json TEXT")
+
+    # Manual identity evidence is an authoritative answer, not an accumulating
+    # vote. Older builds appended a new weight-50 row for every correction,
+    # leaving equally strong, contradictory pins. Keep the latest answer per
+    # segment before enforcing the invariant for future writes.
+    conn.execute(
+        """
+        DELETE FROM identity_evidence
+        WHERE evidence_id IN (
+          SELECT evidence_id FROM (
+            SELECT evidence_id,
+                   ROW_NUMBER() OVER (
+                     PARTITION BY job_id, segment_id
+                     ORDER BY created_at DESC, rowid DESC
+                   ) AS answer_rank
+            FROM identity_evidence
+            WHERE source = 'manual'
+          )
+          WHERE answer_rank > 1
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_identity_evidence_manual_segment
+        ON identity_evidence(job_id, segment_id)
+        WHERE source = 'manual'
+        """
+    )
+
+
+def _pre_migrate(conn) -> None:
+    """Schema fixups that must run before CREATE TABLE IF NOT EXISTS."""
+    # track_events was previously a per-track diagnostic log written by a
+    # since-deleted tracker; Phase 1 repurposes the name for identity-risk
+    # events with a new PK/columns. Nothing reads the old rows, but they are
+    # user data — preserve them as track_events_legacy (safe to drop manually)
+    # and let SCHEMA recreate the new shape. If a legacy copy already exists,
+    # drop the old table instead of stacking copies.
+    te_cols = {row["name"] for row in conn.execute("PRAGMA table_info(track_events)").fetchall()}
+    if te_cols and "event_id" not in te_cols:
+        legacy = conn.execute("PRAGMA table_info(track_events_legacy)").fetchall()
+        if legacy:
+            conn.execute("DROP TABLE track_events")
+        else:
+            conn.execute("ALTER TABLE track_events RENAME TO track_events_legacy")
 
 
 def init_db() -> None:
     now = utcnow()
     with tx() as conn:
+        # Journal mode is persistent database metadata; set it once at startup
+        # instead of renegotiating it on every short request connection.
+        conn.execute("PRAGMA journal_mode=WAL")
+        _pre_migrate(conn)
         conn.executescript(SCHEMA)
         _migrate(conn)
         conn.execute(

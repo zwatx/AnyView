@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from uuid import uuid4
+from datetime import date
 
 import httpx
 
 from .config import settings
-from .db import dumps, loads, one, rows, tx, utcnow
+from .db import dumps, loads, one, tx, utcnow
 
 
 def get_tba_settings() -> dict[str, object]:
@@ -40,6 +40,49 @@ def _tba_get(path: str, auth_key: str) -> httpx.Response:
         headers={"X-TBA-Auth-Key": auth_key},
         timeout=15.0,
     )
+
+
+def _event_status(start_date: str | None, end_date: str | None, today: date | None = None) -> str:
+    current = today or date.today()
+    try:
+        starts = date.fromisoformat(start_date) if start_date else None
+        ends = date.fromisoformat(end_date) if end_date else starts
+    except ValueError:
+        return "unknown"
+    if starts and current < starts:
+        return "upcoming"
+    if ends and current > ends:
+        return "complete"
+    if starts and ends and starts <= current <= ends:
+        return "live"
+    return "unknown"
+
+
+def match_auto_summary(match: dict[str, object]) -> dict[str, object]:
+    """Extract the 2026 autonomous result without substituting final score."""
+    breakdown = match.get("score_breakdown")
+    if not isinstance(breakdown, dict):
+        return {"auto_red_score": None, "auto_blue_score": None, "auto_winner": None, "auto_tied": False}
+
+    def score(alliance: str) -> int | float | None:
+        details = breakdown.get(alliance)
+        if not isinstance(details, dict):
+            return None
+        value = details.get("totalAutoPoints")
+        return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    red = score("red")
+    blue = score("blue")
+    if red is None or blue is None:
+        winner = None
+        tied = False
+    elif red == blue:
+        winner = None
+        tied = True
+    else:
+        winner = "red" if red > blue else "blue"
+        tied = False
+    return {"auto_red_score": red, "auto_blue_score": blue, "auto_winner": winner, "auto_tied": tied}
 
 
 def test_tba_connection(auth_key: str | None = None) -> dict[str, object]:
@@ -81,17 +124,20 @@ def sync_tba_events(year: int = 2026) -> dict[str, object]:
             for ev in events_data:
                 conn.execute(
                     """
-                    INSERT INTO events (event_key, name, city, venue, start_date, end_date, status, official, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO events
+                      (event_key, name, city, venue, start_date, end_date, status,
+                       official, raw_tba_json, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(event_key) DO UPDATE SET
                       name=excluded.name, city=excluded.city, venue=excluded.venue,
                       start_date=excluded.start_date, end_date=excluded.end_date,
-                      status=excluded.status, updated_at=excluded.updated_at
+                      status=excluded.status, raw_tba_json=excluded.raw_tba_json,
+                      updated_at=excluded.updated_at
                     """,
                     (
                         ev["key"], ev.get("name", ""), ev.get("city"), ev.get("venue"),
                         ev.get("start_date"), ev.get("end_date"),
-                        "unknown", 1, now,
+                        _event_status(ev.get("start_date"), ev.get("end_date")), 1, dumps(ev), now,
                     ),
                 )
         result = {"ok": True, "events": len(events_data), "year": year, "synced_at": now}
@@ -107,13 +153,24 @@ def sync_tba_event_detail(event_key: str) -> dict[str, object]:
     if not auth_key:
         return {"ok": False, "message": "No TBA auth key configured"}
     now = utcnow()
+    # The full matches payload carries both score_breakdown and videos. The
+    # score breakdown is required even when video URL syncing is disabled.
+    pull_videos = bool((tba.get("options") or {}).get("pull_youtube_urls", True))
     try:
         teams_resp = _tba_get(f"/event/{event_key}/teams/simple", auth_key)
-        matches_resp = _tba_get(f"/event/{event_key}/matches/simple", auth_key)
-        teams_data = teams_resp.json() if teams_resp.status_code == 200 else []
-        matches_data = matches_resp.json() if matches_resp.status_code == 200 else []
+        matches_resp = _tba_get(f"/event/{event_key}/matches", auth_key)
+        if teams_resp.status_code != 200 or matches_resp.status_code != 200:
+            failed = []
+            if teams_resp.status_code != 200:
+                failed.append(f"teams ({teams_resp.status_code})")
+            if matches_resp.status_code != 200:
+                failed.append(f"matches ({matches_resp.status_code})")
+            return {"ok": False, "message": f"TBA request failed: {', '.join(failed)}"}
+        teams_data = teams_resp.json()
+        matches_data = matches_resp.json()
 
         with tx() as conn:
+            conn.execute("DELETE FROM event_teams WHERE event_key = ?", (event_key,))
             for team in teams_data:
                 team_key = team.get("key", "")
                 conn.execute(
@@ -142,11 +199,16 @@ def sync_tba_event_detail(event_key: str) -> dict[str, object]:
                     """
                     INSERT INTO matches
                       (match_key, event_key, comp_level, set_number, match_number,
-                       scheduled_time, actual_time, red_score, blue_score, status, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       scheduled_time, actual_time, red_score, blue_score, status,
+                       raw_tba_json, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(match_key) DO UPDATE SET
+                      event_key=excluded.event_key, comp_level=excluded.comp_level,
+                      set_number=excluded.set_number, match_number=excluded.match_number,
+                      scheduled_time=excluded.scheduled_time,
                       red_score=excluded.red_score, blue_score=excluded.blue_score,
-                      actual_time=excluded.actual_time, status=excluded.status, updated_at=excluded.updated_at
+                      actual_time=excluded.actual_time, status=excluded.status,
+                      raw_tba_json=excluded.raw_tba_json, updated_at=excluded.updated_at
                     """,
                     (
                         match_key, event_key,
@@ -157,9 +219,11 @@ def sync_tba_event_detail(event_key: str) -> dict[str, object]:
                         str(actual_time) if actual_time else None,
                         red_score, blue_score,
                         "played" if played else "scheduled",
+                        dumps(match),
                         now,
                     ),
                 )
+                conn.execute("DELETE FROM match_alliances WHERE match_key = ?", (match_key,))
                 for alliance in ("red", "blue"):
                     team_keys = alliances.get(alliance, {}).get("team_keys") or []
                     for station, tk in enumerate(team_keys, start=1):
@@ -169,6 +233,20 @@ def sync_tba_event_detail(event_key: str) -> dict[str, object]:
                             VALUES (?, ?, ?, ?)
                             """,
                             (match_key, alliance, station, tk),
+                        )
+                for vid in (match.get("videos") or []) if pull_videos else []:
+                    if vid.get("type") == "youtube" and vid.get("key"):
+                        conn.execute(
+                            """
+                            INSERT INTO match_videos (id, match_key, source_type, url, tba_video_key, updated_at)
+                            VALUES (?, ?, 'youtube', ?, ?, ?)
+                            ON CONFLICT(id) DO UPDATE SET url=excluded.url, updated_at=excluded.updated_at
+                            """,
+                            (
+                                f"{match_key}_yt_{vid['key']}", match_key,
+                                f"https://www.youtube.com/watch?v={vid['key']}",
+                                vid["key"], now,
+                            ),
                         )
 
         result = {
