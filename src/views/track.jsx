@@ -42,7 +42,6 @@ export function TrackView() {
   const [sourceUrl, setSourceUrl] = React.useState("");
   const [dragOver, setDragOver] = React.useState(false);
   const [queueState, setQueueState] = React.useState({ busy: false, error: "" });
-  const fileInputRef = React.useRef(null);
 
   const ev = data.getEvent(eventId);
   const eventMatches = data.matchesOf(eventId);
@@ -223,9 +222,8 @@ export function TrackView() {
                 )
               )}
               {source === "upload" && (
-                <div
+                <label
                   className={`dropzone ${dragOver ? "over" : ""}`}
-                  onClick={() => fileInputRef.current?.click()}
                   onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
                   onDragLeave={() => setDragOver(false)}
                   onDrop={(e) => {
@@ -235,19 +233,19 @@ export function TrackView() {
                   }}
                 >
                   <input
-                    ref={fileInputRef}
                     type="file"
+                    className="sr-only"
                     accept="video/mp4,video/quicktime,video/x-msvideo,video/x-matroska,.mp4,.mov,.avi,.mkv"
                     onChange={(e) => pickFile(e.target.files?.[0])}
-                    hidden
+                    aria-describedby="upload-video-help"
                   />
                   <Icon name="upload" size={18} />
-                  <div style={{ marginTop: 8 }}>
+                  <span style={{ display: "block", marginTop: 8 }}>
                     <strong>{selectedFile ? selectedFile.name : "Drop a video here"}</strong>
                     {!selectedFile && <> or <span className="browse">browse</span></>}
-                  </div>
-                  <div style={{ fontSize: 11.5, marginTop: 4 }}>mp4 · mov · avi · mkv — up to 2 GB, stored locally in <code>data/uploads</code></div>
-                </div>
+                  </span>
+                  <span id="upload-video-help" style={{ display: "block", fontSize: 11.5, marginTop: 4 }}>mp4 · mov · avi · mkv — up to 2 GB, stored locally in <code>data/uploads</code></span>
+                </label>
               )}
               {source === "youtube" && (
                 <label className="field">
