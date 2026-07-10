@@ -332,7 +332,7 @@ def _orphan_storage_paths(conn) -> set[Path]:
     return orphans
 
 
-@app.post("/api/storage/orphans/clean")
+@app.post("/api/storage/cleanup/orphans")
 def clean_orphan_storage(payload: StorageCleanIn) -> dict[str, object]:
     if payload.confirm != "clean-orphans":
         raise HTTPException(status_code=400, detail="storage clean confirmation did not match")
