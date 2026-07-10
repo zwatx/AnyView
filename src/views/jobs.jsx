@@ -111,16 +111,19 @@ export function JobDetailView({ id }) {
   const [actionBusy, setActionBusy] = React.useState(null);
   const [logResult, setLogResult] = React.useState({ jobId: null, state: "loading", logs: [] });
   const [previewFailureFor, setPreviewFailureFor] = React.useState(null);
-  const [trackResult, setTrackResult] = React.useState({ jobId: null, tracks: [] });
+  const [trackResult, setTrackResult] = React.useState({ jobId: null, state: "loading", tracks: [], error: null });
+  const [trackAttempt, setTrackAttempt] = React.useState(0);
 
   const jobId = j?.id;
   const jobActive = j ? isActiveJob(j) : false;
   const jobStatus = j?.status;
   const runLog = logResult.jobId === jobId ? logResult.logs : [];
   const logState = logResult.jobId === jobId ? logResult.state : "loading";
-  const previewError = previewFailureFor === jobId;
+  const previewKey = `${jobId}:${jobStatus}:${j?.filename || ""}`;
+  const previewError = previewFailureFor === previewKey;
   const tracks = trackResult.jobId === jobId ? trackResult.tracks : [];
-  const tracksLoading = Boolean(jobId && jobStatus === "complete" && trackResult.jobId !== jobId);
+  const trackState = trackResult.jobId === jobId ? trackResult.state : "loading";
+  const tracksLoading = Boolean(jobId && jobStatus === "complete" && trackState === "loading");
 
   React.useEffect(() => {
     if (!jobId) return undefined;
@@ -147,10 +150,17 @@ export function JobDetailView({ id }) {
     if (!jobId || jobStatus !== "complete") return undefined;
     let cancelled = false;
     apiGet(`/api/jobs/${encodeURIComponent(jobId)}/tracks`)
-      .then((d) => { if (!cancelled) setTrackResult({ jobId, tracks: d.tracks || [] }); })
-      .catch(() => { if (!cancelled) setTrackResult({ jobId, tracks: [] }); });
+      .then((d) => { if (!cancelled) setTrackResult({ jobId, state: "ready", tracks: d.tracks || [], error: null }); })
+      .catch((error) => {
+        if (!cancelled) setTrackResult({
+          jobId,
+          state: "error",
+          tracks: [],
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
     return () => { cancelled = true; };
-  }, [jobId, jobStatus]);
+  }, [jobId, jobStatus, trackAttempt]);
 
   if (!j) {
     if (data.loading) return null;
@@ -282,7 +292,7 @@ export function JobDetailView({ id }) {
                       controls
                       preload="metadata"
                       muted
-                      onError={() => setPreviewFailureFor(jobId)}
+                      onError={() => setPreviewFailureFor(previewKey)}
                     />
                   ) : (
                     <Empty
@@ -348,6 +358,14 @@ export function JobDetailView({ id }) {
               <Section title="Tracks" meta={`${tracks.filter((t) => !t.ignored).length}/${tracks.length} used`}>
                 {tracksLoading ? (
                   <div className="sec-empty">Loading tracks…</div>
+                ) : trackState === "error" ? (
+                  <div className="sec-empty">
+                    Tracks couldn't be loaded. {trackResult.error}{" "}
+                    <button className="btn sm" onClick={() => {
+                      setTrackResult({ jobId, state: "loading", tracks: [], error: null });
+                      setTrackAttempt((value) => value + 1);
+                    }}>Retry</button>
+                  </div>
                 ) : tracks.length === 0 ? (
                   <div className="sec-empty">No tracks found for this job.</div>
                 ) : (
