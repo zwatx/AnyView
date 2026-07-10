@@ -93,8 +93,9 @@ export function TeamDetailView({ num }) {
   const t = data.getTeam(num);
   const teamMatches = data.matchesForTeam(num);
   const trackedMatches = teamMatches.filter((m) => m.tracked);
-  const hasTracks = trackedMatches.length > 0;
-  const { robots } = useRobotTracks(hasTracks ? { teamKey: String(num) } : null);
+  const projectedMatches = teamMatches.filter((m) => m.has_projection);
+  const hasProjection = projectedMatches.length > 0;
+  const { robots } = useRobotTracks(hasProjection ? { teamKey: String(num) } : null);
   const [phase, setPhase] = React.useState("all");
 
   if (!t) {
@@ -134,7 +135,7 @@ export function TeamDetailView({ num }) {
         <div className="stat"><div className="l">Record</div><div className="v">{wins}–{teamMatches.filter((m) => m.played).length - wins - ties}–{ties}</div><div className="d">W–L–T</div></div>
         <div className="stat">
           <div className="l">Tracked</div><div className="v">{trackedMatches.length}</div>
-          <div className="d">{hasTracks ? "robot paths available" : "no robot data yet"}</div>
+          <div className="d">{hasProjection ? "field paths available" : trackedMatches.length ? "tracks need calibration" : "no robot data yet"}</div>
         </div>
       </div>
 
@@ -182,8 +183,8 @@ export function TeamDetailView({ num }) {
           <div className="col">
             <Section
               title="Field heatmap"
-              meta={hasTracks ? `${trackedMatches.length} tracked matches` : null}
-              tail={hasTracks && (
+              meta={hasProjection ? `${projectedMatches.length} projected matches` : null}
+              tail={hasProjection && (
                 <Segmented value={phase} onChange={setPhase} items={[
                   { id: "all", label: "All" },
                   { id: "auto", label: "Auto" },
@@ -193,7 +194,7 @@ export function TeamDetailView({ num }) {
               )}
             >
               <div style={{ padding: "10px 0" }}>
-                {hasTracks ? (
+                {hasProjection ? (
                   <FieldSchematic showLabels={false}>
                     <HeatmapLayer points={heatPoints} intensity={1.1} />
                   </FieldSchematic>
@@ -208,7 +209,7 @@ export function TeamDetailView({ num }) {
             </Section>
 
             <Section title="Movement" meta="from tracked positions">
-              {hasTracks && robots.length > 0 ? (
+              {hasProjection && robots.length > 0 ? (
                 <MovementProfile robots={robots} team={num} />
               ) : (
                 <div className="sec-empty">No movement data yet.</div>

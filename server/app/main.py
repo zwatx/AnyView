@@ -1717,7 +1717,17 @@ def _build_offline_snapshot() -> dict[str, object]:
         "matches": _snapshot_matches(),
         "match_alliances": rows("SELECT * FROM match_alliances ORDER BY match_key, alliance, station"),
         "calibrations": rows("SELECT * FROM calibrations ORDER BY created_at DESC"),
-        "jobs": rows("SELECT * FROM inference_jobs ORDER BY started_at DESC LIMIT 200"),
+        "jobs": rows(
+            """
+            SELECT j.*,
+                   EXISTS(SELECT 1 FROM tracks t WHERE t.job_id = j.job_id) AS has_tracks,
+                   EXISTS(
+                     SELECT 1 FROM tracks t JOIN track_points p ON p.track_id = t.track_id
+                     WHERE t.job_id = j.job_id AND p.field_x IS NOT NULL AND p.field_y IS NOT NULL
+                   ) AS has_projection
+            FROM inference_jobs j ORDER BY j.started_at DESC LIMIT 200
+            """
+        ),
     }
 
 

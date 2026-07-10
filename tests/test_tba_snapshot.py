@@ -4,7 +4,7 @@ import httpx
 from fastapi.testclient import TestClient
 
 from server.app.db import dumps, one, rows, tx, utcnow
-from server.app.main import app
+from server.app.main import _build_offline_snapshot, app
 from server.app import tba
 
 
@@ -179,3 +179,30 @@ def test_snapshot_projects_raw_json_and_supports_conditional_get(temp_db):
     assert changed.status_code == 200
     assert changed.headers["etag"] != etag
     assert changed.json()["matches"][0]["auto_winner"] == "blue"
+
+
+def test_snapshot_reports_job_capabilities_independently(temp_db):
+    now = utcnow()
+    with tx() as conn:
+        for job_id, detections in (("job_detect", 3), ("job_track", 0), ("job_project", 0)):
+            conn.execute(
+                "INSERT INTO inference_jobs (job_id, status, params_json, updated_at)"
+                " VALUES (?, 'complete', ?, ?)",
+                (job_id, dumps({"total_detections": detections}), now),
+            )
+        for job_id in ("job_track", "job_project"):
+            conn.execute(
+                "INSERT INTO tracks (track_id, job_id, updated_at) VALUES (?, ?, ?)",
+                (f"{job_id}_1", job_id, now),
+            )
+        conn.execute(
+            "INSERT INTO track_points"
+            " (track_id, frame_index, video_ts, bbox_json, field_x, field_y, confidence)"
+            " VALUES ('job_track_1', 0, 0, '[0,0,1,1]', NULL, NULL, 0.9),"
+            "        ('job_project_1', 0, 0, '[0,0,1,1]', 0.2, 0.3, 0.9)"
+        )
+
+    jobs = {job["job_id"]: job for job in _build_offline_snapshot()["jobs"]}
+    assert (jobs["job_detect"]["has_tracks"], jobs["job_detect"]["has_projection"]) == (0, 0)
+    assert (jobs["job_track"]["has_tracks"], jobs["job_track"]["has_projection"]) == (1, 0)
+    assert (jobs["job_project"]["has_tracks"], jobs["job_project"]["has_projection"]) == (1, 1)

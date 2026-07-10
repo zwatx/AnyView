@@ -220,12 +220,23 @@ function mapSnapshot(snapshot) {
       started: job.started_at || job.created_at || null,
       error: job.error,
       params,
+      has_detections: Number(params.total_detections || 0) > 0,
+      has_tracks: !!job.has_tracks,
+      has_projection: !!job.has_projection,
     };
   });
 
-  // A match is "tracked" once a completed job is paired to it.
+  const completePairedJobs = mappedJobs.filter(
+    (job) => job.status === "complete" && job.match !== "unpaired",
+  );
   const trackedMatchKeys = new Set(
-    mappedJobs.filter((j) => j.status === "complete" && j.match !== "unpaired").map((j) => j.match),
+    completePairedJobs.filter((job) => job.has_tracks).map((job) => job.match),
+  );
+  const detectionMatchKeys = new Set(
+    completePairedJobs.filter((job) => job.has_detections).map((job) => job.match),
+  );
+  const projectionMatchKeys = new Set(
+    completePairedJobs.filter((job) => job.has_projection).map((job) => job.match),
   );
 
   const teamKeysByEvent = {};
@@ -298,6 +309,8 @@ function mapSnapshot(snapshot) {
       autoBlueScore: match.auto_blue_score,
       played: match.status === "played",
       tracked: trackedMatchKeys.has(match.match_key),
+      has_detections: detectionMatchKeys.has(match.match_key),
+      has_projection: projectionMatchKeys.has(match.match_key),
       has_video: !!match.has_video,
     }));
 

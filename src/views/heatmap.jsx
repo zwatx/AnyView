@@ -41,7 +41,7 @@ export function phasePoints(robots, phase, getMatch, matchKeys = null) {
 // ─── Explorer ────────────────────────────────────────────────
 
 function defaultTeam(data, exclude) {
-  const tracked = data.matches.find((m) => m.tracked);
+  const tracked = data.matches.find((m) => m.has_projection);
   const fromTracked = tracked && [...tracked.red, ...tracked.blue].find((n) => n !== exclude);
   return fromTracked || data.teams.find((t) => t.num !== exclude)?.num || 0;
 }
@@ -52,7 +52,7 @@ export function HeatmapExplorerView() {
   const [resolution, setResolution] = React.useState(50);
   const [intensity, setIntensity] = React.useState(1);
 
-  const anyTracked = data.matches.some((m) => m.tracked);
+  const anyTracked = data.matches.some((m) => m.has_projection);
   const team = Number(query.team) || defaultTeam(data);
   const team2 = Number(query.team2) || 0;
   const compare = !!team2;
@@ -63,7 +63,7 @@ export function HeatmapExplorerView() {
   const teamB = useRobotTracks(compare ? { teamKey: String(team2) } : null);
 
   const trackedMatchesFor = (num) =>
-    data.matches.filter((m) => m.tracked && (m.red.includes(num) || m.blue.includes(num)));
+    data.matches.filter((m) => m.has_projection && (m.red.includes(num) || m.blue.includes(num)));
   const includedMatches = trackedMatchesFor(team);
 
   if (!anyTracked) {
