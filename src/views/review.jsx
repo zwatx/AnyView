@@ -190,6 +190,34 @@ function usePlaybackTime(clock) {
   return React.useSyncExternalStore(clock.subscribe, clock.getSnapshot);
 }
 
+const FieldReplayPanel = React.memo(function FieldReplayPanel({
+  clock, robots, showLabels, showTrails, trailLen,
+}) {
+  const time = usePlaybackTime(clock);
+  return (
+    <div className="panel-scroll">
+      <FieldSchematic showLabels={showLabels}>
+        {robots.map((robot) => {
+          const current = pathPointAt(robot.path, time);
+          if (!current) return null;
+          const trail = showTrails
+            ? pathWindow(robot.path, time - trailLen, time)
+            : [];
+          return (
+            <RobotPip
+              key={robot.id}
+              x={current.x} y={current.y}
+              team={robot.label} alliance={robot.alliance}
+              size={140} showLabel={showLabels} trail={trail}
+              faded={Math.abs(current.t - time) > 1.5}
+            />
+          );
+        })}
+      </FieldSchematic>
+    </div>
+  );
+});
+
 function ReviewWorkspace({ match, job, defaultPanels }) {
   const { query, setQuery } = useRoute();
   const tracksRequest = useRobotTracks(job.status === "complete" ? { jobId: job.id } : null);
@@ -345,7 +373,10 @@ function ReviewWorkspace({ match, job, defaultPanels }) {
   const [showLabels, setShowLabels] = React.useState(true);
   const [hidden, setHidden] = React.useState(() => new Set());
 
-  const visibleRobots = robots.filter((r) => !hidden.has(r.id));
+  const visibleRobots = React.useMemo(
+    () => robots.filter((robot) => !hidden.has(robot.id)),
+    [robots, hidden],
+  );
   const inFrame = visibleRobots
     .map((r) => ({ r, p: pathPointAt(r.path, t) }))
     .filter(({ p }) => p && Math.abs(p.t - t) <= 1.0);
@@ -415,26 +446,13 @@ function ReviewWorkspace({ match, job, defaultPanels }) {
     if (id === "field") {
       if (!hasField) return <Empty title="Loading robot tracks…" />;
       return (
-        <div className="panel-scroll">
-          <FieldSchematic showLabels={showLabels}>
-            {visibleRobots.map((r) => {
-              const cur = pathPointAt(r.path, t);
-              if (!cur) return null;
-              const trail = showTrails
-                ? pathWindow(r.path, t - trailLen, t)
-                : [];
-              return (
-                <RobotPip
-                  key={r.id}
-                  x={cur.x} y={cur.y}
-                  team={r.label} alliance={r.alliance}
-                  size={140} showLabel={showLabels} trail={trail}
-                  faded={Math.abs(cur.t - t) > 1.5}
-                />
-              );
-            })}
-          </FieldSchematic>
-        </div>
+        <FieldReplayPanel
+          clock={clock}
+          robots={visibleRobots}
+          showLabels={showLabels}
+          showTrails={showTrails}
+          trailLen={trailLen}
+        />
       );
     }
     if (id === "heatmap") {
