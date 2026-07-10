@@ -108,7 +108,18 @@ function BotsTable({ bots, refresh }) {
           <React.Fragment key={b.id}>
             <tr className="rowlink" onClick={() => setOpenLogs(openLogs === b.id ? null : b.id)}>
               <td>
-                <span className="primary">{b.name}</span>
+                <button
+                  type="button"
+                  className="link-button primary"
+                  aria-expanded={openLogs === b.id}
+                  aria-controls={`watch-bot-logs-${b.id}`}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    setOpenLogs(openLogs === b.id ? null : b.id);
+                  }}
+                >
+                  {b.name}
+                </button>
                 <div className="sub mono">{b.id}</div>
               </td>
               <td>
@@ -141,7 +152,7 @@ function BotsTable({ bots, refresh }) {
                       <Icon name="play" size={10} /> Watch
                     </button>
                   )}
-                  <button className="btn sm ghost danger" disabled={busyBot === b.id} onClick={() => botAction(b, "delete")}>
+                  <button className="btn sm ghost danger" aria-label={`Delete watch bot ${b.name}`} disabled={busyBot === b.id} onClick={() => botAction(b, "delete")}>
                     <Icon name="trash" size={10} />
                   </button>
                 </div>
@@ -149,7 +160,7 @@ function BotsTable({ bots, refresh }) {
             </tr>
             {openLogs === b.id && (
               <tr>
-                <td colSpan={8} style={{ padding: 0, background: "var(--bg-2)", height: "auto" }}>
+                <td id={`watch-bot-logs-${b.id}`} colSpan={8} style={{ padding: 0, background: "var(--bg-2)", height: "auto" }}>
                   <BotLogs botId={b.id} />
                 </td>
               </tr>

@@ -119,6 +119,8 @@ a { color: inherit; text-decoration: none; }
 .link { color: var(--text); text-decoration: none; }
 .link:hover { text-decoration: underline; text-underline-offset: 2px; }
 .link.accent { color: var(--accent); }
+.link-button { appearance: none; border: 0; padding: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
+.link-button:hover { text-decoration: underline; text-underline-offset: 2px; }
 :where(a, button, input, textarea, select, [tabindex]):focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
