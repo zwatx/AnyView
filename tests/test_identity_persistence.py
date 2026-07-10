@@ -270,3 +270,43 @@ def test_pre_migrate_preserves_old_track_events_as_legacy(tmp_path, monkeypatch)
     # re-running the migration must not stack copies or fail
     init_db()
     assert one("SELECT COUNT(*) AS c FROM track_events_legacy")["c"] == 1
+
+
+def test_expired_legacy_events_are_exported_dropped_and_vacuumed(tmp_path, monkeypatch):
+    import gzip
+    import json
+    import sqlite3
+
+    from server.app.db import init_db
+
+    db_file = tmp_path / "app.sqlite3"
+    monkeypatch.setattr(settings, "db_path", db_file)
+    conn = sqlite3.connect(str(db_file))
+    conn.execute(
+        "CREATE TABLE track_events"
+        " (id INTEGER PRIMARY KEY, track_id TEXT, kind TEXT, created_at TEXT)"
+    )
+    conn.executemany(
+        "INSERT INTO track_events (track_id, kind, created_at) VALUES (?, ?, ?)",
+        [
+            ("job_1", "lost", "2026-05-01T00:00:00+00:00"),
+            ("job_1", "reacquired", "2026-05-02T00:00:00+00:00"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    init_db()
+
+    assert one(
+        "SELECT 1 AS found FROM sqlite_master WHERE type = 'table'"
+        " AND name = 'track_events_legacy'"
+    ) is None
+    archives = list((tmp_path / "exports").glob("track_events_legacy_v1_*.jsonl.gz"))
+    assert len(archives) == 1
+    with gzip.open(archives[0], "rt", encoding="utf-8") as archive:
+        records = [json.loads(line) for line in archive]
+    assert records[0]["_meta"]["version"] == 1
+    assert records[0]["_meta"]["rows"] == 2
+    assert [record["kind"] for record in records[1:]] == ["lost", "reacquired"]
+    assert one("PRAGMA freelist_count")["freelist_count"] == 0
