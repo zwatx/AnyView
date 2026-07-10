@@ -141,6 +141,7 @@ function Shell({ theme }) {
 
   return (
     <div className="shell">
+      <a className="skip-link" href="#main-content">Skip to main content</a>
       <Sidebar
         open={navOpen}
         navRef={navRef}
@@ -166,9 +167,9 @@ function Shell({ theme }) {
           onOpenCmd={() => { closeNavigation(false); setCmdOpen(true); }}
         />
         <StatusLine />
-        <div className="view">
+        <main className="view" id="main-content" tabIndex={-1}>
           <RouteView />
-        </div>
+        </main>
       </div>
       {cmdOpen && <CommandPalette onClose={closeCommandPalette} />}
       <Toaster
@@ -324,7 +325,7 @@ const CONTEXT_TRACK_ROUTES = new Set(["match", "match-heatmap", "job-video", "tr
 function Topbar({ onOpenCmd, onOpenNav, navOpen, navButtonRef, commandButtonRef }) {
   const route = useRoute();
   return (
-    <div className="topbar">
+    <header className="topbar">
       <button
         ref={navButtonRef}
         type="button"
@@ -348,7 +349,7 @@ function Topbar({ onOpenCmd, onOpenNav, navOpen, navButtonRef, commandButtonRef 
           <Icon name="plus" size={12} /> <span>Track a match</span>
         </Link>
       )}
-    </div>
+    </header>
   );
 }
 
@@ -357,7 +358,7 @@ function Crumbs() {
   const data = useData();
   const crumbs = buildCrumbs(route, data);
   return (
-    <nav className="crumbs">
+    <nav className="crumbs" aria-label="Breadcrumb">
       {crumbs.map((c, i) => {
         const last = i === crumbs.length - 1;
         return (
