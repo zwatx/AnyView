@@ -168,6 +168,26 @@ def test_enabled_detection_fails_truthfully_when_start_is_missing(tmp_path, temp
     assert one("SELECT COUNT(*) AS c FROM track_points")["c"] == 0
 
 
+def test_video_inference_cooperatively_cancels(monkeypatch, tmp_path, temp_db):
+    video_path = tmp_path / "cancel.mp4"
+    write_video(video_path, [frame_with_icon() for _ in range(12)], fps=10.0)
+    monkeypatch.setattr(inference_module, "OnnxModelAdapter", DummyAdapter)
+    checks = 0
+
+    def cancelled():
+        nonlocal checks
+        checks += 1
+        return checks > 3
+
+    with pytest.raises(inference_module.InferenceCancelled):
+        inference_module.run_video_inference(
+            video_path=str(video_path), job_id="job_cancel", cancel_check=cancelled,
+        )
+
+    assert one("SELECT status FROM inference_jobs WHERE job_id = 'job_cancel'")["status"] == "cancelled"
+    assert one("SELECT COUNT(*) AS c FROM tracks")["c"] == 0
+
+
 def test_queued_and_direct_paths_forward_match_bound_settings(monkeypatch):
     calls = []
 

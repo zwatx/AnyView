@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import threading
 import time
+from typing import Callable
 from uuid import uuid4
 
 import cv2
@@ -26,6 +27,10 @@ MATCH_BOUND_RETRY_HINT = (
     "Retry with match-bound detection off only if the video already begins at "
     "the official match start."
 )
+
+
+class InferenceCancelled(RuntimeError):
+    pass
 
 _MODEL_ADAPTERS: dict[tuple[str, tuple[str, ...], int], OnnxModelAdapter] = {}
 _MODEL_ADAPTERS_LOCK = threading.Lock()
@@ -676,6 +681,7 @@ def run_video_inference(
     max_frames: int | None = None,
     detect_match_bounds: bool = False,
     match_duration_seconds: float = DEFAULT_MATCH_DURATION_SECONDS,
+    cancel_check: Callable[[], bool] | None = None,
     **_kwargs,
 ) -> dict[str, object]:
     source = Path(video_path).expanduser()
@@ -736,6 +742,12 @@ def run_video_inference(
             ),
         )
         _append_job_log(conn, job_id, "info", f"Opened source video {source.name}")
+
+    def ensure_active() -> None:
+        if cancel_check is not None and cancel_check():
+            raise InferenceCancelled("Inference cancelled")
+
+    ensure_active()
 
     homography, section = load_calibration(calibration_id)
     cap = cv2.VideoCapture(str(source))
@@ -866,6 +878,7 @@ def run_video_inference(
             progress_end_frame = total_frames - 1
         progress_span = max(1, (progress_end_frame or match_start_frame) - match_start_frame + 1)
         while True:
+            ensure_active()
             ok, frame = cap.read()
             if not ok:
                 break
@@ -919,6 +932,14 @@ def run_video_inference(
                             f"Processed frame {frame_index:,} / {total_frames:,}; {pipeline.total_detections:,} detections so far",
                         )
             processed += 1
+    except InferenceCancelled:
+        with tx() as conn:
+            conn.execute(
+                "UPDATE inference_jobs SET status = 'cancelled', error = NULL, updated_at = ? WHERE job_id = ?",
+                (utcnow(), job_id),
+            )
+            _append_job_log(conn, job_id, "warn", "Inference cancelled")
+        raise
     except Exception as exc:
         with tx() as conn:
             conn.execute(
@@ -938,6 +959,7 @@ def run_video_inference(
         video_height = int(probe_cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         probe_cap.release()
 
+    ensure_active()
     outputs = write_job_outputs(
         job_id,
         frames=all_frames,
