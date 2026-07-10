@@ -40,7 +40,15 @@ class BoxMOTLayer:
         self._blue_ids: list[int] = [6, 5, 4]
         self._boxmot_to_robot: dict[int, int] = {}
         self.tracks: dict[int, Track] = {}
+        self.loss_stats: dict[int, dict[str, int]] = {}
         self._boxmot = self._create_boxmot_tracker(confidence, fps)
+
+    def _stats_for(self, track_id: int) -> dict[str, int]:
+        return self.loss_stats.setdefault(track_id, {
+            "total_lost_frames": 0,
+            "lost_episodes": 0,
+            "reacquired_count": 0,
+        })
 
     def _create_boxmot_tracker(self, confidence: float, fps: float):
         try:
@@ -190,6 +198,8 @@ class BoxMOTLayer:
             previous = self.tracks.get(robot_id)
             if previous:
                 reacquired = previous.reacquired_count + (1 if previous.lost_frames else 0)
+                if previous.lost_frames:
+                    self._stats_for(robot_id)["reacquired_count"] += 1
                 history = [*previous.history, (frame_index, source_det)]
             else:
                 reacquired = 0
@@ -209,7 +219,12 @@ class BoxMOTLayer:
             if robot_id in active_robot_ids:
                 continue
             track = self.tracks[robot_id]
+            previous_lost = track.lost_frames
             track.lost_frames = frame_index - track.last_frame
+            stats = self._stats_for(robot_id)
+            stats["total_lost_frames"] += max(0, track.lost_frames - previous_lost)
+            if previous_lost <= 0 and track.lost_frames > 0:
+                stats["lost_episodes"] += 1
             if track.lost_frames > self.max_lost_frames:
                 del self.tracks[robot_id]
                 self._release_id(robot_id)
