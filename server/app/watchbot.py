@@ -7,6 +7,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 from uuid import uuid4
 
 import cv2
@@ -120,7 +121,11 @@ def resolve_stream_url(url: str) -> str:
     return media_url
 
 
-def download_video(url: str, job_id: str) -> Path:
+def download_video(
+    url: str,
+    job_id: str,
+    cancel_check: Callable[[], bool] | None = None,
+) -> Path:
     """Download a VOD (e.g. a YouTube match video) into data/uploads."""
     cmd = _yt_dlp_cmd()
     if not cmd:
@@ -131,17 +136,40 @@ def download_video(url: str, job_id: str) -> Path:
     # YouTube, where progressive mp4 tops out at 360-720p); fall back to the
     # best progressive stream when a merge tool isn't available.
     ffmpeg = _ffmpeg_location()
-    result = subprocess.run(
+    process = subprocess.Popen(
         cmd + [
             "-f", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
             "--merge-output-format", "mp4",
             *(["--ffmpeg-location", ffmpeg] if ffmpeg else []),
             "--no-playlist", "-o", str(dest), url,
         ],
-        capture_output=True, text=True, timeout=1800,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
     )
-    if result.returncode != 0 or not dest.exists():
-        raise RuntimeError(f"download failed: {result.stderr.strip().splitlines()[-1] if result.stderr.strip() else 'unknown error'}")
+    deadline = time.monotonic() + 1800
+    while True:
+        try:
+            stdout, stderr = process.communicate(timeout=0.25)
+            break
+        except subprocess.TimeoutExpired:
+            if cancel_check and cancel_check():
+                process.terminate()
+                try:
+                    process.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate()
+                for partial in dest.parent.glob(f"{dest.name}*"):
+                    partial.unlink(missing_ok=True)
+                raise InterruptedError("download cancelled")
+            if time.monotonic() >= deadline:
+                process.kill()
+                process.communicate()
+                raise RuntimeError("download timed out")
+    if process.returncode != 0 or not dest.exists():
+        detail = stderr.strip().splitlines()[-1] if stderr.strip() else "unknown error"
+        raise RuntimeError(f"download failed: {detail}")
     return dest
 
 

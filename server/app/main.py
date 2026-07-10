@@ -903,7 +903,11 @@ def _run_url_video_job(job_id: str, payload: JobRequestIn) -> None:
                 (utcnow(), job_id),
             )
             _append_job_log(conn, job_id, "info", f"Downloading {payload.source_url}")
-        dest = download_video(payload.source_url or "", job_id)
+        dest = download_video(
+            payload.source_url or "",
+            job_id,
+            cancel_check=lambda: inference_executor.is_cancel_requested(job_id),
+        )
         if inference_executor.is_cancel_requested(job_id):
             raise InferenceCancelled("Download cancelled")
         with tx() as conn:
@@ -913,7 +917,7 @@ def _run_url_video_job(job_id: str, payload: JobRequestIn) -> None:
             )
             _append_job_log(conn, job_id, "ok", f"Download complete: {dest.name}")
         _run_queued_video_job(job_id, payload.model_copy(update={"upload_path": str(dest)}))
-    except InferenceCancelled:
+    except (InferenceCancelled, InterruptedError):
         _mark_job_cancelled(job_id)
     except Exception as exc:
         with tx() as conn:
@@ -939,7 +943,11 @@ def _run_tba_video_job(job_id: str, payload: JobRequestIn, match_key: str) -> No
                     (utcnow(), job_id),
                 )
                 _append_job_log(conn, job_id, "info", f"Downloading TBA video for {match_key}")
-            download_video(payload.source_url or "", f"match_{match_key}")
+            download_video(
+                payload.source_url or "",
+                f"match_{match_key}",
+                cancel_check=lambda: inference_executor.is_cancel_requested(job_id),
+            )
         if inference_executor.is_cancel_requested(job_id):
             raise InferenceCancelled("Download cancelled")
         with tx() as conn:
@@ -949,7 +957,7 @@ def _run_tba_video_job(job_id: str, payload: JobRequestIn, match_key: str) -> No
             )
             _append_job_log(conn, job_id, "ok", f"Using {cached.name}")
         _run_queued_video_job(job_id, payload.model_copy(update={"upload_path": str(cached)}))
-    except InferenceCancelled:
+    except (InferenceCancelled, InterruptedError):
         _mark_job_cancelled(job_id)
     except Exception as exc:
         with tx() as conn:
