@@ -275,6 +275,20 @@ export function CalibrationEditorView({ id }) {
     }
   };
 
+  const updatePendingCoordinate = (space, axis, rawValue) => {
+    if (rawValue === "") return;
+    const value = Number(rawValue);
+    if (!Number.isFinite(value)) return;
+    const scale = space === "img"
+      ? (axis === "x" ? videoMeta.width : videoMeta.height)
+      : 1;
+    const normalized = Math.min(1, Math.max(0, value / scale));
+    setPending((previous) => ({
+      ...previous,
+      [space]: { ...(previous[space] || { x: 0.5, y: 0.5 }), [axis]: normalized },
+    }));
+  };
+
   const save = async () => {
     if (pairs.length < 4) {
       toast.error("A homography needs at least 4 point pairs");
@@ -514,6 +528,33 @@ export function CalibrationEditorView({ id }) {
             </>
           }
         >
+          {mode === "pick" && (
+            <div className="form-grid" style={{ padding: "10px 0" }}>
+              {[
+                ["img", "x", "Image X (px)", videoMeta.width],
+                ["img", "y", "Image Y (px)", videoMeta.height],
+                ["field", "x", "Field X (0–1)", 1],
+                ["field", "y", "Field Y (0–1)", 1],
+              ].map(([space, axis, label, scale]) => (
+                <label className="field" key={`${space}-${axis}`}>
+                  <span className="l">{label}</span>
+                  <input
+                    className="input mono"
+                    type="number"
+                    min={0}
+                    max={scale}
+                    step={space === "img" ? 1 : 0.01}
+                    value={pending[space] ? Math.round(pending[space][axis] * scale * 100) / 100 : ""}
+                    placeholder="—"
+                    onChange={(event) => updatePendingCoordinate(space, axis, event.target.value)}
+                  />
+                </label>
+              ))}
+              <div className="help" style={{ gridColumn: "1 / -1" }}>
+                Keyboard alternative: enter image and normalized field coordinates, then choose Add pair.
+              </div>
+            </div>
+          )}
           <table className="tbl">
             <thead><tr>
               <th style={{ width: 34 }}>#</th>
