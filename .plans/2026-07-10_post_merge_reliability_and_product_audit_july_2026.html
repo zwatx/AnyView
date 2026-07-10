@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- TheLab metadata (read by the `lab` CLI on publish; do not remove).
+     thelab:plan is the STABLE plan id — re-publishing this file updates the same
+     plan (bumping its version) even if the title changes. -->
+<meta name="thelab:project" content="frc-strategy-scout">
+<meta name="thelab:title" content="FRC Strategy Scout — Post-Merge Reliability &amp; Product Audit">
+<meta name="thelab:plan" content="frc-strategy-scout-post-merge-reliability-and-product-audit">
+<meta name="thelab:kind" content="review">
+<meta name="thelab:status" content="active">
+<meta name="thelab:tags" content="audit,merge,backend,frontend,ux,reliability,features">
+<!-- Optional: issue numbers this plan closes on ship, e.g. content="3,7". They
+     auto-close when the plan is marked done (`lab done … --commit`). -->
+<meta name="thelab:addresses" content="">
+<meta name="thelab:version" content="1">
+<meta name="thelab:hosted-url" content="https://thelab.wilsonzach.com/project/frc-strategy-scout/review/frc-strategy-scout-post-merge-reliability-and-product-audit">
+<meta name="thelab:reviewof-commit" content="46d1ddf">
+<meta name="thelab:reviewof-branch" content="main">
+<meta name="thelab:reviewof-repo" content="https://github.com/Zw96042/AnyView">
+<script type="application/json" id="thelab-findings">
+[
+  {"key":"pm-runtime-tracker-quality-dead","title":"Wire tracking-quality safeguards into runtime inference","type":"bug","severity":"high","priority":"high","body":"The merge-preserved overlap suppression, field-conflict suppression, and transient-jump repair algorithms live in server/app/tracking_quality.py and pass tests, but the active DetectionPipeline in server/app/inference.py does not call them. Runtime output therefore lacks protections the diagnostics tests imply are shipped. Integrate the pure helpers at the frame/output boundary with focused regression tests."},
+  {"key":"pm-hybrid-tracker-dead","title":"Make the hybrid tracker selectable or remove it","type":"bug","severity":"high","priority":"high","body":"HybridRobotTracker is implemented and extensively tested in server/app/hybrid_tracking.py, but active batch/watch-bot inference instantiates ByteTrackLayer only. Either port it behind a validated tracker option or remove the misleading dead implementation and tests."},
+  {"key":"pm-rfdetr-dead-path","title":"Restore or remove the unreachable RF-DETR inference path","type":"bug","severity":"high","priority":"high","body":"Settings defines RF-DETR checkpoint paths and model_adapter.py contains RFDetrModelAdapter, but active inference and the modular job UI always use onnx-local. requirements.txt also omits RF-DETR dependencies. Decide whether RF-DETR is supported, then wire it end-to-end with capability reporting or remove the orphaned path."},
+  {"key":"pm-boxmot-dead-path","title":"Restore or remove the unreachable BoxMOT tracker path","type":"bug","severity":"medium","priority":"medium","body":"server/app/boxmot_tracking.py implements multiple trackers but no active runtime imports or selects BoxMOT and requirements.txt omits boxmot. Expose only genuinely supported trackers with runtime capability checks, or delete the dead adapter."},
+  {"key":"pm-direct-inference-blocking","title":"Make direct video inference asynchronous","type":"bug","severity":"high","priority":"high","body":"POST /api/inference/video submits work to inference_executor and immediately calls future.result(), holding the HTTP request for the full video run. Return a job id and 202 response, then use the existing job/log polling contract."},
+  {"key":"pm-ci-required-checks","title":"Add required CI for backend and frontend verification","type":"chore","severity":"high","priority":"high","body":"There is no repository CI workflow. The merge reached main while pytest collection and vite build were broken. Add a GitHub Actions workflow running Ruff, compileall, pytest, ESLint, Vite build, npm audit, and pip check; protect main with those checks."},
+  {"key":"pm-frontend-tests","title":"Add frontend component and state tests","type":"chore","severity":"high","priority":"high","body":"The React frontend has no project-owned JS/JSX tests. Add focused tests for routing, snapshot loading/error recovery, job creation validation, destructive confirmation flows, and identity-review mutations."},
+  {"key":"pm-e2e-smoke","title":"Add an end-to-end smoke test for the core scouting flow","type":"chore","severity":"medium","priority":"high","body":"No test exercises frontend + API together. Add a deterministic smoke flow covering app load, event sync fixture, job creation, progress/log display, completed tracking view, and identity review."},
+  {"key":"pm-api-cancellation","title":"Add abort and timeout support to frontend API helpers","type":"bug","severity":"medium","priority":"medium","body":"src/api.js accepts only method/body/form and cannot pass AbortSignal, headers, or a timeout. Route changes can leave stale requests updating newer UI. Accept request options and cancel view-owned requests during cleanup."},
+  {"key":"pm-snapshot-polling","title":"Reduce full snapshot polling pressure","type":"chore","severity":"medium","priority":"medium","body":"DataProvider polls /api/offline/snapshot every two seconds whenever visible. ETags avoid response bodies but every poll still computes the snapshot revision and separate watch-bot polling continues. Move toward revision events/SSE or adaptive polling with a slower idle cadence."},
+  {"key":"pm-polling-backoff","title":"Back off repeated frontend polling failures","type":"bug","severity":"medium","priority":"medium","body":"Snapshot and watch-bot feeds keep fixed polling intervals during backend failures. Add bounded exponential backoff with immediate retry on visibility/focus and a visible reconnect state."},
+  {"key":"pm-watchbot-error-state","title":"Expose watch-bot feed errors in the UI","type":"bug","severity":"medium","priority":"high","body":"useWatchBotFeed catches non-abort failures and only clears loading, leaving an empty bot list indistinguishable from a healthy empty state. Preserve an error field and render a retryable error state."},
+  {"key":"pm-storage-scan","title":"Avoid recursive storage scans on every settings load","type":"chore","severity":"medium","priority":"medium","body":"_settings_payload calls _storage_rows, which recursively stats every file in uploads/work/outputs. Large video workspaces make settings and post-save responses slow. Cache counts by directory mtime or move storage metrics to a dedicated endpoint loaded on demand."},
+  {"key":"pm-storage-open-portable","title":"Make open-storage portable and failure-aware","type":"bug","severity":"medium","priority":"medium","body":"POST /api/storage/{key}/open always runs macOS command open and returns success without checking launch failure. Use platform-specific launchers or declare the feature macOS-only and return a clear unsupported response elsewhere."},
+  {"key":"pm-native-confirm","title":"Replace native confirms with accessible destructive dialogs","type":"feature","severity":"medium","priority":"medium","body":"Job deletion, event deletion, storage cleanup, and calibration mismatch use window.confirm. Build one accessible confirmation dialog with explicit object name, impact summary, destructive styling, focus trapping, escape handling, and pending state."},
+  {"key":"pm-dead-css","title":"Remove stale CSS left by the discarded monolithic frontend","type":"chore","severity":"low","priority":"medium","body":"src/styles.css still contains tracker-diagnostics and legacy dashboard selectors that have no JSX owner after restoring the modular App entry. Audit selector reachability and remove dead blocks to reduce the 104 KB stylesheet and future styling ambiguity."},
+  {"key":"pm-model-artifact-git","title":"Move the 80 MB model artifact out of normal Git history","type":"chore","severity":"medium","priority":"medium","body":"server/best.onnx is roughly 80 MB and repeated model updates permanently inflate clones. Use Git LFS or a checksummed release/download bootstrap while keeping startup capability reporting truthful."},
+  {"key":"pm-sync-ui-local-only","title":"Hide or redesign unavailable cloud-sync UI","type":"feature","severity":"low","priority":"medium","body":"The backend explicitly returns local_only/501 for sync while the frontend still polls sync status every 30 seconds and presents freshness language. Hide sync controls/status in local-only mode or implement a useful local backup/export status instead."},
+  {"key":"pm-restart-resume","title":"Offer resumable interrupted inference jobs","type":"feature","severity":"medium","priority":"medium","body":"Startup marks every processing job failed after a restart. Persist enough checkpoint/progress metadata to resume safe stages, or provide a one-click retry that preserves source, model, calibration, and all original parameters."},
+  {"key":"pm-watchbot-autoresume","title":"Support explicit watch-bot auto-resume after restart","type":"feature","severity":"medium","priority":"medium","body":"Watch-bot runners are memory-only and reset to idle at startup. Add an opt-in persisted auto-start flag plus a startup safety check so unattended capture can recover without silently changing current default behavior."},
+  {"key":"pm-calibration-quality-gate","title":"Enforce calibration quality before top-down analysis","type":"feature","severity":"medium","priority":"high","body":"Calibrations store rms_error and verified, but job creation can use any selected calibration. Add a quality state with configurable RMS threshold, clear warnings for unverified/poor fits, and an explicit override recorded in job params."},
+  {"key":"pm-job-retention-policy","title":"Add configurable artifact retention policies","type":"feature","severity":"medium","priority":"medium","body":"Video sources, outputs, crops, and work files accumulate until manual cleanup. Add per-artifact retention settings, a dry-run summary, and protected/pinned jobs so event operators can manage disk safely."},
+  {"key":"pm-accessibility-automation","title":"Add automated accessibility checks for key routes","type":"chore","severity":"medium","priority":"medium","body":"The audited modular UI contains strong accessibility work but has no automated guard. Add axe checks for shell/navigation, tables, dialogs, job detail, calibration editor, and identity review at desktop and narrow widths."},
+  {"key":"pm-health-path-disclosure","title":"Reduce absolute path disclosure in health responses","type":"bug","severity":"low","priority":"low","body":"GET /api/health returns absolute database and model filesystem paths. The app is local-only, but those paths add no health value to normal clients. Return capability booleans and optionally expose detailed paths only in a diagnostics endpoint."},
+  {"key":"pm-api-schema-client","title":"Generate or validate the frontend API contract","type":"feature","severity":"medium","priority":"medium","body":"Frontend snapshot mapping and action payloads are handwritten against FastAPI responses. Add OpenAPI-based type generation or runtime schema validation for high-value boundaries so backend/frontend drift fails during development rather than at runtime."},
+  {"key":"pm-performance-baseline","title":"Add inference and snapshot performance baselines","type":"chore","severity":"low","priority":"medium","body":"There are correctness tests but no repeatable budgets for snapshot construction, evidence pass, model adapter reuse, or per-frame tracking. Add lightweight benchmark fixtures with documented thresholds to catch large regressions without making CI flaky."}
+]
+</script>
+<title>FRC Strategy Scout — Post-Merge Reliability &amp; Product Audit</title>
+<style>
+  /* Self-contained. Mirrors The Lab reader so the local file looks like the hosted
+     one. This block is NOT published: the hosted view uses The Lab's own reader
+     stylesheet, and only the article content below is published. */
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+    background: #0a0a0a; color: #a1a1a1;
+    font-size: 15px; line-height: 1.7; letter-spacing: -0.006em;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 820px; margin: 0 auto; padding: 40px 24px 96px; }
+  a { color: #4e9bfa; text-decoration: none; } a:hover { text-decoration: underline; }
+  img { max-width: 100%; height: auto; }
+  h1 { font-size: 30px; font-weight: 600; letter-spacing: -0.025em; line-height: 1.2; color: #ededed; margin-bottom: 8px; }
+  h2 { font-size: 17px; font-weight: 600; letter-spacing: -0.015em; color: #ededed; margin: 56px 0 16px; padding-top: 24px; border-top: 1px solid #222; }
+  h3 { font-size: 14px; font-weight: 600; color: #ededed; margin: 32px 0 12px; }
+  p { margin: 0 0 12px; } strong { color: #ededed; font-weight: 600; }
+  ul, ol { margin: 0 0 12px 22px; } li { margin: 4px 0; }
+  .lede { color: #ededed; font-size: 16px; margin: 4px 0 8px; }
+  code { font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace; }
+  pre.code { background: #0d0d0d; border: 1px solid #222; border-radius: 6px; padding: 16px 20px; overflow-x: auto; font-size: 12.5px; line-height: 1.65; color: #a1a1a1; tab-size: 2; margin: 16px 0; }
+  .callout { border: 1px solid #222; border-left: 2px solid #4e9bfa; border-radius: 0 6px 6px 0; padding: 14px 20px; margin: 20px 0; font-size: 13.5px; color: #a1a1a1; }
+  .callout strong { color: #ededed; }
+  figure { margin: 16px 0; } figcaption { font-size: 12px; color: #6b6b6b; padding-top: 8px; font-family: ui-monospace, Menlo, monospace; }
+  .fig-scroll { overflow-x: auto; border: 1px solid #222; border-radius: 6px; }
+  .fig-scroll svg { display: block; width: 100%; height: auto; }
+  .tbl-scroll { overflow-x: auto; }
+  table.data { width: 100%; border-collapse: collapse; font-size: 13.5px; margin: 12px 0; }
+  table.data th { text-align: left; font-size: 11px; font-weight: 500; text-transform: uppercase; letter-spacing: 0.07em; color: #6b6b6b; padding: 10px 14px; border-bottom: 1px solid #222; }
+  table.data td { padding: 10px 14px; border-bottom: 1px solid #222; color: #a1a1a1; vertical-align: top; }
+  table.data tr:last-child td { border-bottom: 0; }
+  table.data td:first-child { color: #ededed; white-space: nowrap; }
+  .plan-links { margin: 16px 0 8px; }
+  .plan-links table.data td:first-child { font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em; color: #6b6b6b; width: 90px; }
+  .plan-links table.data td:nth-child(2) { color: #ededed; font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; word-break: break-all; }
+  .status { display: inline-flex; align-items: center; gap: 7px; }
+  .status::before { content: ""; width: 7px; height: 7px; border-radius: 50%; }
+  .st-draft::before { border: 1px solid #6b6b6b; }
+  .st-active::before { background: #4e9bfa; }
+  .st-done::before { background: #ededed; }
+  .st-archived::before { background: #333; }
+</style>
+</head>
+<body>
+<main class="wrap">
+<article>
+  <h1>FRC Strategy Scout — Post-Merge Reliability &amp; Product Audit</h1>
+
+  <!-- Plan meta: local-file chrome only — `lab publish` strips this whole section
+       from the published body (The Lab renders its own header + metadata rail). The
+       CLI fills the Version cell on publish (v1, v2, …). -->
+  <section class="plan-links">
+    <div class="tbl-scroll"><table class="data">
+      <tr><td>Project</td><td>frc-strategy-scout</td></tr>
+      <tr><td>Version</td><td id="thelab-version">v1</td></tr>
+      <tr><td>Status</td><td><span class="status st-active">active</span> · 2026-07-10</td></tr>
+    </table></div>
+  </section>
+
+  <p class="lede">The merge is operational again, but it left several advertised tracker/model capabilities disconnected from the runtime and exposed missing release gates that allowed a broken main branch.</p>
+
+  <h2>Executive verdict</h2>
+  <div class="callout"><strong>Recovered, not finished.</strong> The immediate merge regressions are repaired: the modular frontend builds again and the backend now reconciles the audited persistence pipeline with the newer tracker-quality code. The remaining risk is less visible: several newer capabilities exist as code and tests but are not executed by production paths.</div>
+  <p>This review evaluates <code>main</code> after integrating remote commit <code>0098365</code>, the audit-remediation branch, and the first recovery commits through <code>46d1ddf</code>. It avoids reopening the prior 39-item audit unless the merge reintroduced the behavior.</p>
+
+  <h2>What shipped immediately</h2>
+  <div class="tbl-scroll"><table class="data">
+    <thead><tr><th>Commit</th><th>Outcome</th><th>Evidence</th></tr></thead>
+    <tbody>
+      <tr><td><code>275a379</code></td><td>Restored the modular frontend entry point; removed the accidental 9,527-line merged prototype from the active bundle.</td><td><code>npm run build</code> and <code>npm run lint</code> pass.</td></tr>
+      <tr><td><code>46d1ddf</code></td><td>Restored the audited inference/database contract while isolating newer hybrid tracking and quality algorithms.</td><td><code>138 passed</code>; Ruff and compileall pass.</td></tr>
+    </tbody>
+  </table></div>
+
+  <h2>Recommended implementation order</h2>
+  <ol>
+    <li>Add required CI so every later change is gated by the recovered verification baseline.</li>
+    <li>Wire the pure tracking-quality safeguards into the active frame/output path.</li>
+    <li>Decide and document the supported tracker/model matrix; connect Hybrid, RF-DETR, and BoxMOT only where end-to-end support is real.</li>
+    <li>Make direct inference asynchronous and preserve full retry parameters.</li>
+    <li>Add frontend component tests plus one end-to-end core-flow smoke test.</li>
+    <li>Improve polling error states, cancellation, backoff, and snapshot cadence.</li>
+    <li>Replace native destructive confirms and add automated accessibility coverage.</li>
+    <li>Address operational scale: storage scans, retention, restart recovery, and model artifact distribution.</li>
+  </ol>
+
+  <h2>Finding distribution</h2>
+  <div class="tbl-scroll"><table class="data">
+    <thead><tr><th>Area</th><th>Count</th><th>Highest risk</th></tr></thead>
+    <tbody>
+      <tr><td>Runtime correctness / capability drift</td><td>7</td><td>Tracking safeguards and advertised model/tracker options are disconnected.</td></tr>
+      <tr><td>Release confidence / testing</td><td>6</td><td>No CI, frontend tests, or end-to-end smoke test.</td></tr>
+      <tr><td>Frontend UX / resilience</td><td>5</td><td>Silent watch-bot failures and fixed-rate polling during outages.</td></tr>
+      <tr><td>Operations / performance</td><td>6</td><td>Blocking inference endpoint, recursive storage scans, artifact growth.</td></tr>
+      <tr><td>Product opportunities</td><td>2</td><td>Calibration quality gates and validated API contracts.</td></tr>
+    </tbody>
+  </table></div>
+
+  <h2>Verification</h2>
+  <ul>
+    <li><code>.venv/bin/ruff check server tests</code> — passed.</li>
+    <li><code>.venv/bin/python -m compileall -q server tests</code> — passed.</li>
+    <li><code>.venv/bin/pytest -q</code> — 138 passed.</li>
+    <li><code>npm run lint</code> — passed.</li>
+    <li><code>npm run build</code> — passed.</li>
+    <li><code>npm audit --json</code> — zero known vulnerabilities.</li>
+  </ul>
+
+  <h2>Inspection coverage and gaps</h2>
+  <ul>
+    <li>Inspected merge topology and conflicts, package/dependency graph, active React entry and modular views, FastAPI routes, database schema/indexes, inference/watch-bot lifecycle, polling, storage management, and test inventory.</li>
+    <li>Executed backend tests/static checks and frontend lint/build/audit.</li>
+    <li>No real match video/model benchmark was run; inference-quality findings are based on code reachability and deterministic tests.</li>
+    <li>No assistive-technology or physical mobile-device pass was run; those are explicitly tracked as follow-up coverage.</li>
+  </ul>
+</article>
+</main>
+</body>
+</html>
