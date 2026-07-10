@@ -21,13 +21,19 @@ export function useFollowEvent() {
       await apiPost(`/api/events/${event.id}/follow`, { followed });
       data.refresh();
       if (followed && event.matches_total === 0) {
-        const res = await apiPost(`/api/tba/events/${event.id}/sync`);
-        if (res.ok) {
-          toast.success(`Following ${event.code} — schedule synced`, { description: `${res.matches} matches · ${res.teams} teams` });
-        } else {
-          toast.error(`Following ${event.code} — schedule not synced`, { description: res.message || "Check TBA key and internet" });
+        try {
+          const res = await apiPost(`/api/tba/events/${event.id}/sync`);
+          if (res.ok) {
+            toast.success(`Following ${event.code} — schedule synced`, { description: `${res.matches} matches · ${res.teams} teams` });
+          } else {
+            toast.error(`Following ${event.code} — schedule not synced`, { description: res.message || "Check TBA key and internet" });
+          }
+          data.refresh();
+        } catch (error) {
+          toast.error(`Following ${event.code} — schedule not synced`, {
+            description: `The event was followed, but its schedule failed: ${String(error.message || error)}`,
+          });
         }
-        data.refresh();
       }
     } catch (error) {
       toast.error(followed ? "Couldn't follow event" : "Couldn't unfollow event", {
@@ -93,11 +99,15 @@ export function EventsView() {
         />
       </div>
       <div className="view-body">
-        {items.length === 0 && filter === "following" && !q ? (
+        {items.length === 0 ? (
           <Empty
-            title="Not following any events"
-            sub="Follow the events you're scouting — pickers and lists only show followed events. Unfollow when you're done with one."
-            action={<button className="btn" onClick={() => setQuery({ filter: "all" })}>Browse the season</button>}
+            title={filter === "following" && !q ? "Not following any events" : "No events match these filters"}
+            sub={filter === "following" && !q
+              ? "Follow the events you're scouting — pickers and lists only show followed events. Unfollow when you're done with one."
+              : "Try a different search or show the full season."}
+            action={<button className="btn" onClick={() => setQuery({ filter: "all", q: null })}>
+              {filter === "following" && !q ? "Browse the season" : "Clear filters"}
+            </button>}
           />
         ) : (
           <table className="tbl">
@@ -299,6 +309,9 @@ function EventMatchesTab({ all }) {
         />
       </div>
       <div className="view-body">
+        {filtered.length === 0 ? (
+          <Empty title="No matches in this view" sub="Choose another tracking filter to see the event schedule." />
+        ) : (
         <table className="tbl">
           <thead><tr>
             <th style={{ width: 76 }}>Match</th>
@@ -327,6 +340,7 @@ function EventMatchesTab({ all }) {
             ))}
           </tbody>
         </table>
+        )}
       </div>
     </>
   );
