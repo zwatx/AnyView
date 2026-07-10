@@ -248,18 +248,29 @@ function ReviewWorkspace({ match, job, defaultPanels }) {
     if (v && v.readyState >= 1 && v.paused) v.currentTime = tRef.current + videoOffset;
   }, [videoOffset]);
 
-  // Video drives the clock when visible (rAF sampling for smooth field pips).
+  // Sample only presented video frames while playing. Paused review workspaces
+  // own no animation loop, and background tabs follow the browser's media clock.
   React.useEffect(() => {
-    if (!videoVisible) return undefined;
-    let raf;
-    const tick = () => {
-      const v = videoRef.current;
-      if (v && !v.paused && !v.seeking) setT(Math.max(0, v.currentTime - videoOffset));
-      raf = requestAnimationFrame(tick);
+    const video = videoRef.current;
+    if (!videoVisible || !playing || !video) return undefined;
+    let handle;
+    const tick = (_now, metadata) => {
+      if (!video.seeking) {
+        setT(Math.max(0, (metadata?.mediaTime ?? video.currentTime) - videoOffset));
+      }
+      handle = video.requestVideoFrameCallback(tick);
     };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [videoVisible, videoOffset]);
+    if (typeof video.requestVideoFrameCallback === "function") {
+      handle = video.requestVideoFrameCallback(tick);
+      return () => video.cancelVideoFrameCallback(handle);
+    }
+    const fallback = () => {
+      if (!video.seeking) setT(Math.max(0, video.currentTime - videoOffset));
+      handle = requestAnimationFrame(fallback);
+    };
+    handle = requestAnimationFrame(fallback);
+    return () => cancelAnimationFrame(handle);
+  }, [videoVisible, playing, videoOffset]);
 
   // Timer clock for field-only playback.
   React.useEffect(() => {
