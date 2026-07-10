@@ -61,6 +61,7 @@ export function HeatmapExplorerView() {
 
   const teamA = useRobotTracks(team ? { teamKey: String(team) } : null);
   const teamB = useRobotTracks(compare ? { teamKey: String(team2) } : null);
+  const requestFailures = [teamA, teamB].filter((request) => request.error);
 
   const trackedMatchesFor = (num) =>
     data.matches.filter((m) => m.has_projection && (m.red.includes(num) || m.blue.includes(num)));
@@ -115,6 +116,14 @@ export function HeatmapExplorerView() {
         <span>Intensity</span>
         <input type="range" min="0.5" max="2" step="0.1" value={intensity} onChange={(e) => setIntensity(+e.target.value)} style={{ width: 90 }} />
       </div>
+
+      {requestFailures.length > 0 && (
+        <div className="view-body" style={{ padding: "14px 14px 0" }}>
+          <Note icon="warn" title="Heatmap tracks couldn't be loaded"
+            detail={requestFailures.map((request) => request.error).join(" · ")}
+            action={<button className="btn sm" onClick={() => requestFailures.forEach((request) => request.retry())}>Retry</button>} />
+        </div>
+      )}
 
       <div className="heatmap-layout">
         <div className="heatmap-sidebar">

@@ -166,7 +166,8 @@ function PlanColumn({ num, alliance, phase }) {
   const team = data.getTeam(num);
   const teamMatches = data.matchesForTeam(num);
   const trackedCount = teamMatches.filter((m) => m.tracked).length;
-  const { robots, loading } = useRobotTracks(trackedCount > 0 ? { teamKey: String(num) } : null);
+  const trackRequest = useRobotTracks(trackedCount > 0 ? { teamKey: String(num) } : null);
+  const { robots, loading } = trackRequest;
 
   const autos = React.useMemo(() => (
     robots
@@ -186,6 +187,12 @@ function PlanColumn({ num, alliance, phase }) {
         <Link className="tn link" to={`/teams/${num}`}>{num}</Link>
         <span className="nm">{team?.name || "unknown team"}</span>
       </div>
+
+      {trackRequest.error && (
+        <div className="nodata">
+          Track data unavailable. <button className="btn sm" onClick={trackRequest.retry}>Retry</button>
+        </div>
+      )}
 
       <div className="fieldbox">
         {loading ? (
