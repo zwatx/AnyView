@@ -12,7 +12,6 @@ const FIELD_BOUNDS = { x0: 818, y0: 60, x1: 7218, y1: 3100 };
 
 export function FieldSchematic({ children, showLabels = true, summary }) {
   const [theme, setTheme] = React.useState(document.body.dataset.theme || "dark");
-  const summaryId = React.useId();
   React.useEffect(() => {
     const obs = new MutationObserver(() => setTheme(document.body.dataset.theme || "dark"));
     obs.observe(document.body, { attributes: true, attributeFilter: ["data-theme"] });
@@ -24,12 +23,9 @@ export function FieldSchematic({ children, showLabels = true, summary }) {
     <div
       className="field-wrap"
       role="img"
-      aria-describedby={summaryId}
+      aria-label={summary || "Top-down 2026 FRC field visualization."}
       style={{ position: "relative", width: "100%", aspectRatio: `${FIELD_IMG_W} / ${FIELD_IMG_H}` }}
     >
-      <span id={summaryId} className="sr-only">
-        {summary || "Top-down 2026 FRC field visualization."}
-      </span>
       <svg viewBox={`0 0 ${FIELD_IMG_W} ${FIELD_IMG_H}`} className="field-svg" preserveAspectRatio="xMidYMid meet"
            aria-hidden="true" focusable="false"
            style={{ background: "var(--field-carpet)", borderRadius: 6, border: "1px solid var(--border)" }}>
