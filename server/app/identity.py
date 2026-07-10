@@ -694,27 +694,25 @@ def _build_clusters(conn, job_id: str, now: str) -> None:
 
 
 def _update_track_majority(conn, job_id, now):
-    """Backward compat: set tracks.team_key to the team of the segment covering
-    the most track points, so existing views keep working."""
-    for tr in conn.execute("SELECT track_id FROM tracks WHERE job_id = ?", (job_id,)).fetchall():
-        full_id = tr["track_id"]
-        segs = conn.execute(
-            "SELECT segment_id, start_frame, end_frame, team_key FROM track_segments"
-            " WHERE track_id = ? AND team_key IS NOT NULL",
-            (full_id,),
-        ).fetchall()
-        if not segs:
-            continue
-        best_team, best_count = None, -1
-        for seg in segs:
-            count = conn.execute(
-                "SELECT COUNT(*) AS c FROM track_points WHERE track_id = ? AND frame_index BETWEEN ? AND ?",
-                (full_id, seg["start_frame"], seg["end_frame"]),
-            ).fetchone()["c"]
-            if count > best_count:
-                best_count, best_team = count, seg["team_key"]
-        if best_team is not None:
-            conn.execute(
-                "UPDATE tracks SET team_key = ?, updated_at = ? WHERE track_id = ?",
-                (best_team, now, full_id),
-            )
+    """Backfill each track with the team covering most of its points."""
+    counts = conn.execute(
+        """
+        SELECT s.track_id, s.team_key, COUNT(p.frame_index) AS point_count,
+               MIN(s.start_frame) AS first_frame
+        FROM track_segments s
+        LEFT JOIN track_points p
+          ON p.track_id = s.track_id
+         AND p.frame_index BETWEEN s.start_frame AND s.end_frame
+        WHERE s.job_id = ? AND s.team_key IS NOT NULL
+        GROUP BY s.track_id, s.team_key
+        ORDER BY s.track_id, point_count DESC, first_frame
+        """,
+        (job_id,),
+    ).fetchall()
+    majority_by_track = {}
+    for count in counts:
+        majority_by_track.setdefault(count["track_id"], count["team_key"])
+    conn.executemany(
+        "UPDATE tracks SET team_key = ?, updated_at = ? WHERE track_id = ?",
+        [(team, now, track_id) for track_id, team in majority_by_track.items()],
+    )
