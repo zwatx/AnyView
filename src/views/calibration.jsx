@@ -288,6 +288,15 @@ export function CalibrationEditorView({ id }) {
       [space]: { ...(previous[space] || { x: 0.5, y: 0.5 }), [axis]: normalized },
     }));
   };
+  const updateSectionCoordinate = (axis, rawValue) => {
+    if (rawValue === "") return;
+    const value = Number(rawValue);
+    if (!Number.isFinite(value)) return;
+    setSection((previous) => ({
+      ...(previous || { x1: 0.1, y1: 0.1, x2: 0.9, y2: 0.9 }),
+      [axis]: Math.min(1, Math.max(0, value)),
+    }));
+  };
 
   const save = async () => {
     if (pairs.length < 4) {
@@ -514,6 +523,36 @@ export function CalibrationEditorView({ id }) {
             </div>
           </div>
         </div>
+
+        {mode === "section" && (
+          <Section title="Field area coordinates" meta="keyboard alternative">
+            <div className="form-grid" style={{ padding: "10px 0" }}>
+              {[
+                ["x1", "Left (0–1)"],
+                ["y1", "Top (0–1)"],
+                ["x2", "Right (0–1)"],
+                ["y2", "Bottom (0–1)"],
+              ].map(([axis, label]) => (
+                <label className="field" key={axis}>
+                  <span className="l">{label}</span>
+                  <input
+                    className="input mono"
+                    type="number"
+                    min={0}
+                    max={1}
+                    step={0.01}
+                    value={section?.[axis] ?? ""}
+                    placeholder="—"
+                    onChange={(event) => updateSectionCoordinate(axis, event.target.value)}
+                  />
+                </label>
+              ))}
+              <div className="help" style={{ gridColumn: "1 / -1" }}>
+                Enter normalized bounds or drag a rectangle over the snapshot.
+              </div>
+            </div>
+          </Section>
+        )}
 
         <Section
           title="Point pairs"
