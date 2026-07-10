@@ -155,9 +155,15 @@ const PANEL_DEFS = [
 
 function ReviewWorkspace({ match, job, defaultPanels }) {
   const { query, setQuery } = useRoute();
-  const { robots, loading: tracksLoading } = useRobotTracks(job.status === "complete" ? { jobId: job.id } : null);
-  const { data: detData, loading: detLoading } = useDetections(job.status === "complete" ? job.id : null);
-  const { data: identity, setData: setIdentity } = useIdentity(job.status === "complete" ? job.id : null);
+  const tracksRequest = useRobotTracks(job.status === "complete" ? { jobId: job.id } : null);
+  const detectionsRequest = useDetections(job.status === "complete" ? job.id : null);
+  const identityRequest = useIdentity(job.status === "complete" ? job.id : null);
+  const { robots, loading: tracksLoading } = tracksRequest;
+  const { data: detData, loading: detLoading } = detectionsRequest;
+  const { data: identity, setData: setIdentity } = identityRequest;
+  const requestFailures = [tracksRequest, detectionsRequest, identityRequest]
+    .filter((request) => request.error);
+  const retryFailedRequests = () => requestFailures.forEach((request) => request.retry());
 
   const videoSrc = job.status === "complete" ? `/api/jobs/${encodeURIComponent(job.id)}/source-video` : null;
   const [videoFailureFor, setVideoFailureFor] = React.useState(null);
@@ -403,6 +409,14 @@ function ReviewWorkspace({ match, job, defaultPanels }) {
 
       <div className="review">
         <div className="review-main">
+          {requestFailures.length > 0 && (
+            <Note
+              icon="warn"
+              title="Some match data couldn't be loaded"
+              detail={requestFailures.map((request) => request.error).join(" · ")}
+              action={<button className="btn sm" onClick={retryFailedRequests}>Retry</button>}
+            />
+          )}
           <div className={`review-stage n${Math.min(4, Math.max(1, order.length))}`}>
             {stageBusy && <Empty title="Loading match data…" />}
 
