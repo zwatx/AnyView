@@ -680,14 +680,40 @@ function NotesPanel({ matchKey }) {
   const [status, setStatus] = React.useState("loading");
   const timer = React.useRef(null);
   const latest = React.useRef("");
+  const saved = React.useRef("");
+  const mounted = React.useRef(true);
+  const requestVersion = React.useRef(0);
+  const writeQueue = React.useRef(Promise.resolve());
+
+  const persist = React.useCallback((value, silent = false) => {
+    const version = ++requestVersion.current;
+    if (!silent && mounted.current) setStatus("saving");
+    const request = writeQueue.current
+      .catch(() => undefined)
+      .then(() => apiPut(`/api/matches/${encodeURIComponent(matchKey)}/notes`, { content: value }));
+    writeQueue.current = request;
+    request
+      .then(() => {
+        saved.current = value;
+        if (mounted.current && version === requestVersion.current) {
+          setStatus(latest.current === value ? "saved" : "dirty");
+        }
+      })
+      .catch(() => {
+        if (mounted.current && version === requestVersion.current) setStatus("error");
+      });
+    return request;
+  }, [matchKey]);
 
   React.useEffect(() => {
     let cancelled = false;
+    mounted.current = true;
     apiGet(`/api/matches/${encodeURIComponent(matchKey)}/notes`)
       .then((d) => {
         if (cancelled) return;
         setText(d.content || "");
         latest.current = d.content || "";
+        saved.current = d.content || "";
         setStatus("saved");
       })
       .catch(() => {
@@ -695,20 +721,25 @@ function NotesPanel({ matchKey }) {
         setText("");
         setStatus("error");
       });
-    return () => { cancelled = true; window.clearTimeout(timer.current); };
-  }, [matchKey]);
+    return () => {
+      cancelled = true;
+      mounted.current = false;
+      window.clearTimeout(timer.current);
+      if (latest.current !== saved.current) void persist(latest.current, true);
+    };
+  }, [matchKey, persist]);
 
   const onChange = (value) => {
     setText(value);
     latest.current = value;
     setStatus("dirty");
     window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => {
-      setStatus("saving");
-      apiPut(`/api/matches/${encodeURIComponent(matchKey)}/notes`, { content: value })
-        .then(() => { if (latest.current === value) setStatus("saved"); })
-        .catch(() => setStatus("error"));
-    }, 700);
+    timer.current = window.setTimeout(() => persist(value), 700);
+  };
+
+  const flush = () => {
+    window.clearTimeout(timer.current);
+    if (latest.current !== saved.current) void persist(latest.current);
   };
 
   if (text === null) return <div className="sec-empty">Loading notes…</div>;
@@ -719,6 +750,7 @@ function NotesPanel({ matchKey }) {
         placeholder="Scouting notes for this match — strategy, failure modes, defense assignments…"
         value={text}
         onChange={(e) => onChange(e.target.value)}
+        onBlur={flush}
       />
       <div className="notes-foot">
         {status === "dirty" || status === "saving" ? <span>Saving…</span>
