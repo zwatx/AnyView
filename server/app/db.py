@@ -74,28 +74,6 @@ def rows(sql: str, params=()) -> list[dict]:
 
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS sync_revisions (
-  id INTEGER PRIMARY KEY CHECK (id = 1),
-  local_server_id TEXT NOT NULL,
-  cloud_revision INTEGER NOT NULL DEFAULT 0,
-  local_revision INTEGER NOT NULL DEFAULT 0,
-  last_pull_at TEXT,
-  last_push_at TEXT,
-  last_successful_server_contact_at TEXT,
-  last_error TEXT,
-  updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS data_freshness (
-  entity_type TEXT NOT NULL,
-  entity_key TEXT NOT NULL,
-  cloud_revision INTEGER NOT NULL DEFAULT 0,
-  local_revision INTEGER NOT NULL DEFAULT 0,
-  stale_reason TEXT,
-  updated_at TEXT NOT NULL,
-  PRIMARY KEY (entity_type, entity_key)
-);
-
 CREATE TABLE IF NOT EXISTS app_settings (
   key TEXT PRIMARY KEY,
   value_json TEXT NOT NULL,
@@ -166,26 +144,6 @@ CREATE TABLE IF NOT EXISTS match_videos (
   url TEXT NOT NULL,
   tba_video_key TEXT,
   cloud_revision INTEGER NOT NULL DEFAULT 0,
-  updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS tba_cache_state (
-  cache_key TEXT PRIMARY KEY,
-  etag TEXT,
-  cache_control TEXT,
-  last_fetched_at TEXT,
-  last_status INTEGER,
-  payload_json TEXT
-);
-
-CREATE TABLE IF NOT EXISTS models (
-  model_id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  runtime_type TEXT NOT NULL,
-  artifact_path TEXT NOT NULL,
-  labels_json TEXT NOT NULL DEFAULT '[]',
-  default_confidence REAL NOT NULL DEFAULT 0.5,
-  active INTEGER NOT NULL DEFAULT 1,
   updated_at TEXT NOT NULL
 );
 
@@ -577,7 +535,6 @@ def _archive_expired_legacy_events(conn, now: datetime) -> bool:
 
 def init_db() -> None:
     now_dt = datetime.now(timezone.utc)
-    now = now_dt.isoformat()
     archived_legacy_events = False
     with tx() as conn:
         # Journal mode is persistent database metadata; set it once at startup
@@ -587,22 +544,6 @@ def init_db() -> None:
         conn.executescript(SCHEMA)
         _migrate(conn)
         archived_legacy_events = _archive_expired_legacy_events(conn, now_dt)
-        conn.execute(
-            """
-            INSERT OR IGNORE INTO sync_revisions
-              (id, local_server_id, updated_at)
-            VALUES (1, lower(hex(randomblob(16))), ?)
-            """,
-            (now,),
-        )
-        conn.execute(
-            """
-            INSERT OR IGNORE INTO models
-              (model_id, name, runtime_type, artifact_path, labels_json, default_confidence, active, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            ("onnx-local", "Local ONNX", "onnxruntime", str(settings.model_path), '["robot","red","blue"]', 0.5, 1, now),
-        )
     if archived_legacy_events:
         with _transaction_lock:
             conn = _get_conn()
