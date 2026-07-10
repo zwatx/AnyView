@@ -497,6 +497,7 @@ def clear_event_data(event_key: str) -> dict[str, object]:
     row itself stays in the season catalog and is unfollowed."""
     event_matches = "SELECT match_key FROM matches WHERE event_key = ?"
     removable_sources: set[Path] = set()
+    event_cache_paths: set[Path] = set()
     with _job_source_lock:
         with tx() as conn:
             # Reserve the writer before checking statuses. A worker cannot move
@@ -504,6 +505,11 @@ def clear_event_data(event_key: str) -> dict[str, object]:
             conn.execute("BEGIN IMMEDIATE")
             if not conn.execute("SELECT 1 FROM events WHERE event_key = ?", (event_key,)).fetchone():
                 raise HTTPException(status_code=404, detail=f"Unknown event {event_key}")
+            match_keys = [
+                row["match_key"]
+                for row in conn.execute(event_matches, (event_key,)).fetchall()
+            ]
+            event_cache_paths = {_match_video_path(match_key) for match_key in match_keys}
 
             # A job belongs to the event if tagged directly or paired to one of
             # its matches. Include request-only jobs as well as local jobs.
@@ -541,6 +547,9 @@ def clear_event_data(event_key: str) -> dict[str, object]:
             conn.execute(f"DELETE FROM match_alliances WHERE match_key IN ({event_matches})", (event_key,))
             conn.execute(f"DELETE FROM match_videos WHERE match_key IN ({event_matches})", (event_key,))
             conn.execute(f"DELETE FROM team_match_stats WHERE match_key IN ({event_matches})", (event_key,))
+            notes = conn.execute(
+                f"DELETE FROM match_notes WHERE match_key IN ({event_matches})", (event_key,)
+            ).rowcount
             matches = conn.execute("DELETE FROM matches WHERE event_key = ?", (event_key,)).rowcount
             conn.execute("DELETE FROM event_teams WHERE event_key = ?", (event_key,))
             # Now that this event's matches and jobs are gone, drop teams no longer
@@ -550,12 +559,13 @@ def clear_event_data(event_key: str) -> dict[str, object]:
                 " AND team_key NOT IN (SELECT team_key FROM tracks WHERE team_key IS NOT NULL)"
             ).rowcount
             conn.execute("UPDATE events SET followed = 0, updated_at = ? WHERE event_key = ?", (utcnow(), event_key))
-        _remove_upload_sources(removable_sources)
+        _remove_upload_sources(removable_sources | event_cache_paths)
         _remove_job_outputs(job_ids)
     return {
         "ok": True,
         "event_key": event_key,
         "matches": matches,
+        "notes": notes,
         "teams": teams,
         "jobs": len(job_ids),
         "calibrations": calibrations,
