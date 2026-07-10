@@ -17,6 +17,7 @@ dist
 dist-ssr
 data
 *.local
+.claude/launch.json
 
 # Editor directories and files
 .vscode/*
@@ -28,3 +29,11 @@ data
 *.njsproj
 *.sln
 *.sw?
+
+# Secrets & local environments
+.env
+.venv311
+.pytest_cache
+
+# Model weights not meant for the repo (best.onnx is tracked deliberately)
+*.pth

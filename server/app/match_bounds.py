@@ -118,6 +118,7 @@ def detect_match_bounds(
     match_duration_seconds: float = DEFAULT_MATCH_DURATION_SECONDS,
     max_scan_seconds: float | None = None,
 ) -> MatchBounds:
+    """Find the stable official-start robot icon and derive the match window."""
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise RuntimeError(f"could not open video for match-bound detection: {video_path}")
