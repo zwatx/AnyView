@@ -10,14 +10,14 @@
 <meta name="thelab:title" content="FRC Strategy Scout — Post-Merge Reliability &amp; Product Audit">
 <meta name="thelab:plan" content="frc-strategy-scout-post-merge-reliability-and-product-audit">
 <meta name="thelab:kind" content="review">
-<meta name="thelab:status" content="active">
+<meta name="thelab:status" content="done">
 <meta name="thelab:tags" content="audit,merge,backend,frontend,ux,reliability,features">
 <!-- Optional: issue numbers this plan closes on ship, e.g. content="3,7". They
      auto-close when the plan is marked done (`lab done … --commit`). -->
 <meta name="thelab:addresses" content="">
-<meta name="thelab:version" content="1">
+<meta name="thelab:version" content="2">
 <meta name="thelab:hosted-url" content="https://thelab.wilsonzach.com/project/frc-strategy-scout/review/frc-strategy-scout-post-merge-reliability-and-product-audit">
-<meta name="thelab:reviewof-commit" content="46d1ddf">
+<meta name="thelab:reviewof-commit" content="33cebe5">
 <meta name="thelab:reviewof-branch" content="main">
 <meta name="thelab:reviewof-repo" content="https://github.com/Zw96042/AnyView">
 <script type="application/json" id="thelab-findings">
@@ -106,8 +106,8 @@
   <section class="plan-links">
     <div class="tbl-scroll"><table class="data">
       <tr><td>Project</td><td>frc-strategy-scout</td></tr>
-      <tr><td>Version</td><td id="thelab-version">v1</td></tr>
-      <tr><td>Status</td><td><span class="status st-active">active</span> · 2026-07-10</td></tr>
+      <tr><td>Version</td><td id="thelab-version">v2</td></tr>
+      <tr><td>Status</td><td><span class="status st-done">done</span> · 2026-07-10</td></tr>
     </table></div>
   </section>
 
@@ -123,6 +123,8 @@
     <tbody>
       <tr><td><code>275a379</code></td><td>Restored the modular frontend entry point; removed the accidental 9,527-line merged prototype from the active bundle.</td><td><code>npm run build</code> and <code>npm run lint</code> pass.</td></tr>
       <tr><td><code>46d1ddf</code></td><td>Restored the audited inference/database contract while isolating newer hybrid tracking and quality algorithms.</td><td><code>138 passed</code>; Ruff and compileall pass.</td></tr>
+      <tr><td><code>27c1f11</code></td><td>Added independent backend and frontend CI jobs and required both checks on protected <code>main</code>.</td><td>GitHub Actions run <code>29081620585</code> passed both jobs.</td></tr>
+      <tr><td><code>33cebe5</code></td><td>Narrowed synthetic motion pairing tests to deterministic logic after Ubuntu and macOS real-CSRT behavior diverged.</td><td>Full local suite and Ubuntu CI pass; issue #66 tracks real Linux CSRT validation.</td></tr>
     </tbody>
   </table></div>
 
@@ -158,7 +160,13 @@
     <li><code>npm run lint</code> — passed.</li>
     <li><code>npm run build</code> — passed.</li>
     <li><code>npm audit --json</code> — zero known vulnerabilities.</li>
+    <li>GitHub Actions <code>29081620585</code> — backend and frontend jobs passed on Ubuntu.</li>
+    <li>Branch protection — strict <code>backend</code> and <code>frontend</code> checks are required on <code>main</code>.</li>
   </ul>
+
+  <h2>Final shipping recap</h2>
+  <p>Five commits were pushed through <code>33cebe5</code>. The active frontend and backend are coherent again, local verification is green, Ubuntu CI is green, and main is protected by required checks. The review filed 26 embedded findings plus the independently reviewed Linux CSRT divergence (#66); CI issue #45 is closed with its commit and remote run, leaving 26 open issues for the next implementation cycle.</p>
+  <p>The independent final review found no blocker in the recovery architecture or claim accuracy after #66 was filed. It specifically confirmed that the recap does not overstate Hybrid, tracking-quality, RF-DETR, or BoxMOT runtime support.</p>
 
   <h2>Inspection coverage and gaps</h2>
   <ul>
