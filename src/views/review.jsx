@@ -1091,6 +1091,11 @@ function IdentitySection({ identity, robots, onSeek, onPayload, jobId }) {
             return (
               <div key={robot.track_id} className="id-lineup" onClick={() => onSeek(0.5)}>
                 <span className="sw" style={{ background: robot.alliance === "red" ? "var(--red)" : "var(--blue)" }} />
+                <button type="button" className="icon-btn"
+                  aria-label={`Seek to lineup for robot ${robot.label}`}
+                  onClick={(event) => { event.stopPropagation(); onSeek(0.5); }}>
+                  <Icon name="play" size={10} />
+                </button>
                 {lineupCrop && (
                   <CropImg key={lineupCrop} src={cropSrc(lineupCrop)} alt={`robot ${robot.label}`} className="id-crop-lineup" zoomable={false} />
                 )}
@@ -1123,7 +1128,8 @@ function IdentitySection({ identity, robots, onSeek, onPayload, jobId }) {
 
 function DetectionOverlay({ dets, vw, vh, overlays, teamFor }) {
   return (
-    <svg className="overlay" viewBox={`0 0 ${vw} ${vh}`} preserveAspectRatio="xMidYMid meet">
+    <svg className="overlay" viewBox={`0 0 ${vw} ${vh}`} preserveAspectRatio="xMidYMid meet"
+      aria-hidden="true" focusable="false">
       {dets.map((det, i) => {
         const [x1, y1, x2, y2] = det.bbox;
         const color = overlays.alliance

@@ -774,6 +774,7 @@ function SnapshotCanvas({ videoSrc, missing, frameTime, pairs, pending, activeId
         style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "contain", background: "#000", pointerEvents: "none" }}
       />
       <svg viewBox={`0 0 ${vw} ${vh}`} preserveAspectRatio="xMidYMid meet"
+        aria-hidden="true" focusable="false"
         onClick={handleClick}
         onPointerDown={startSectionDrag}
         onPointerMove={moveSectionDrag}
