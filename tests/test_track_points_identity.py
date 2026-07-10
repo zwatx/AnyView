@@ -1,5 +1,6 @@
 from fastapi.testclient import TestClient
 
+from server.app import main
 from server.app.db import tx, utcnow
 from server.app.main import app
 
@@ -81,3 +82,36 @@ def test_track_points_are_split_and_filtered_by_segment_identity(temp_db):
 
     by_match = client.get("/api/track-points", params={"match_key": MATCH}).json()["tracks"]
     assert [row["segment_id"] for row in by_match] == [f"{TRACK}_s0", f"{TRACK}_s2"]
+
+
+def test_track_point_segment_reads_are_batched_per_job(temp_db, monkeypatch):
+    second_track = f"{JOB}_2"
+    now = utcnow()
+    with tx() as conn:
+        _seed_switched_track(conn)
+        conn.execute(
+            "INSERT INTO tracks"
+            " (track_id, job_id, match_key, team_key, updated_at) VALUES (?, ?, ?, 'frc3', ?)",
+            (second_track, JOB, MATCH, now),
+        )
+        conn.execute(
+            "INSERT INTO track_segments"
+            " (segment_id, job_id, track_id, start_frame, end_frame, team_key, updated_at)"
+            " VALUES (?, ?, ?, 0, 10, 'frc3', ?)",
+            (f"{second_track}_s0", JOB, second_track, now),
+        )
+
+    segment_queries = []
+    original_rows = main.rows
+
+    def counted_rows(sql, params=()):
+        if "FROM track_segments s" in sql:
+            segment_queries.append(sql)
+        return original_rows(sql, params)
+
+    monkeypatch.setattr(main, "rows", counted_rows)
+
+    payload = main.get_track_points(job_id=JOB)
+
+    assert {row["track_id"] for row in payload["tracks"]} == {TRACK, second_track}
+    assert len(segment_queries) == 1
