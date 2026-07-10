@@ -1263,31 +1263,34 @@ def get_track_points(
         # Segment identities are authoritative. The track-level team is only a
         # backward-compatible majority and must not decide which team's points
         # are returned. Retain a legacy fallback for jobs with no segments.
-        candidates = rows(
+        track_rows = rows(
             """
+            WITH latest_jobs AS (
+              SELECT match_key, job_id,
+                     ROW_NUMBER() OVER (
+                       PARTITION BY match_key
+                       ORDER BY completed_at DESC, job_id DESC
+                     ) AS recency
+              FROM inference_jobs
+              WHERE status = 'complete' AND match_key IS NOT NULL
+            )
             SELECT DISTINCT t.* FROM tracks t
-            WHERE EXISTS (
-              SELECT 1 FROM track_segments s
-              WHERE s.track_id = t.track_id AND s.team_key = ?
-            ) OR (
-              t.team_key = ? AND NOT EXISTS (
-                SELECT 1 FROM track_segments s WHERE s.track_id = t.track_id
+            JOIN latest_jobs latest
+              ON latest.job_id = t.job_id AND latest.recency = 1
+            WHERE (
+              EXISTS (
+                SELECT 1 FROM track_segments s
+                WHERE s.track_id = t.track_id AND s.team_key = ?
+              ) OR (
+                t.team_key = ? AND NOT EXISTS (
+                  SELECT 1 FROM track_segments s WHERE s.track_id = t.track_id
+                )
               )
             )
             ORDER BY t.track_id
             """,
             (team_key, team_key),
         )
-        latest_by_match: dict[str, str | None] = {}
-        track_rows = []
-        for t in candidates:
-            mk = t.get("match_key")
-            if not mk:
-                continue
-            if mk not in latest_by_match:
-                latest_by_match[mk] = _latest_complete_job(mk)
-            if t["job_id"] == latest_by_match[mk]:
-                track_rows.append(t)
     else:
         raise HTTPException(status_code=400, detail="pass job_id, match_key, or team_key")
 
