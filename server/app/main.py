@@ -231,8 +231,8 @@ def get_sync_status() -> dict[str, object]:
 
 
 @app.post("/api/sync/run")
-def trigger_sync() -> dict[str, object]:
-    return run_sync()
+def trigger_sync() -> JSONResponse:
+    return JSONResponse(status_code=501, content=run_sync())
 
 
 # ─── Settings ─────────────────────────────────────────────────
