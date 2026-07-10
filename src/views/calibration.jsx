@@ -612,7 +612,7 @@ export function CalibrationEditorView({ id }) {
                   <td><span className="mono muted">{pending.field ? `${pending.field.x.toFixed(2)}, ${pending.field.y.toFixed(2)}` : "—"}</span></td>
                   <td><span className="dash">—</span></td>
                   <td className="r">
-                    <button className="icon-btn" title="Clear pending" onClick={() => setPending({ img: null, field: null })}>
+                    <button className="icon-btn" title="Clear pending" aria-label="Clear pending point pair" onClick={() => setPending({ img: null, field: null })}>
                       <Icon name="trash" size={11} />
                     </button>
                   </td>
@@ -627,7 +627,14 @@ export function CalibrationEditorView({ id }) {
                 const err = fit.point_errors[i];
                 return (
                   <tr key={i} className={`rowlink ${i === activeIdx ? "selected" : ""}`} onClick={() => setActiveIdx(i)}>
-                    <td><span className="mono">{i + 1}</span></td>
+                    <td>
+                      <button type="button" className="link-button mono"
+                        aria-pressed={i === activeIdx}
+                        aria-label={`Select point pair ${i + 1}`}
+                        onClick={(event) => { event.stopPropagation(); setActiveIdx(i); }}>
+                        {i + 1}
+                      </button>
+                    </td>
                     <td>Pair {i + 1}</td>
                     <td><span className="mono muted">{Math.round(p.img.x * videoMeta.width)}, {Math.round(p.img.y * videoMeta.height)}</span></td>
                     <td><span className="mono muted">{p.field.x.toFixed(2)}, {p.field.y.toFixed(2)}</span></td>
@@ -637,7 +644,7 @@ export function CalibrationEditorView({ id }) {
                         : <span className="dash">—</span>}
                     </td>
                     <td className="r">
-                      <button className="icon-btn" title="Delete pair"
+                      <button className="icon-btn" title="Delete pair" aria-label={`Delete point pair ${i + 1}`}
                         onClick={(e) => { e.stopPropagation(); removePair(i); }}>
                         <Icon name="trash" size={11} />
                       </button>

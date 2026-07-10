@@ -48,6 +48,7 @@ function FollowStar({ event, size = 13 }) {
   return (
     <button
       className="btn sm ghost"
+      aria-label={event.followed ? `Unfollow ${event.name}` : `Follow ${event.name}`}
       style={{ padding: "2px 5px", color: event.followed ? "var(--accent)" : "var(--muted)" }}
       title={event.followed ? "Unfollow — hide from lists and pickers" : "Follow — show in lists and pickers"}
       onClick={(e) => { e.stopPropagation(); setFollowed(event, !event.followed); }}

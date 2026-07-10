@@ -18,8 +18,8 @@
 
   --text:      oklch(0.955 0.003 240);
   --text-2:    oklch(0.78  0.006 240);
-  --text-3:    oklch(0.60  0.008 240);
-  --text-4:    oklch(0.46  0.008 240);
+  --text-3:    oklch(0.72  0.008 240);
+  --text-4:    oklch(0.64  0.008 240);
 
   --accent:    oklch(0.76 0.16 70);
   --accent-2:  oklch(0.82 0.15 70);
@@ -59,8 +59,8 @@
 
   --text:      oklch(0.18 0.008 240);
   --text-2:    oklch(0.36 0.008 240);
-  --text-3:    oklch(0.50 0.008 240);
-  --text-4:    oklch(0.65 0.008 240);
+  --text-3:    oklch(0.42 0.008 240);
+  --text-4:    oklch(0.48 0.008 240);
 
   --accent:    oklch(0.62 0.14 70);
   --accent-2:  oklch(0.52 0.13 70);

@@ -177,6 +177,7 @@ export function HeatmapExplorerView() {
                         <Link
                           className="icon-btn"
                           title="Open this match — heatmap + video, same phase"
+                          aria-label={`Open ${m.label} heatmap and video`}
                           to={`/matches/${m.id}${qs({ panels: "heatmap,video", phase: phase === "all" ? null : phase })}`}
                         >
                           <Icon name="open" size={11} />

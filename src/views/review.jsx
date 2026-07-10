@@ -672,7 +672,7 @@ function ReviewWorkspace({ match, job, defaultPanels }) {
                     <Icon name={def.icon} size={12} />
                     <span>{def.label}</span>
                     <span className="tail">
-                      <button className="icon-btn" title="Remove panel" onClick={() => setPanels(shown.filter((x) => x !== id))}>
+                      <button className="icon-btn" title="Remove panel" aria-label={`Remove ${def.label} panel`} onClick={() => setPanels(shown.filter((x) => x !== id))}>
                         <Icon name="x" size={11} />
                       </button>
                     </span>

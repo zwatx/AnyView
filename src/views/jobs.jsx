@@ -405,6 +405,7 @@ export function JobDetailView({ id }) {
                               <td className="r">
                                 <button
                                   className="icon-btn"
+                                  aria-label={isIgnored ? `Restore track ${shortId}` : `Ignore track ${shortId}`}
                                   onClick={() => toggleIgnoreTrack(track.track_id)}
                                   title={isIgnored ? "Restore this track" : "Ignore this track"}
                                 >

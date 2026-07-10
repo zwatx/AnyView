@@ -76,9 +76,11 @@ export function ScoreCell({ r, b, played = true }) {
 }
 
 export function Meter({ value, tone, width = 80 }) {
+  const percent = Math.round((value || 0) * 100);
   return (
-    <span className={`meter ${tone || ""}`} style={{ width }}>
-      <i style={{ width: `${Math.round((value || 0) * 100)}%` }} />
+    <span className={`meter ${tone || ""}`} style={{ width }} role="progressbar"
+      aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}>
+      <i style={{ width: `${percent}%` }} />
     </span>
   );
 }
@@ -86,20 +88,21 @@ export function Meter({ value, tone, width = 80 }) {
 // Route-aware tabs: items are { to, label, count?, active }.
 export function LinkTabs({ items }) {
   return (
-    <div className="tabs">
+    <nav className="tabs" aria-label="Sections">
       {items.map((it) => (
-        <Link key={it.to} to={it.to} replace className={`tab ${it.active ? "active" : ""}`}>
+        <Link key={it.to} to={it.to} replace className={`tab ${it.active ? "active" : ""}`}
+          aria-current={it.active ? "page" : undefined}>
           {it.label}
           {typeof it.count === "number" && <span className="count">{it.count}</span>}
         </Link>
       ))}
-    </div>
+    </nav>
   );
 }
 
-export function Segmented({ items, value, onChange }) {
+export function Segmented({ items, value, onChange, label = "View options" }) {
   return (
-    <div className="seg" role="group">
+    <div className="seg" role="group" aria-label={label}>
       {items.map((it) => (
         <button
           key={it.id}
