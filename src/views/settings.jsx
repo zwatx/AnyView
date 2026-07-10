@@ -17,6 +17,7 @@ export function SettingsView() {
   const [tbaKey, setTbaKey] = React.useState("");
   const [storageRows, setStorageRows] = React.useState([]);
   const [savingSettings, setSavingSettings] = React.useState(false);
+  const [cleaningOrphans, setCleaningOrphans] = React.useState(false);
   const [tbaOptions, setTbaOptions] = React.useState({
     auto_create_match_slots: true,
     pull_youtube_urls: true,
@@ -137,6 +138,22 @@ export function SettingsView() {
       toast.success(isClean ? "Storage cleaned" : "Opened folder", { description: row.label });
     } catch (error) {
       toast.error("Storage action failed", { description: String(error.message || error) });
+    }
+  };
+
+  const cleanOrphans = async () => {
+    if (!window.confirm("Remove unreferenced uploads and generated outputs?\n\nFiles used by current jobs and cached matches will be preserved.")) return;
+    setCleaningOrphans(true);
+    try {
+      const d = await apiPost("/api/storage/cleanup/orphans", { confirm: "clean-orphans" });
+      if (d.storage) setStorageRows(d.storage);
+      toast.success("Unused artifacts removed", {
+        description: `${d.removed_files} files · ${formatBytes(d.removed_bytes)}`,
+      });
+    } catch (error) {
+      toast.error("Storage cleanup failed", { description: String(error.message || error) });
+    } finally {
+      setCleaningOrphans(false);
     }
   };
 
@@ -283,8 +300,15 @@ export function SettingsView() {
           </div>
 
           <div className="form-sec">
-            <div className="t">Storage</div>
-            <div className="d">Local folders under <code>data/</code>.</div>
+            <div style={{ display: "flex", alignItems: "start", justifyContent: "space-between", gap: 16 }}>
+              <div>
+                <div className="t">Storage</div>
+                <div className="d">Local folders under <code>data/</code>.</div>
+              </div>
+              <button className="btn sm" onClick={cleanOrphans} disabled={cleaningOrphans}>
+                <Icon name="trash" size={11} /> {cleaningOrphans ? "Cleaning…" : "Remove unused"}
+              </button>
+            </div>
             <table className="tbl">
               <thead><tr>
                 <th>Path</th>
