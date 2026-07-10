@@ -216,7 +216,42 @@ def _run_motion(tmp_path, temp_db, swapped):
     return job
 
 
-def test_motion_conflict_swap_map(tmp_path, temp_db):
+class _ColorBoxTracker:
+    """Deterministic synthetic-video tracker for motion mapping tests.
+
+    Real CSRT behavior varies across OpenCV builds and CPU architectures. These
+    tests exercise our pairing and persistence logic, so follow the synthetic
+    colored body directly and leave CSRT availability to its dedicated test.
+    """
+
+    def init(self, frame, rect):
+        x, y, w, h = (int(round(value)) for value in rect)
+        crop = frame[y:y + h, x:x + w]
+        mean = crop.reshape(-1, 3).mean(axis=0)
+        self.color = "green" if mean[1] > mean[0] + mean[2] / 2 else "magenta"
+
+    def update(self, frame):
+        blue, green, red = cv2.split(frame)
+        if self.color == "green":
+            mask = (green > blue + 40) & (green > red + 40)
+        else:
+            mask = (blue > green + 40) & (red > green + 40)
+        ys, xs = np.nonzero(mask)
+        if xs.size == 0:
+            return False, (0, 0, 0, 0)
+        x1, x2 = int(xs.min()), int(xs.max()) + 1
+        y1, y2 = int(ys.min()), int(ys.max()) + 1
+        return True, (x1, y1, x2 - x1, y2 - y1)
+
+
+def _use_deterministic_motion_tracker(monkeypatch):
+    import server.app.evidence as evidence
+
+    monkeypatch.setattr(evidence, "_new_csrt_tracker", _ColorBoxTracker)
+
+
+def test_motion_conflict_swap_map(tmp_path, temp_db, monkeypatch):
+    _use_deterministic_motion_tracker(monkeypatch)
     job = _run_motion(tmp_path, temp_db, swapped=True)
     t0 = time.perf_counter()
     run_evidence_pass(job)
@@ -295,7 +330,8 @@ def test_missing_csrt_skips_only_motion_evidence(tmp_path, temp_db, monkeypatch)
     assert any("opencv-contrib-python-headless" in row["message"] for row in warnings)
 
 
-def test_motion_conflict_straight_map(tmp_path, temp_db):
+def test_motion_conflict_straight_map(tmp_path, temp_db, monkeypatch):
+    _use_deterministic_motion_tracker(monkeypatch)
     job = _run_motion(tmp_path, temp_db, swapped=False)
     run_evidence_pass(job)
     mot = rows("SELECT * FROM identity_event_evidence WHERE job_id = ? AND source = 'motion'", (job,))
