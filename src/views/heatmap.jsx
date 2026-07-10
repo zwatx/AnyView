@@ -9,7 +9,7 @@ import { Icon } from "../icons.jsx";
 import { Link, useRoute, qs } from "../router.jsx";
 import { Note, Segmented, Section, Checkbox } from "../primitives.jsx";
 import { TeamPicker } from "../picker.jsx";
-import { FieldSchematic, HeatmapLayer } from "../field.jsx";
+import { FieldSchematic, HeatmapLayer, heatmapPeak } from "../field.jsx";
 import { useData, useRobotTracks, phaseOfT, allianceActiveAt } from "../store.jsx";
 
 export const PHASE_ITEMS = [
@@ -89,7 +89,13 @@ export function HeatmapExplorerView() {
   const panels = [
     { team, tracks: teamA, scope: selectedKeys },
     ...(compare ? [{ team: team2, tracks: teamB, scope: null }] : []),
-  ];
+  ].map((panel) => ({
+    ...panel,
+    pts: phasePoints(panel.tracks.robots, phase, data.getMatch, panel.scope),
+  }));
+  const sharedPeak = compare
+    ? Math.max(...panels.map((panel) => heatmapPeak(panel.pts, resolution)))
+    : null;
 
   return (
     <>
@@ -184,7 +190,7 @@ export function HeatmapExplorerView() {
                 background: "linear-gradient(to right, transparent, oklch(0.6 0.18 200) 30%, oklch(0.78 0.20 200))",
               }} />
               <div className="row mono" style={{ justifyContent: "space-between", fontSize: 10.5, color: "var(--text-3)" }}>
-                <span>0</span><span>median</span><span>peak</span>
+                <span>0</span><span>relative density</span><span>{compare ? "shared peak" : "panel peak"}</span>
               </div>
             </div>
           </Section>
@@ -194,7 +200,7 @@ export function HeatmapExplorerView() {
           <div className={`heatmap-panels ${compare ? "compare" : ""}`}>
             {panels.map((p) => {
               const t = data.getTeam(p.team);
-              const pts = phasePoints(p.tracks.robots, phase, data.getMatch, p.scope);
+              const pts = p.pts;
               const matchCount = new Set(
                 p.tracks.robots.filter((r) => !p.scope || p.scope.has(r.match_key)).map((r) => r.match_key),
               ).size;
@@ -210,7 +216,7 @@ export function HeatmapExplorerView() {
                     </span>
                   </div>
                   <FieldSchematic showLabels>
-                    <HeatmapLayer points={pts} resolution={resolution} intensity={intensity} />
+                    <HeatmapLayer points={pts} resolution={resolution} intensity={intensity} domainMax={sharedPeak} />
                   </FieldSchematic>
                   {!p.tracks.loading && pts.length === 0 && (
                     <div className="tbl-note" style={{ textAlign: "center" }}>

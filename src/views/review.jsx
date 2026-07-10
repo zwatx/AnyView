@@ -15,7 +15,7 @@ import { Icon } from "../icons.jsx";
 import { Link, useRoute } from "../router.jsx";
 import { apiGet, apiPut, apiPost } from "../api.js";
 import { Empty, Note, Segmented, Section, ToggleRow, StatusOf } from "../primitives.jsx";
-import { FieldSchematic, RobotPip, HeatmapLayer } from "../field.jsx";
+import { FieldSchematic, RobotPip, HeatmapLayer, heatmapPeak } from "../field.jsx";
 import {
   useData, useRobotTracks, useDetections, useIdentity, findFrameAtTime, pathPointAt,
   rebuiltPhaseAt, REBUILT_TIMING, REBUILT_CUMULATIVE,
@@ -645,6 +645,7 @@ function HeatmapPanel({ robots, loading, match, phase, onPhase }) {
     phasePoints(robots.filter((r) => r.alliance === alliance), phase, () => match);
   const red = forAlliance("red");
   const blue = forAlliance("blue");
+  const sharedPeak = Math.max(heatmapPeak(red), heatmapPeak(blue));
   return (
     <>
       <div className="panel-tools">
@@ -660,8 +661,8 @@ function HeatmapPanel({ robots, loading, match, phase, onPhase }) {
         ) : (
           <>
             <FieldSchematic showLabels={false}>
-              <HeatmapLayer points={red} alliance="red" />
-              <HeatmapLayer points={blue} alliance="blue" />
+              <HeatmapLayer points={red} alliance="red" domainMax={sharedPeak} />
+              <HeatmapLayer points={blue} alliance="blue" domainMax={sharedPeak} />
             </FieldSchematic>
             {red.length + blue.length === 0 && (
               <div className="tbl-note" style={{ textAlign: "center" }}>No samples in this phase.</div>

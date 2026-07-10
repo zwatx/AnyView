@@ -108,26 +108,32 @@ export function AutoPath({ path, alliance, color, width = 26, opacity = 0.9 }) {
   );
 }
 
-// Heatmap layer — bucket normalized points across the field bounds
-export function HeatmapLayer({ points, alliance = null, resolution = 50, intensity = 1 }) {
-  const buckets = React.useMemo(() => {
-    const aspect = (FIELD_BOUNDS.x1 - FIELD_BOUNDS.x0) / (FIELD_BOUNDS.y1 - FIELD_BOUNDS.y0);
-    const w = resolution, h = Math.max(8, Math.round(resolution / aspect));
-    const arr = new Float32Array(w * h);
-    let max = 0.0001;
-    for (const p of points) {
-      const ix = Math.min(w - 1, Math.max(0, Math.floor(p.x * w)));
-      const iy = Math.min(h - 1, Math.max(0, Math.floor(p.y * h)));
-      const v = (p.w ?? 1);
-      for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
-        const x = ix + dx, y = iy + dy; if (x < 0 || y < 0 || x >= w || y >= h) continue;
-        const k = Math.exp(-(dx*dx + dy*dy) / 2.5);
-        arr[y*w + x] += v * k;
-      }
+function heatBuckets(points, resolution) {
+  const aspect = (FIELD_BOUNDS.x1 - FIELD_BOUNDS.x0) / (FIELD_BOUNDS.y1 - FIELD_BOUNDS.y0);
+  const w = resolution, h = Math.max(8, Math.round(resolution / aspect));
+  const arr = new Float32Array(w * h);
+  let max = 0.0001;
+  for (const p of points) {
+    const ix = Math.min(w - 1, Math.max(0, Math.floor(p.x * w)));
+    const iy = Math.min(h - 1, Math.max(0, Math.floor(p.y * h)));
+    const v = (p.w ?? 1);
+    for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+      const x = ix + dx, y = iy + dy; if (x < 0 || y < 0 || x >= w || y >= h) continue;
+      const k = Math.exp(-(dx*dx + dy*dy) / 2.5);
+      arr[y*w + x] += v * k;
     }
-    for (let i = 0; i < arr.length; i++) if (arr[i] > max) max = arr[i];
-    return { arr, w, h, max };
-  }, [points, resolution]);
+  }
+  for (let i = 0; i < arr.length; i++) if (arr[i] > max) max = arr[i];
+  return { arr, w, h, max };
+}
+
+export function heatmapPeak(points, resolution = 50) {
+  return heatBuckets(points, resolution).max;
+}
+
+// Heatmap layer — bucket normalized points across the field bounds
+export function HeatmapLayer({ points, alliance = null, resolution = 50, intensity = 1, domainMax = null }) {
+  const buckets = React.useMemo(() => heatBuckets(points, resolution), [points, resolution]);
 
   const fieldW = FIELD_BOUNDS.x1 - FIELD_BOUNDS.x0;
   const fieldH = FIELD_BOUNDS.y1 - FIELD_BOUNDS.y0;
@@ -137,7 +143,7 @@ export function HeatmapLayer({ points, alliance = null, resolution = 50, intensi
   const cells = [];
   for (let y = 0; y < buckets.h; y++) {
     for (let x = 0; x < buckets.w; x++) {
-      const v = buckets.arr[y*buckets.w + x] / buckets.max;
+      const v = buckets.arr[y*buckets.w + x] / Math.max(domainMax ?? buckets.max, 0.0001);
       if (v < 0.02) continue;
       const a = Math.min(1, Math.pow(v, 0.6) * intensity);
       cells.push(
