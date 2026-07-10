@@ -21,7 +21,7 @@ from .db import dumps, init_db, loads, one, rows, tx, utcnow
 from .homography import fit_homography
 from .evidence import crops_payload, run_evidence_pass
 from .execution import inference_executor
-from .inference import _append_job_log, run_video_inference
+from .inference import InferenceCancelled, _append_job_log, run_video_inference
 from .identity import solve_job
 from .models import AppSettingsIn, CalibrationIn, EventFollowIn, IdentityEvidenceIn, JobRequestIn, LocalVideoInferenceIn, MatchNotesIn, StorageCleanIn, TbaSettingsIn, TbaSyncIn, TbaTestIn, WatchBotIn
 from .outbox import enqueue_change
@@ -875,7 +875,10 @@ def _run_queued_video_job(job_id: str, payload: JobRequestIn) -> None:
             max_frames=max_frames,
             detect_match_bounds=detect_bounds,
             match_duration_seconds=duration,
+            cancel_check=lambda: inference_executor.is_cancel_requested(job_id),
         )
+    except InferenceCancelled:
+        return
     except Exception as exc:
         with tx() as conn:
             conn.execute(
@@ -892,6 +895,8 @@ def _start_local_video_job(job_id: str, payload: JobRequestIn) -> bool:
 def _run_url_video_job(job_id: str, payload: JobRequestIn) -> None:
     """Download a video URL (YouTube VOD, direct link) with yt-dlp, then run inference."""
     try:
+        if inference_executor.is_cancel_requested(job_id):
+            raise InferenceCancelled("Download cancelled")
         with tx() as conn:
             conn.execute(
                 "UPDATE inference_jobs SET status = 'processing', updated_at = ? WHERE job_id = ?",
@@ -899,6 +904,8 @@ def _run_url_video_job(job_id: str, payload: JobRequestIn) -> None:
             )
             _append_job_log(conn, job_id, "info", f"Downloading {payload.source_url}")
         dest = download_video(payload.source_url or "", job_id)
+        if inference_executor.is_cancel_requested(job_id):
+            raise InferenceCancelled("Download cancelled")
         with tx() as conn:
             conn.execute(
                 "UPDATE inference_jobs SET source_ref = ?, updated_at = ? WHERE job_id = ?",
@@ -906,6 +913,8 @@ def _run_url_video_job(job_id: str, payload: JobRequestIn) -> None:
             )
             _append_job_log(conn, job_id, "ok", f"Download complete: {dest.name}")
         _run_queued_video_job(job_id, payload.model_copy(update={"upload_path": str(dest)}))
+    except InferenceCancelled:
+        _mark_job_cancelled(job_id)
     except Exception as exc:
         with tx() as conn:
             conn.execute(
@@ -920,6 +929,8 @@ def _run_tba_video_job(job_id: str, payload: JobRequestIn, match_key: str) -> No
     match-video cache (so a calibration and a tracking job never download the
     same VOD twice)."""
     try:
+        if inference_executor.is_cancel_requested(job_id):
+            raise InferenceCancelled("Download cancelled")
         cached = _match_video_path(match_key)
         if not cached.exists():
             with tx() as conn:
@@ -929,6 +940,8 @@ def _run_tba_video_job(job_id: str, payload: JobRequestIn, match_key: str) -> No
                 )
                 _append_job_log(conn, job_id, "info", f"Downloading TBA video for {match_key}")
             download_video(payload.source_url or "", f"match_{match_key}")
+        if inference_executor.is_cancel_requested(job_id):
+            raise InferenceCancelled("Download cancelled")
         with tx() as conn:
             conn.execute(
                 "UPDATE inference_jobs SET source_ref = ?, updated_at = ? WHERE job_id = ?",
@@ -936,6 +949,8 @@ def _run_tba_video_job(job_id: str, payload: JobRequestIn, match_key: str) -> No
             )
             _append_job_log(conn, job_id, "ok", f"Using {cached.name}")
         _run_queued_video_job(job_id, payload.model_copy(update={"upload_path": str(cached)}))
+    except InferenceCancelled:
+        _mark_job_cancelled(job_id)
     except Exception as exc:
         with tx() as conn:
             conn.execute(
@@ -947,6 +962,17 @@ def _run_tba_video_job(job_id: str, payload: JobRequestIn, match_key: str) -> No
 
 def _start_url_video_job(job_id: str, payload: JobRequestIn) -> bool:
     return inference_executor.submit(job_id, _run_url_video_job, job_id, payload)
+
+
+def _mark_job_cancelled(job_id: str) -> None:
+    with tx() as conn:
+        updated = conn.execute(
+            "UPDATE inference_jobs SET status = 'cancelled', error = NULL, updated_at = ?"
+            " WHERE job_id = ? AND status != 'complete'",
+            (utcnow(), job_id),
+        )
+        if updated.rowcount:
+            _append_job_log(conn, job_id, "warn", "Job cancelled")
 
 
 def _reject_over_capacity(job_id: str) -> None:
@@ -1093,19 +1119,28 @@ def cancel_job(job_id: str) -> dict[str, object]:
     job = one("SELECT * FROM inference_jobs WHERE job_id = ?", (job_id,))
     if not job:
         raise HTTPException(status_code=404, detail="job not found")
-    if job.get("status") not in ("queued", "queued_for_remote"):
-        raise HTTPException(status_code=400, detail="can only cancel queued jobs")
-    if job.get("status") == "queued":
-        scheduler_state = inference_executor.state(job_id)
-        if scheduler_state == "running":
-            raise HTTPException(status_code=409, detail="job has already started")
-        if scheduler_state == "queued" and not inference_executor.cancel(job_id):
-            raise HTTPException(status_code=409, detail="job has already started")
+    status = job.get("status")
+    if status not in ("queued", "queued_for_remote", "processing"):
+        raise HTTPException(status_code=400, detail="can only cancel queued or processing jobs")
+    scheduler_state = inference_executor.state(job_id)
+    if status == "processing" and scheduler_state is None:
+        raise HTTPException(status_code=409, detail="processing worker is not locally controllable")
+    if status in ("queued", "processing") and scheduler_state is not None:
+        if not inference_executor.request_cancel(job_id):
+            raise HTTPException(status_code=409, detail="job has already stopped")
+    if status == "processing" or scheduler_state == "running":
+        with tx() as conn:
+            _append_job_log(conn, job_id, "info", "Cancellation requested")
+        return {"ok": True, "job_id": job_id, "status": "cancelling"}
     with tx() as conn:
-        conn.execute(
-            "UPDATE inference_jobs SET status = 'cancelled', updated_at = ? WHERE job_id = ?",
-            (utcnow(), job_id),
+        updated = conn.execute(
+            "UPDATE inference_jobs SET status = 'cancelled', updated_at = ?"
+            " WHERE job_id = ? AND status = ?",
+            (utcnow(), job_id, status),
         )
+        if updated.rowcount != 1:
+            raise HTTPException(status_code=409, detail="job state changed while cancelling")
+        conn.execute("UPDATE job_requests SET status = 'cancelled' WHERE request_id = ?", (job_id,))
     return {"ok": True, "job_id": job_id}
 
 
