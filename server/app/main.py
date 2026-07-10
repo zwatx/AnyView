@@ -295,6 +295,73 @@ def clean_storage(storage_key: str, payload: StorageCleanIn) -> dict[str, object
     return {"ok": True, "path": str(path), "storage": _storage_rows()}
 
 
+def _orphan_storage_paths(conn) -> set[Path]:
+    """Find app-owned artifacts that no current database row can reach."""
+    referenced_uploads: set[Path] = set()
+    for ref in conn.execute(
+        """
+        SELECT source_ref AS path FROM inference_jobs WHERE source_ref IS NOT NULL
+        UNION ALL
+        SELECT upload_path AS path FROM job_requests WHERE upload_path IS NOT NULL
+        """
+    ).fetchall():
+        path = _owned_file_path(ref.get("path"), settings.upload_dir)
+        if path is not None:
+            referenced_uploads.add(path)
+    for match in conn.execute("SELECT match_key FROM matches").fetchall():
+        cache = _match_video_path(match["match_key"])
+        if cache.exists():
+            referenced_uploads.add(cache.resolve())
+
+    orphans = {
+        path.resolve()
+        for path in settings.upload_dir.iterdir()
+        if path.is_file() and path.resolve() not in referenced_uploads
+    } if settings.upload_dir.exists() else set()
+
+    job_ids = {
+        row["job_id"]
+        for row in conn.execute("SELECT job_id FROM inference_jobs").fetchall()
+    }
+    if settings.output_dir.exists():
+        orphans.update(
+            path.resolve()
+            for path in settings.output_dir.iterdir()
+            if not any(path.name.startswith(f"{job_id}_") for job_id in job_ids)
+        )
+    return orphans
+
+
+@app.post("/api/storage/orphans/clean")
+def clean_orphan_storage(payload: StorageCleanIn) -> dict[str, object]:
+    if payload.confirm != "clean-orphans":
+        raise HTTPException(status_code=400, detail="storage clean confirmation did not match")
+    with _job_source_lock:
+        with tx() as conn:
+            orphans = _orphan_storage_paths(conn)
+        files = sum(
+            1 if path.is_file() else sum(1 for child in path.rglob("*") if child.is_file())
+            for path in orphans
+        )
+        total_bytes = sum(
+            path.stat().st_size if path.is_file() else sum(
+                child.stat().st_size for child in path.rglob("*") if child.is_file()
+            )
+            for path in orphans
+        )
+        for path in orphans:
+            if path.is_dir():
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                path.unlink(missing_ok=True)
+    return {
+        "ok": True,
+        "removed_files": files,
+        "removed_bytes": total_bytes,
+        "storage": _storage_rows(),
+    }
+
+
 # ─── TBA ──────────────────────────────────────────────────────
 
 @app.post("/api/tba/test")
