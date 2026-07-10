@@ -169,6 +169,27 @@ function pathWindow(points, start, end) {
   return points.slice(first, lo);
 }
 
+function createPlaybackClock(initialTime) {
+  let time = initialTime;
+  const listeners = new Set();
+  return {
+    getSnapshot: () => time,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    set: (next) => {
+      if (next === time) return;
+      time = next;
+      listeners.forEach((listener) => listener());
+    },
+  };
+}
+
+function usePlaybackTime(clock) {
+  return React.useSyncExternalStore(clock.subscribe, clock.getSnapshot);
+}
+
 function ReviewWorkspace({ match, job, defaultPanels }) {
   const { query, setQuery } = useRoute();
   const tracksRequest = useRobotTracks(job.status === "complete" ? { jobId: job.id } : null);
@@ -243,26 +264,25 @@ function ReviewWorkspace({ match, job, defaultPanels }) {
 
   // ── master clock ──
   const videoRef = React.useRef(null);
-  const [t, setT] = React.useState(() => Math.max(0, Number(query.t) || 0));
+  const [clock] = React.useState(() => createPlaybackClock(Math.max(0, Number(query.t) || 0)));
+  const t = usePlaybackTime(clock);
   const [playing, setPlaying] = React.useState(false);
-  const tRef = React.useRef(t);
-  React.useEffect(() => { tRef.current = t; }, [t]);
 
   const videoVisible = hasVideo && order.includes("video");
 
   const seek = React.useCallback((next) => {
     const clamped = Math.min(duration, Math.max(0, next));
-    setT(clamped);
+    clock.set(clamped);
     const v = videoRef.current;
     if (v && v.readyState >= 1) v.currentTime = clamped + videoOffset;
-  }, [duration, videoOffset]);
+  }, [clock, duration, videoOffset]);
 
   // The offset arrives with the track/detection data, usually after the video
   // element has already seeked — re-align once it's known.
   React.useEffect(() => {
     const v = videoRef.current;
-    if (v && v.readyState >= 1 && v.paused) v.currentTime = tRef.current + videoOffset;
-  }, [videoOffset]);
+    if (v && v.readyState >= 1 && v.paused) v.currentTime = clock.getSnapshot() + videoOffset;
+  }, [clock, videoOffset]);
 
   // Sample only presented video frames while playing. Paused review workspaces
   // own no animation loop, and background tabs follow the browser's media clock.
@@ -272,7 +292,7 @@ function ReviewWorkspace({ match, job, defaultPanels }) {
     let handle;
     const tick = (_now, metadata) => {
       if (!video.seeking) {
-        setT(Math.max(0, (metadata?.mediaTime ?? video.currentTime) - videoOffset));
+        clock.set(Math.max(0, (metadata?.mediaTime ?? video.currentTime) - videoOffset));
       }
       handle = video.requestVideoFrameCallback(tick);
     };
@@ -281,19 +301,22 @@ function ReviewWorkspace({ match, job, defaultPanels }) {
       return () => video.cancelVideoFrameCallback(handle);
     }
     const fallback = () => {
-      if (!video.seeking) setT(Math.max(0, video.currentTime - videoOffset));
+      if (!video.seeking) clock.set(Math.max(0, video.currentTime - videoOffset));
       handle = requestAnimationFrame(fallback);
     };
     handle = requestAnimationFrame(fallback);
     return () => cancelAnimationFrame(handle);
-  }, [videoVisible, playing, videoOffset]);
+  }, [clock, videoVisible, playing, videoOffset]);
 
   // Timer clock for field-only playback.
   React.useEffect(() => {
     if (!playing || videoVisible) return undefined;
-    const iv = setInterval(() => setT((x) => (x >= duration ? 0 : x + 0.1)), 100);
+    const iv = setInterval(() => {
+      const current = clock.getSnapshot();
+      clock.set(current >= duration ? 0 : current + 0.1);
+    }, 100);
     return () => clearInterval(iv);
-  }, [playing, videoVisible, duration]);
+  }, [clock, playing, videoVisible, duration]);
 
   const togglePlay = React.useCallback(() => {
     const next = !playing;
@@ -301,17 +324,18 @@ function ReviewWorkspace({ match, job, defaultPanels }) {
     if (v && videoVisible) {
       if (next) {
         // Keep video and clock aligned before resuming.
-        if (Math.abs(v.currentTime - (tRef.current + videoOffset)) > 0.3) {
-          v.currentTime = tRef.current + videoOffset;
+        if (Math.abs(v.currentTime - (clock.getSnapshot() + videoOffset)) > 0.3) {
+          v.currentTime = clock.getSnapshot() + videoOffset;
         }
         v.play().catch(() => {});
       } else {
         v.pause();
       }
     }
-    if (!next) setQuery({ t: tRef.current > 0.5 ? tRef.current.toFixed(1) : null });
+    const current = clock.getSnapshot();
+    if (!next) setQuery({ t: current > 0.5 ? current.toFixed(1) : null });
     setPlaying(next);
-  }, [playing, videoVisible, videoOffset, setQuery]);
+  }, [clock, playing, videoVisible, videoOffset, setQuery]);
 
   // ── display state ──
   const [overlays, setOverlays] = React.useState({ boxes: true, labels: true, conf: false, alliance: true });
@@ -373,7 +397,7 @@ function ReviewWorkspace({ match, job, defaultPanels }) {
             muted
             playsInline
             onError={() => setVideoFailureFor(videoSrc)}
-            onLoadedMetadata={(e) => { e.target.currentTime = tRef.current + videoOffset; }}
+            onLoadedMetadata={(e) => { e.target.currentTime = clock.getSnapshot() + videoOffset; }}
             onEnded={() => setPlaying(false)}
           />
           {overlays.boxes && visibleDets.length > 0 && (
