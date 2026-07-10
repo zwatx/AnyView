@@ -52,6 +52,10 @@ export function TeamsView() {
         <span className="count">{items.length} teams</span>
       </div>
       <div className="view-body">
+        {items.length === 0 ? (
+          <Empty title="No teams match this search" sub="Try a different team number, name, or city."
+            action={<button className="btn" onClick={() => setQuery({ q: null })}>Clear search</button>} />
+        ) : (
         <table className="tbl">
           <thead><tr>
             <th style={{ width: 80 }}>Team</th>
@@ -77,6 +81,7 @@ export function TeamsView() {
             })}
           </tbody>
         </table>
+        )}
         {items.length > 200 && (
           <div className="tbl-note">Showing the first 200 of {items.length} — narrow it down with the filter above.</div>
         )}

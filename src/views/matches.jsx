@@ -1,7 +1,7 @@
 // src/views/matches.jsx — Matches list + shared scoreboard band
 
 import { Link, useRoute } from "../router.jsx";
-import { AllianceRow, ScoreCell, StatusOf, Checkbox } from "../primitives.jsx";
+import { AllianceRow, ScoreCell, StatusOf, Checkbox, Empty } from "../primitives.jsx";
 import { EventPicker } from "../picker.jsx";
 import { useData } from "../store.jsx";
 
@@ -60,6 +60,10 @@ export function MatchesView() {
       </div>
 
       <div className="view-body">
+        {sorted.length === 0 ? (
+          <Empty title="No matches match these filters" sub="Try another event, team or tracking filter."
+            action={<button className="btn" onClick={() => setQuery({ event: "all", tracked: null, q: null })}>Clear filters</button>} />
+        ) : (
         <table className="tbl">
           <thead><tr>
             <th style={{ width: 70 }}>Event</th>
@@ -84,6 +88,7 @@ export function MatchesView() {
             ))}
           </tbody>
         </table>
+        )}
         {sorted.length > 200 && (
           <div className="tbl-note">Showing the first 200 of {sorted.length} — narrow it down with the filters above.</div>
         )}
