@@ -1291,12 +1291,15 @@ def get_track_points(
     else:
         raise HTTPException(status_code=400, detail="pass job_id, match_key, or team_key")
 
-    out: list[dict[str, object]] = []
-    for t in track_rows:
-        segment_rows = rows(
-            """
+    track_ids = [track["track_id"] for track in track_rows]
+    segment_rows_by_track: dict[str, list[dict]] = {track_id: [] for track_id in track_ids}
+    for offset in range(0, len(track_ids), 500):
+        batch = track_ids[offset:offset + 500]
+        placeholders = ",".join("?" for _ in batch)
+        segment_batch = rows(
+            f"""
             SELECT
-              s.segment_id, s.start_frame, s.end_frame,
+              s.track_id, s.segment_id, s.start_frame, s.end_frame,
               s.team_key AS segment_team_key,
               s.confidence AS identity_confidence,
               p.frame_index, p.video_ts, p.match_ts,
@@ -1307,11 +1310,34 @@ def get_track_points(
              AND (s.start_frame IS NULL OR p.frame_index >= s.start_frame)
              AND (s.end_frame IS NULL OR p.frame_index <= s.end_frame)
              AND p.field_x IS NOT NULL
-            WHERE s.track_id = ?
-            ORDER BY s.start_frame, s.end_frame, s.segment_id, p.frame_index
+            WHERE s.track_id IN ({placeholders})
+            ORDER BY s.track_id, s.start_frame, s.end_frame, s.segment_id, p.frame_index
             """,
-            (t["track_id"],),
+            tuple(batch),
         )
+        for row in segment_batch:
+            segment_rows_by_track[row["track_id"]].append(row)
+
+    legacy_ids = [track_id for track_id in track_ids if not segment_rows_by_track[track_id]]
+    legacy_points_by_track: dict[str, list[dict]] = {track_id: [] for track_id in legacy_ids}
+    for offset in range(0, len(legacy_ids), 500):
+        batch = legacy_ids[offset:offset + 500]
+        placeholders = ",".join("?" for _ in batch)
+        for row in rows(
+            f"""
+            SELECT track_id, frame_index, video_ts, match_ts,
+                   field_x, field_y, confidence
+            FROM track_points
+            WHERE track_id IN ({placeholders}) AND field_x IS NOT NULL
+            ORDER BY track_id, frame_index
+            """,
+            tuple(batch),
+        ):
+            legacy_points_by_track[row["track_id"]].append(row)
+
+    out: list[dict[str, object]] = []
+    for t in track_rows:
+        segment_rows = segment_rows_by_track[t["track_id"]]
 
         has_segments = bool(segment_rows)
         if team_key is not None:
@@ -1377,15 +1403,7 @@ def get_track_points(
                 continue
             # Pre-segmentation jobs retain their historical track-level shape.
             # A team query reaches this branch only when the legacy team matches.
-            legacy_points = rows(
-                """
-                SELECT frame_index, video_ts, match_ts, field_x, field_y, confidence
-                FROM track_points
-                WHERE track_id = ? AND field_x IS NOT NULL
-                ORDER BY frame_index
-                """,
-                (t["track_id"],),
-            )
+            legacy_points = legacy_points_by_track[t["track_id"]]
             segment_groups = [{
                 "segment_id": None,
                 "segment_ids": [],
