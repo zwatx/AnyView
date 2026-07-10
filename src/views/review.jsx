@@ -278,6 +278,47 @@ const ClockTransport = React.memo(function ClockTransport({
   );
 });
 
+const RobotStatusTable = React.memo(function RobotStatusTable({
+  clock, robots, hidden, onToggle,
+}) {
+  const time = usePlaybackTime(clock);
+  return (
+    <table className="tbl">
+      <tbody>
+        {robots.map((robot) => {
+          const visible = !hidden.has(robot.id);
+          const current = pathPointAt(robot.path, time);
+          return (
+            <tr
+              key={robot.id}
+              className="rowlink"
+              style={{ opacity: visible ? 1 : 0.4 }}
+              onClick={() => onToggle(robot.id)}
+            >
+              <td style={{ width: 18 }}>
+                <span style={{
+                  display: "inline-block", width: 5, height: 16, borderRadius: 1.5,
+                  background: robot.alliance === "red" ? "var(--red)" : "var(--blue)",
+                }} />
+              </td>
+              <td><span className="mono primary">{robot.label}</span></td>
+              <td className="muted" style={{ width: 40 }}>
+                {(robot.alliance || "?").charAt(0).toUpperCase()}{robot.station || ""}
+              </td>
+              <td style={{ width: 52 }}><span className="mono">
+                {current ? current.conf.toFixed(2) : "—"}
+              </span></td>
+              <td style={{ width: 30 }} className="r">
+                <Icon name={visible ? "eyeoff" : "reload"} size={11} />
+              </td>
+            </tr>
+          );
+        })}
+      </tbody>
+    </table>
+  );
+});
+
 function ReviewWorkspace({ match, job, defaultPanels }) {
   const { query, setQuery } = useRoute();
   const tracksRequest = useRobotTracks(job.status === "complete" ? { jobId: job.id } : null);
@@ -436,6 +477,13 @@ function ReviewWorkspace({ match, job, defaultPanels }) {
   const [trailLen, setTrailLen] = React.useState(6);
   const [showLabels, setShowLabels] = React.useState(true);
   const [hidden, setHidden] = React.useState(() => new Set());
+  const toggleRobot = React.useCallback((robotId) => {
+    setHidden((previous) => {
+      const next = new Set(previous);
+      if (next.has(robotId)) next.delete(robotId); else next.add(robotId);
+      return next;
+    });
+  }, []);
 
   const visibleRobots = React.useMemo(
     () => robots.filter((robot) => !hidden.has(robot.id)),
@@ -623,37 +671,12 @@ function ReviewWorkspace({ match, job, defaultPanels }) {
         <div className="review-rail">
           {hasField && (
             <Section title="Robots" meta={`${robots.length}`}>
-              <table className="tbl">
-                <tbody>
-                  {robots.map((r) => {
-                    const on = !hidden.has(r.id);
-                    const cur = pathPointAt(r.path, t);
-                    return (
-                      <tr
-                        key={r.id}
-                        className="rowlink"
-                        style={{ opacity: on ? 1 : 0.4 }}
-                        onClick={() => {
-                          const n = new Set(hidden);
-                          if (n.has(r.id)) n.delete(r.id); else n.add(r.id);
-                          setHidden(n);
-                        }}
-                      >
-                        <td style={{ width: 18 }}>
-                          <span style={{
-                            display: "inline-block", width: 5, height: 16, borderRadius: 1.5,
-                            background: r.alliance === "red" ? "var(--red)" : "var(--blue)",
-                          }} />
-                        </td>
-                        <td><span className="mono primary">{r.label}</span></td>
-                        <td className="muted" style={{ width: 40 }}>{(r.alliance || "?").charAt(0).toUpperCase()}{r.station || ""}</td>
-                        <td style={{ width: 52 }}><span className="mono">{cur ? cur.conf.toFixed(2) : "—"}</span></td>
-                        <td style={{ width: 30 }} className="r"><Icon name={on ? "eyeoff" : "reload"} size={11} /></td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+              <RobotStatusTable
+                clock={clock}
+                robots={robots}
+                hidden={hidden}
+                onToggle={toggleRobot}
+              />
             </Section>
           )}
 
