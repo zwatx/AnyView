@@ -45,6 +45,8 @@ const ROUTES = [
   { name: "settings", path: "/settings" },
 ];
 
+const SHORTCUT_MODIFIER = /Mac|iPhone|iPad|iPod/i.test(navigator.platform) ? "⌘" : "Ctrl+";
+
 export default function App() {
   const themeState = useThemeState();
   return (
@@ -342,7 +344,7 @@ function Topbar({ onOpenCmd, onOpenNav, navOpen, navButtonRef, commandButtonRef 
       <button ref={commandButtonRef} type="button" className="search" onClick={onOpenCmd}>
         <Icon name="search" size={13} />
         <span className="placeholder">Search teams, matches, events, jobs…</span>
-        <span className="kbd">⌘K</span>
+        <span className="kbd">{SHORTCUT_MODIFIER}K</span>
       </button>
       {!CONTEXT_TRACK_ROUTES.has(route.name) && (
         <Link className="btn topbar-track" to="/track">
@@ -421,7 +423,7 @@ function StatusLine() {
 
   if (data.error) {
     return (
-      <div className="statusline err">
+      <div className="statusline err" role="alert" aria-live="assertive">
         <Icon name="warn" size={13} />
         <span>Cannot reach the local backend: {data.error}</span>
       </div>
@@ -429,7 +431,7 @@ function StatusLine() {
   }
   if (!sync.loading && sync.stale) {
     return (
-      <div className="statusline warn">
+      <div className="statusline warn" role="status" aria-live="polite">
         <Icon name="warn" size={13} />
         <span>{sync.stale_reason || "Local data may be behind the server"}</span>
         {sync.pending_local_changes > 0 && (
@@ -441,7 +443,7 @@ function StatusLine() {
   const total = data.events.length + data.jobs.length + data.calibrations.length + data.watchBots.length;
   if (data.loaded && total === 0) {
     return (
-      <div className="statusline info">
+      <div className="statusline info" role="status" aria-live="polite">
         <Icon name="info" size={13} />
         <span>
           Connected. Nothing synced yet — add a TBA key in{" "}
