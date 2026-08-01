@@ -8,6 +8,12 @@ import '@fontsource/geist-mono/500.css';
 import '@fontsource/geist-mono/600.css';
 import './styles.css';
 import App from './App.jsx';
+import { getInitialDensity, getInitialTheme } from './appearance.js';
+
+// Resolve token values before React mounts so persisted appearance never
+// flashes through the browser defaults.
+document.documentElement.dataset.theme ||= getInitialTheme();
+document.documentElement.dataset.density ||= getInitialDensity();
 
 createRoot(document.getElementById('root')).render(
   <React.StrictMode>
