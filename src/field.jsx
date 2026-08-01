@@ -17,7 +17,7 @@ export function FieldSchematic({ children, showLabels = true, summary }) {
     obs.observe(document.body, { attributes: true, attributeFilter: ["data-theme"] });
     return () => obs.disconnect();
   }, []);
-  const src = theme === "light" ? "/assets/field-2026-light.png" : "/assets/field-2026-dark.png";
+  const src = theme === "light" ? "/assets/field-2026-light-display.png" : "/assets/field-2026-dark-display.png";
 
   return (
     <div
