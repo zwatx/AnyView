@@ -264,7 +264,9 @@ export function IdentityReviewView({ jobId }) {
   React.useEffect(() => {
     const onKey = (e) => {
       const t = e.target;
-      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+      if (t?.isContentEditable || t?.closest?.(
+        'button, a[href], input, textarea, select, summary, video, [role="button"], [role="option"], [role="slider"]',
+      )) return;
       const b = bag.current;
       if (!b.cluster) return;
       if (e.key === "ArrowLeft") { e.preventDefault(); b.stepCluster(-1); return; }
