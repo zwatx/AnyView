@@ -9,6 +9,8 @@ import React from "react";
 import { Icon } from "./icons.jsx";
 import { useData } from "./store.jsx";
 
+const FOCUSABLE_SELECTOR = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 // groups: [{ label?, items: [{ id, ... }] }]
 export function Picker({
   value,
@@ -21,8 +23,10 @@ export function Picker({
   searchPlaceholder = "Type to filter…",
   clearLabel = null,    // when set, a "none" row is offered and value can clear
   disabled = false,
+  ariaLabel,
   className = "",
   style,
+  maxVisible = 100,
 }) {
   const [open, setOpen] = React.useState(false);
   const [q, setQ] = React.useState("");
@@ -42,25 +46,30 @@ export function Picker({
   }, [groups, value]);
 
   // Filtered groups + a flat list for keyboard navigation.
-  const { shown, flat } = React.useMemo(() => {
+  const { shown, flat, totalMatches } = React.useMemo(() => {
     const needle = q.trim().toLowerCase();
     const seen = new Set();
     const out = [];
     const flatItems = [];
+    let total = 0;
+    const visibleLimit = needle ? Number.POSITIVE_INFINITY : maxVisible;
     for (const g of groups) {
-      const items = g.items.filter((it) => {
+      const matches = g.items.filter((it) => {
         if (seen.has(it.id)) return false;
         if (needle && !searchText(it).toLowerCase().includes(needle)) return false;
         seen.add(it.id);
         return true;
       });
+      total += matches.length;
+      const remaining = Math.max(0, visibleLimit - flatItems.length);
+      const items = matches.slice(0, remaining);
       if (items.length) {
         out.push({ label: g.label, items });
         flatItems.push(...items);
       }
     }
-    return { shown: out, flat: flatItems };
-  }, [groups, q, searchText]);
+    return { shown: out, flat: flatItems, totalMatches: total };
+  }, [groups, maxVisible, q, searchText]);
   const flatIndexById = React.useMemo(
     () => new Map(flat.map((item, index) => [item.id, index])),
     [flat],
@@ -71,29 +80,47 @@ export function Picker({
     const r = triggerRef.current.getBoundingClientRect();
     const below = window.innerHeight - r.bottom;
     const up = below < 280 && r.top > below;
+    const edge = 12;
+    const availableWidth = Math.max(0, window.innerWidth - edge * 2);
+    const width = Math.min(Math.max(r.width, 340), availableWidth);
+    const availableHeight = (up ? r.top : below) - edge;
     setPos({
-      left: Math.min(r.left, window.innerWidth - Math.max(r.width, 340) - 12),
-      width: Math.max(r.width, 340),
+      left: Math.max(edge, Math.min(r.left, window.innerWidth - width - edge)),
+      width,
       ...(up ? { bottom: window.innerHeight - r.top + 4 } : { top: r.bottom + 4 }),
-      maxHeight: Math.max(200, (up ? r.top : below) - 16),
+      maxHeight: Math.max(100, availableHeight),
     });
     setQ("");
     setIdx(0);
     setOpen(true);
   };
-  const close = React.useCallback(() => {
+  const close = React.useCallback((restoreFocus = true) => {
     setOpen(false);
-    triggerRef.current?.focus();
+    if (restoreFocus) triggerRef.current?.focus();
+  }, []);
+
+  const focusAfterTrigger = React.useCallback(() => {
+    const trigger = triggerRef.current;
+    if (!trigger) return;
+    const focusable = [...document.querySelectorAll(FOCUSABLE_SELECTOR)]
+      .filter((element) => element.getClientRects().length > 0 && !popRef.current?.contains(element));
+    const next = focusable[focusable.indexOf(trigger) + 1];
+    setOpen(false);
+    window.requestAnimationFrame(() => (next || trigger).focus());
   }, []);
 
   React.useEffect(() => {
     if (!open) return undefined;
     const onDown = (e) => {
-      if (!popRef.current?.contains(e.target) && !triggerRef.current?.contains(e.target)) setOpen(false);
+      if (!popRef.current?.contains(e.target) && !triggerRef.current?.contains(e.target)) {
+        const shouldRestore = popRef.current?.contains(document.activeElement)
+          && !e.target.closest?.(FOCUSABLE_SELECTOR);
+        close(shouldRestore);
+      }
     };
     // Any scroll outside the popover invalidates the fixed position — dismiss.
     const onScroll = (e) => {
-      if (!popRef.current?.contains(e.target)) setOpen(false);
+      if (!popRef.current?.contains(e.target)) close(popRef.current?.contains(document.activeElement));
     };
     document.addEventListener("mousedown", onDown);
     window.addEventListener("scroll", onScroll, true);
@@ -103,7 +130,7 @@ export function Picker({
       window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", onScroll);
     };
-  }, [open]);
+  }, [close, open]);
 
   React.useEffect(() => {
     if (!open) return;
@@ -117,11 +144,17 @@ export function Picker({
   };
 
   const onKey = (e) => {
-    if (e.key === "ArrowDown") { setIdx((i) => Math.min(flat.length - 1, i + 1)); e.preventDefault(); }
-    else if (e.key === "ArrowUp") { setIdx((i) => Math.max(0, i - 1)); e.preventDefault(); }
+    if (e.key === "ArrowDown") { setIdx((i) => flat.length ? Math.min(flat.length - 1, i + 1) : 0); e.preventDefault(); }
+    else if (e.key === "ArrowUp") { setIdx((i) => flat.length ? Math.max(0, i - 1) : 0); e.preventDefault(); }
+    else if (e.key === "Home") { setIdx(0); e.preventDefault(); }
+    else if (e.key === "End") { setIdx(Math.max(0, flat.length - 1)); e.preventDefault(); }
     else if (e.key === "Enter") { if (flat[idx]) pick(flat[idx]); e.preventDefault(); }
     else if (e.key === "Escape") { close(); e.preventDefault(); e.stopPropagation(); }
-    else if (e.key === "Tab") { setOpen(false); }
+    else if (e.key === "Tab") {
+      if (!e.shiftKey && selected && clearLabel) return;
+      e.preventDefault();
+      if (e.shiftKey) close(); else focusAfterTrigger();
+    }
   };
 
   return (
@@ -132,6 +165,7 @@ export function Picker({
         className={`picker-trigger ${selected ? "" : "is-empty"} ${className}`}
         style={style}
         disabled={disabled}
+        aria-label={ariaLabel || placeholder}
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-controls={open ? listId : undefined}
@@ -149,7 +183,10 @@ export function Picker({
             <Icon name="search" size={12} />
             <input
               autoFocus
+              role="combobox"
               aria-label="Filter options"
+              aria-autocomplete="list"
+              aria-expanded="true"
               aria-controls={listId}
               aria-activedescendant={flat[idx] ? `${listId}-${String(flat[idx].id)}` : undefined}
               value={q}
@@ -158,7 +195,17 @@ export function Picker({
               onKeyDown={onKey}
             />
             {selected && clearLabel && (
-              <button type="button" className="pk-clear" onClick={() => pick(null)}>{clearLabel}</button>
+              <button
+                type="button"
+                className="pk-clear"
+                onClick={() => pick(null)}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") { event.preventDefault(); close(); }
+                  else if (event.key === "Tab" && !event.shiftKey) { event.preventDefault(); focusAfterTrigger(); }
+                }}
+              >
+                {clearLabel}
+              </button>
             )}
           </div>
           <div className="pk-list" ref={listRef} id={listId} role="listbox">
@@ -174,6 +221,7 @@ export function Picker({
                       id={`${listId}-${String(it.id)}`}
                       type="button"
                       role="option"
+                      tabIndex={-1}
                       aria-selected={it.id === value}
                       className={`pk-item ${i === idx ? "active" : ""} ${it.id === value ? "selected" : ""}`}
                       onMouseEnter={() => setIdx(i)}
@@ -186,6 +234,11 @@ export function Picker({
                 })}
               </React.Fragment>
             ))}
+            {totalMatches > flat.length && (
+              <div className="pk-more" role="status">
+                Showing {flat.length} of {totalMatches}. Type to narrow the list.
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -223,7 +276,7 @@ function MatchRow({ m, showEvent }) {
 }
 
 // groups: [{ label, matches }]
-export function MatchPicker({ value, onChange, groups, placeholder = "Pick a match…", clearLabel = "No match", ...rest }) {
+export function MatchPicker({ value, onChange, groups, placeholder = "Pick a match…", clearLabel = "No match", ariaLabel = "Match", ...rest }) {
   const data = useData();
   const multiEvent = React.useMemo(() => {
     const evs = new Set(groups.flatMap((g) => g.matches.map((m) => m.event_id)));
@@ -238,6 +291,7 @@ export function MatchPicker({ value, onChange, groups, placeholder = "Pick a mat
       value={value}
       onChange={onChange}
       groups={pGroups}
+      ariaLabel={ariaLabel}
       searchText={matchSearch}
       placeholder={placeholder}
       searchPlaceholder="Match number or team…"
@@ -262,7 +316,7 @@ export function MatchPicker({ value, onChange, groups, placeholder = "Pick a mat
 // ─── Event picker ────────────────────────────────────────────
 // Followed events only (data.eventChoices already enforces that).
 
-export function EventPicker({ value, onChange, events, allEvents = null, placeholder = "No event", clearLabel = "No event", ...rest }) {
+export function EventPicker({ value, onChange, events, allEvents = null, placeholder = "No event", clearLabel = "No event", ariaLabel = "Event", ...rest }) {
   const groups = React.useMemo(() => {
     const followed = events.map((e) => ({ ...e }));
     const followedIds = new Set(followed.map((e) => e.id));
@@ -277,6 +331,7 @@ export function EventPicker({ value, onChange, events, allEvents = null, placeho
       value={value}
       onChange={onChange}
       groups={groups}
+      ariaLabel={ariaLabel}
       searchText={(e) => `${e.code} ${e.name} ${e.city}`}
       placeholder={placeholder}
       searchPlaceholder="Event code or name…"
@@ -304,7 +359,7 @@ export function EventPicker({ value, onChange, events, allEvents = null, placeho
 // ─── Team picker ─────────────────────────────────────────────
 // Teams with tracked data surface first — those are the ones worth looking at.
 
-export function TeamPicker({ value, onChange, placeholder = "Pick a team…", exclude = null, ...rest }) {
+export function TeamPicker({ value, onChange, placeholder = "Pick a team…", exclude = null, ariaLabel = "Team", ...rest }) {
   const data = useData();
   const groups = React.useMemo(() => {
     const trackedNums = new Set(
@@ -323,6 +378,7 @@ export function TeamPicker({ value, onChange, placeholder = "Pick a team…", ex
       value={value}
       onChange={onChange}
       groups={groups}
+      ariaLabel={ariaLabel}
       searchText={(t) => `${t.num} ${t.name} ${t.city}`}
       placeholder={placeholder}
       searchPlaceholder="Team number or name…"
