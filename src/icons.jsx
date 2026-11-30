@@ -3,6 +3,7 @@
 
 const ICONS = {
   search:    <path d="M11 11l4 4M7 12.5a5.5 5.5 0 1 0 0-11 5.5 5.5 0 0 0 0 11Z"/>,
+  spaces:    <g><rect x="2.5" y="2.5" width="4.5" height="4.5" rx="0.8"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="0.8"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="0.8"/><rect x="9" y="9" width="4.5" height="4.5" rx="0.8"/></g>,
   home:      <path d="M2.5 7L8 2.5 13.5 7v6a.5.5 0 0 1-.5.5h-3v-4h-4v4H3a.5.5 0 0 1-.5-.5V7Z"/>,
   events:    <g><rect x="2" y="3" width="12" height="10.5" rx="1"/><path d="M2 6.5h12M5 1.5v3M11 1.5v3"/></g>,
   match:     <g><rect x="2" y="3.5" width="12" height="9" rx="1"/><path d="M8 3.5v9M5 6v4M11 6v4"/></g>,
@@ -21,6 +22,7 @@ const ICONS = {
   pause:     <g fill="currentColor" stroke="none"><rect x="4" y="3" width="3" height="10"/><rect x="9" y="3" width="3" height="10"/></g>,
   rewind:    <path d="M8 3v10L3 8l5-5ZM13 3v10l-5-5 5-5Z" fill="currentColor" stroke="none"/>,
   ff:        <path d="M3 3l5 5-5 5V3ZM8 3l5 5-5 5V3Z" fill="currentColor" stroke="none"/>,
+  chevu:     <path d="M3.5 10l4.5-4.5 4.5 4.5"/>,
   chevr:     <path d="M6 3l4 5-4 5"/>,
   plus:      <path d="M8 3v10M3 8h10"/>,
   check:     <path d="M3 8l3 3 7-7"/>,

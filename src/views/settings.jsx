@@ -4,7 +4,7 @@ import React from "react";
 import { toast } from "sonner";
 import { Icon } from "../icons.jsx";
 import { apiGet, apiPost, apiPut } from "../api.js";
-import { Status, Checkbox, Segmented } from "../primitives.jsx";
+import { Status, Checkbox, Segmented, ConfirmDialog } from "../primitives.jsx";
 import { useTheme } from "../appearance.js";
 import { useMyTeam, setMyTeam } from "../team.js";
 import { useData } from "../store.jsx";
@@ -25,6 +25,7 @@ export function SettingsView() {
   const [storageRows, setStorageRows] = React.useState([]);
   const [savingSettings, setSavingSettings] = React.useState(false);
   const [cleaningOrphans, setCleaningOrphans] = React.useState(false);
+  const [confirmAction, setConfirmAction] = React.useState(null);
   const [savedSettings, setSavedSettings] = React.useState(null);
   const [tbaOptions, setTbaOptions] = React.useState({
     auto_create_match_slots: true,
@@ -155,11 +156,8 @@ export function SettingsView() {
     }
   };
 
-  const storageAction = async (row) => {
-    const isClean = row.mode === "clean";
-    if (isClean && !window.confirm(`Clean ${row.label}?\n\nThis permanently removes every file in that workspace folder.`)) {
-      return;
-    }
+  const performStorageAction = async (row) => {
+    const isClean = row.mode !== "open";
     try {
       const action = isClean ? "clean" : "open";
       const body = isClean ? { confirm: `clean-${row.key}` } : undefined;
@@ -171,8 +169,15 @@ export function SettingsView() {
     }
   };
 
-  const cleanOrphans = async () => {
-    if (!window.confirm("Remove unreferenced uploads and generated outputs?\n\nFiles used by current jobs and cached matches will be preserved.")) return;
+  const storageAction = (row) => {
+    if (row.mode === "open") {
+      performStorageAction(row);
+      return;
+    }
+    setConfirmAction({ kind: "storage", row });
+  };
+
+  const performCleanOrphans = async () => {
     setCleaningOrphans(true);
     try {
       const d = await apiPost("/api/storage/cleanup/orphans", { confirm: "clean-orphans" });
@@ -185,6 +190,15 @@ export function SettingsView() {
     } finally {
       setCleaningOrphans(false);
     }
+  };
+
+  const cleanOrphans = () => setConfirmAction({ kind: "orphans" });
+
+  const runConfirmedAction = async () => {
+    const action = confirmAction;
+    setConfirmAction(null);
+    if (action?.kind === "storage") await performStorageAction(action.row);
+    if (action?.kind === "orphans") await performCleanOrphans();
   };
 
   const tbaConnected = tbaState.lastTest?.ok || tbaState.configured;
@@ -212,7 +226,16 @@ export function SettingsView() {
 
       <div className="view-body">
         <div className="form-page">
-          <div className="form-sec">
+          <nav className="settings-nav" aria-label="Settings sections">
+            <a href="#settings-scouting">Scouting</a>
+            <a href="#settings-appearance">Appearance</a>
+            <a href="#settings-tba">TBA</a>
+            <a href="#settings-model">Model</a>
+            <a href="#settings-inference">Inference</a>
+            <a href="#settings-storage">Storage</a>
+            <a href="#settings-about">About</a>
+          </nav>
+          <div className="form-sec" id="settings-scouting">
             <div className="t">Scouting</div>
             <div className="d">Your team number drives the next-match view on Overview and the planner&apos;s quick picks. Saved in this browser only.</div>
             <label className="field" style={{ maxWidth: 240 }}>
@@ -232,19 +255,19 @@ export function SettingsView() {
             </label>
           </div>
 
-          <div className="form-sec">
+          <div className="form-sec" id="settings-appearance">
             <div className="t">Appearance</div>
             <div className="d">Saved in this browser only.</div>
-            <label className="field" style={{ maxWidth: 240 }}>
+            <div className="field" style={{ maxWidth: 240 }}>
               <span className="l">Theme</span>
-              <Segmented value={theme} onChange={setTheme} items={[
+              <Segmented label="Theme" value={theme} onChange={setTheme} items={[
                 { id: "dark", label: "Dark" },
                 { id: "light", label: "Light" },
               ]} />
-            </label>
+            </div>
           </div>
 
-          <div className="form-sec">
+          <div className="form-sec" id="settings-tba">
             <div className="t">The Blue Alliance</div>
             <div className="d">Schedules, teams, and scores come from the TBA read API.</div>
             <div className="col" style={{ gap: 12 }}>
@@ -255,8 +278,9 @@ export function SettingsView() {
                   type="password"
                   value={tbaKey}
                   placeholder={tbaState.configured ? "Saved locally · enter a new key to replace" : "Paste your TBA read API key"}
-                  onChange={(e) => setTbaKey(e.target.value)}
-                />
+                onChange={(e) => setTbaKey(e.target.value)}
+              />
+              {tbaKey.trim() && <span className="help" style={{ color: "var(--warn)" }}>Unsaved key — save it, test it, or sync now.</span>}
                 <span className="help">From your account at thebluealliance.com/account</span>
               </label>
               <div className="row">
@@ -282,16 +306,16 @@ export function SettingsView() {
             </div>
           </div>
 
-          <div className="form-sec">
-            <div className="t">Model</div>
-            <div className="d">The local ONNX model used for robot detection.</div>
+          <div className="form-sec" id="settings-model">
+            <div className="t">Recorded-match detector</div>
+            <div className="d">{modelInfo.detectors?.find((detector) => detector.id === modelInfo.default_detector)?.name || "Local ONNX model"}</div>
             <div className="row">
               <Status kind={modelInfo.model_exists ? "ok" : "warn"}>{modelInfo.model_exists ? "model found" : "model missing"}</Status>
               <span className="muted mono" style={{ fontSize: 11.5 }}>{modelInfo.model_path}</span>
             </div>
           </div>
 
-          <div className="form-sec">
+          <div className="form-sec" id="settings-inference">
             <div className="t">Inference defaults</div>
             <div className="d">Starting values for new tracking jobs — each job can override them.</div>
             <div className="form-grid">
@@ -322,7 +346,9 @@ export function SettingsView() {
               <label className="field">
                 <span className="l">FPS cap</span>
                 <select className="input" value={inferenceDefaults.max_fps} onChange={(e) => setInferenceDefaults((p) => ({ ...p, max_fps: +e.target.value }))}>
-                  <option value={20}>20 fps (recommended)</option>
+                  <option value={5}>5 fps</option>
+                  <option value={10}>10 fps</option>
+                  <option value={20}>20 fps</option>
                   <option value={30}>30 fps</option>
                   <option value={60}>60 fps</option>
                 </select>
@@ -330,7 +356,7 @@ export function SettingsView() {
             </div>
           </div>
 
-          <div className="form-sec">
+          <div className="form-sec danger-zone" id="settings-storage">
             <div style={{ display: "flex", alignItems: "start", justifyContent: "space-between", gap: 16 }}>
               <div>
                 <div className="t">Storage</div>
@@ -365,7 +391,7 @@ export function SettingsView() {
             </table>
           </div>
 
-          <div className="form-sec">
+          <div className="form-sec" id="settings-about">
             <div className="t">About</div>
             <div className="kv" style={{ marginTop: 10 }}>
               <span className="k">App</span><span className="v">AnyView</span>
@@ -376,6 +402,17 @@ export function SettingsView() {
           </div>
         </div>
       </div>
+      <ConfirmDialog
+        open={Boolean(confirmAction)}
+        danger
+        title={confirmAction?.kind === "storage" ? `Clean ${confirmAction.row.label}?` : "Remove unused artifacts?"}
+        description={confirmAction?.kind === "storage"
+          ? "This permanently removes every file in this workspace folder. Current jobs may need to regenerate their outputs."
+          : "Unreferenced uploads and generated outputs will be deleted. Files used by current jobs and cached matches are preserved."}
+        confirmLabel={confirmAction?.kind === "storage" ? "Clean folder" : "Remove unused"}
+        onCancel={() => setConfirmAction(null)}
+        onConfirm={runConfirmedAction}
+      />
     </>
   );
 }

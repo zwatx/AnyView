@@ -48,13 +48,18 @@ export function TeamChip({ num, alliance }) {
   );
 }
 
-// Alliance lineup as team-number links (red/blue tinted).
-export function AllianceRow({ alliance, teams }) {
+// Alliance lineup as team-number links (red/blue tinted). `highlight` marks
+// one team (usually the scout's own) without changing the alliance color.
+export function AllianceRow({ alliance, teams, highlight }) {
   return (
     <span className={`alliance ${alliance}`}>
       {teams.map((n, i) => (
         <React.Fragment key={`${n}-${i}`}>
-          <Link className="team-link" to={`/teams/${n}`} onClick={(e) => e.stopPropagation()}>{n}</Link>
+          <Link
+            className={`team-link ${n === highlight ? "mine" : ""}`}
+            to={`/teams/${n}`}
+            onClick={(e) => e.stopPropagation()}
+          >{n}</Link>
           {i < teams.length - 1 && <span className="mid">·</span>}
         </React.Fragment>
       ))}
@@ -130,7 +135,7 @@ export function Checkbox({ checked, onChange, children }) {
       <span className="bx" aria-hidden="true">
         <Icon name="check" size={10} strokeWidth={2.2} />
       </span>
-      {children}
+      <span>{children}</span>
     </label>
   );
 }
@@ -160,6 +165,68 @@ export function Empty({ title, sub, icon = "info", action }) {
   );
 }
 
+export function LoadingState({ label = "Loading…" }) {
+  return (
+    <div className="loading-state" role="status" aria-live="polite">
+      <span className="loading-state-spinner" aria-hidden="true" />
+      <span>{label}</span>
+    </div>
+  );
+}
+
+export function ConfirmDialog({
+  open,
+  title,
+  description,
+  confirmLabel = "Confirm",
+  cancelLabel = "Cancel",
+  danger = false,
+  busy = false,
+  onConfirm,
+  onCancel,
+}) {
+  const dialogRef = React.useRef(null);
+  const cancelRef = React.useRef(null);
+  const titleId = React.useId();
+  const descriptionId = React.useId();
+
+  React.useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (open && !dialog.open) {
+      dialog.showModal();
+      window.requestAnimationFrame(() => cancelRef.current?.focus());
+    } else if (!open && dialog.open) {
+      dialog.close();
+    }
+  }, [open]);
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="confirm-dialog"
+      aria-labelledby={titleId}
+      aria-describedby={descriptionId}
+      onCancel={(event) => { event.preventDefault(); if (!busy) onCancel(); }}
+      onClick={(event) => { if (event.target === event.currentTarget && !busy) onCancel(); }}
+    >
+      <div className="confirm-dialog-body">
+        <Icon name={danger ? "warn" : "info"} size={18} />
+        <div>
+          <h2 id={titleId}>{title}</h2>
+          <p id={descriptionId}>{description}</p>
+        </div>
+      </div>
+      <div className="confirm-dialog-actions">
+        <button ref={cancelRef} type="button" className="btn" disabled={busy} onClick={onCancel}>{cancelLabel}</button>
+        <button type="button" className={`btn ${danger ? "danger" : "primary"}`} disabled={busy} onClick={onConfirm}>
+          {busy ? "Working…" : confirmLabel}
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
 // Dashed note for "this needs tracking/inference first" states.
 export function Note({ icon = "bot", title, detail, action }) {
   return (
@@ -174,10 +241,11 @@ export function Note({ icon = "bot", title, detail, action }) {
   );
 }
 
-// Flat section: title row over a hairline, content underneath.
-export function Section({ title, meta, tail, children }) {
+// Section: title row over a hairline, content underneath. Flat by default;
+// `className="tile"` lifts it onto a rounded dashboard surface.
+export function Section({ title, meta, tail, className, children }) {
   return (
-    <section className="sec">
+    <section className={className ? `sec ${className}` : "sec"}>
       <div className="sec-head">
         <h2>{title}</h2>
         {meta && <span className="meta">{meta}</span>}
@@ -185,5 +253,39 @@ export function Section({ title, meta, tail, children }) {
       </div>
       {children}
     </section>
+  );
+}
+
+// Sibling pages that share one navigation area (e.g. Matches / Events).
+// Real links with history entries, unlike the in-page LinkTabs.
+const AREAS = {
+  matches: [
+    { to: "/matches", label: "Schedule", routes: ["matches"] },
+    { to: "/events", label: "Events", routes: ["events", "event", "event-tab"] },
+  ],
+  teams: [
+    { to: "/teams", label: "Teams", routes: ["teams"] },
+    { to: "/heatmaps", label: "Heatmaps", routes: ["heatmaps"] },
+  ],
+  analysis: [
+    { to: "/jobs", label: "Jobs", routes: ["jobs"] },
+    { to: "/watchers", label: "Stream watchers", routes: ["watchers"] },
+    { to: "/calibrations", label: "Calibrations", routes: ["calibrations"] },
+  ],
+};
+
+export function AreaTabs({ area, current }) {
+  const items = AREAS[area] || [];
+  return (
+    <nav className="area-tabs" aria-label="Section pages">
+      {items.map((item) => {
+        const active = item.routes.includes(current);
+        return (
+          <Link key={item.to} to={item.to} className={active ? "active" : ""} aria-current={active ? "page" : undefined}>
+            {item.label}
+          </Link>
+        );
+      })}
+    </nav>
   );
 }

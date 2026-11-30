@@ -26,6 +26,7 @@ export const isHistoricalJob = (job) =>
   job.status === "complete" || job.status === "failed" || job.status === "cancelled";
 
 export function hasJobCalibration(job) {
+  if (job?.params?.auto_calibration?.main) return true;
   const value = String(job?.calibration || job?.calibration_id || job?.params?.calibration_id || "").trim().toLowerCase();
   return !!value && !["none", "remote", "null", "undefined", "no top-down", "unpaired"].includes(value);
 }
@@ -66,19 +67,19 @@ export function rebuiltPhaseAt(t, m) {
   const clamped = Math.min(REBUILT_TIMING.total, Math.max(0, t));
   const segment = REBUILT_CUMULATIVE.find((seg) => clamped < seg.end) || REBUILT_CUMULATIVE[REBUILT_CUMULATIVE.length - 1];
   const seed = autoSeedForMatch(m);
+  const firstActive = seed ? (seed === "red" ? "blue" : "red") : normalizeAutoWinner(m?.first_active);
   let redActive = false;
   let blueActive = false;
   if (segment.id === "auto" || segment.id === "transition" || segment.id === "endgame") {
     redActive = true;
     blueActive = true;
   } else if (segment.id.startsWith("shift")) {
-    if (seed) {
+    if (firstActive) {
       const oddShift = segment.id === "shift1" || segment.id === "shift3";
-      redActive = seed === "red" ? !oddShift : oddShift;
+      redActive = firstActive === "red" ? oddShift : !oddShift;
       blueActive = !redActive;
     } else {
-      // A tied/missing autonomous result cannot establish the shift order.
-      // Keep it tri-state so ambiguous samples match neither active filter.
+      // Keep ambiguous samples out of both active and inactive filters.
       redActive = null;
       blueActive = null;
     }
@@ -91,7 +92,7 @@ export function rebuiltPhaseAt(t, m) {
     redActive,
     blueActive,
     seed,
-    nextActive: seed ? (seed === "red" ? "blue" : "red") : null,
+    nextActive: firstActive,
   };
 }
 
@@ -170,7 +171,7 @@ export function mapWatchBot(bot) {
     url: bot.stream_url,
     event: bot.event_key,
     status: runner?.state || bot.status || "idle",
-    error: runner?.error || null,
+    error: runner?.error || bot.last_error || null,
     running: !!runner,
     frames_read: runner?.frames_read || 0,
     last_robot_count: runner?.last_robot_count ?? null,
@@ -208,16 +209,16 @@ function mapSnapshot(snapshot) {
       request_id: job.request_id,
       watch_bot_id: params.watch_bot_id || null,
       filename: displaySourceName(sourcePath),
-      source_path: sourcePath,
       source: job.source_type || job.source || "remote",
       event: job.event_key,
       match: job.match_key || "unpaired",
-      calibration: calibrationId || "none",
+      calibration: calibrationId || (params.auto_calibration?.main ? "Automatic AprilTags" : "none"),
       calibration_id: calibrationId,
       model: job.model_id || "onnx-local",
       status: normalizeJobStatus(job.status),
       progress: Number(job.progress || 0),
       started: job.started_at || job.created_at || null,
+      completed: job.completed_at || null,
       error: job.error,
       params,
       has_detections: Number(params.total_detections || 0) > 0,
@@ -318,15 +319,19 @@ function mapSnapshot(snapshot) {
     // Snapshot rows ship the raw *_json columns; /api/calibrations ships parsed arrays.
     const imagePoints = cal.image_points || parseJson(cal.image_points_json, []);
     const fieldPoints = cal.field_points || parseJson(cal.field_points_json, []);
+    const projection = parseJson(cal.homography_json, null);
     return {
       id: cal.calibration_id,
       venue: cal.event_key || "Unassigned event",
       camera: cal.camera_label,
+      camera_role: projection?.camera_role === "side" ? "side" : "main",
       event_id: cal.event_key,
       points: imagePoints.length,
       image_points: imagePoints,
       field_points: fieldPoints,
-      homography: parseJson(cal.homography_json, null),
+      homography: projection?.matrix || projection,
+      tag_fit: projection?.tag_fit || null,
+      field_x_range: projection?.field_x_range || null,
       section_of_interest: cal.section_of_interest || parseJson(cal.section_of_interest_json, null),
       rms: cal.rms_error,
       created: cal.created_at || "local",
@@ -661,6 +666,10 @@ export function useDetections(jobId) {
     jobId,
     jobId ? `/api/jobs/${encodeURIComponent(jobId)}/detections` : null,
   );
+}
+
+export function useShiftOrder(jobId) {
+  return useApiResource(jobId, jobId ? `/api/jobs/${encodeURIComponent(jobId)}/shift-order` : null);
 }
 
 // ─── Identity (risk events, segments, evidence for the review UI) ──

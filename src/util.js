@@ -1,5 +1,12 @@
 // src/util.js — shared formatting helpers
 
+// Synced teams without a nickname carry their key ("frc4191") as the name;
+// don't repeat the number back. Returns "" when there's no real nickname.
+export function teamNickname(team, num) {
+  const name = team?.name;
+  return name && name !== `frc${num ?? team?.num}` ? name : "";
+}
+
 export function fmtTime(s) {
   const sec = Math.max(0, s);
   const mm = Math.floor(sec / 60);

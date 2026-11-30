@@ -5,7 +5,7 @@ import { toast } from "sonner";
 import { Icon } from "../icons.jsx";
 import { Link } from "../router.jsx";
 import { apiGet, apiPost, apiDelete } from "../api.js";
-import { StatusOf, Empty } from "../primitives.jsx";
+import { StatusOf, Empty, ConfirmDialog, AreaTabs } from "../primitives.jsx";
 import { useData, useWatchBots } from "../store.jsx";
 import { formatLogTime, normalizeLogLevel, formatJobTime } from "../util.js";
 
@@ -13,11 +13,12 @@ export function WatchersView() {
   const { bots, loading, refresh } = useWatchBots(2000);
   return (
     <>
+      <AreaTabs area="analysis" current="watchers" />
       <div className="view-head">
         <div>
           <h1>Stream watchers</h1>
           <div className="lede">
-            A watcher monitors a live stream, detects match starts, and records + runs robot inference on each match as it happens
+            A watcher follows a live stream, detects each match start, and records and analyzes the match as it happens.
           </div>
         </div>
         <div className="tail">
@@ -31,7 +32,7 @@ export function WatchersView() {
           <Empty
             icon="bot"
             title="No watchers yet"
-            sub="Point one at a Twitch, YouTube Live, or RTSP stream and every match gets recorded and tracked automatically as it starts."
+            sub="Point one at a Twitch, YouTube Live, or RTSP stream and each match is recorded and analyzed as it starts."
             action={<Link className="btn primary" to="/track?source=watch">Deploy a watcher</Link>}
           />
         ) : (
@@ -73,14 +74,18 @@ function BotsTable({ bots, refresh }) {
   const data = useData();
   const [openLogs, setOpenLogs] = React.useState(null);
   const [busyBot, setBusyBot] = React.useState(null);
+  const [deleteBot, setDeleteBot] = React.useState(null);
 
   const botAction = async (bot, action) => {
+    if (action === "delete") setDeleteBot(null);
     setBusyBot(bot.id);
     try {
-      if (action === "delete") await apiDelete(`/api/watch-bots/${encodeURIComponent(bot.id)}`);
-      else await apiPost(`/api/watch-bots/${encodeURIComponent(bot.id)}/${action}`);
-      if (action === "start") toast.success(`${bot.name} is watching`);
-      if (action === "stop") toast.success(`${bot.name} stopped`);
+      const result = action === "delete"
+        ? await apiDelete(`/api/watch-bots/${encodeURIComponent(bot.id)}`)
+        : await apiPost(`/api/watch-bots/${encodeURIComponent(bot.id)}/${action}`);
+      if (action === "start") toast.info(`${bot.name} is connecting`, { description: "The status will change to watching after the stream opens." });
+      if (action === "stop" && result.stopping) toast.info(`${bot.name} is still stopping`, { description: "The active frame read or capture is finishing." });
+      if (action === "stop" && !result.stopping) toast.success(`${bot.name} stopped`);
       if (action === "delete") toast.success(`${bot.name} deleted`);
       refresh();
       data.refresh();
@@ -92,7 +97,8 @@ function BotsTable({ bots, refresh }) {
   };
 
   return (
-    <table className="tbl" style={{ marginTop: 4 }}>
+    <>
+    <table className="tbl" style={{ marginTop: 4 }} tabIndex={0} aria-label="Stream watchers; scroll horizontally for more columns">
       <thead><tr>
         <th>Name</th>
         <th>Source</th>
@@ -106,7 +112,7 @@ function BotsTable({ bots, refresh }) {
       <tbody>
         {bots.map((b) => (
           <React.Fragment key={b.id}>
-            <tr className="rowlink" onClick={() => setOpenLogs(openLogs === b.id ? null : b.id)}>
+            <tr>
               <td>
                 <button
                   type="button"
@@ -152,7 +158,7 @@ function BotsTable({ bots, refresh }) {
                       <Icon name="play" size={10} /> Watch
                     </button>
                   )}
-                  <button className="btn sm ghost danger" aria-label={`Delete watch bot ${b.name}`} disabled={busyBot === b.id} onClick={() => botAction(b, "delete")}>
+                  <button className="btn sm ghost danger" aria-label={`Delete watch bot ${b.name}`} disabled={busyBot === b.id} onClick={() => setDeleteBot(b)}>
                     <Icon name="trash" size={10} />
                   </button>
                 </div>
@@ -169,5 +175,16 @@ function BotsTable({ bots, refresh }) {
         ))}
       </tbody>
     </table>
+    <ConfirmDialog
+      open={Boolean(deleteBot)}
+      danger
+      busy={Boolean(deleteBot && busyBot === deleteBot.id)}
+      title={`Delete ${deleteBot?.name || "this watcher"}?`}
+      description="The watcher configuration will be removed. Existing captured tracking jobs are preserved."
+      confirmLabel="Delete watcher"
+      onCancel={() => setDeleteBot(null)}
+      onConfirm={() => deleteBot && botAction(deleteBot, "delete")}
+    />
+    </>
   );
 }

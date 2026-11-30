@@ -8,6 +8,7 @@
 import React from "react";
 import { Icon } from "./icons.jsx";
 import { useData } from "./store.jsx";
+import { teamNickname } from "./util.js";
 
 const FOCUSABLE_SELECTOR = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
@@ -385,14 +386,14 @@ export function TeamPicker({ value, onChange, placeholder = "Pick a team…", ex
       renderRow={(t) => (
         <span className="pk-row">
           <span className="mono pk-strong">{t.num}</span>
-          <span className="pk-name">{t.name}</span>
+          <span className="pk-name">{teamNickname(t)}</span>
           <span className="pk-tail pk-dim">{t.city}</span>
         </span>
       )}
       renderValue={(t) => (
         <span className="pk-row">
           <span className="mono pk-strong">{t.num}</span>
-          <span className="pk-name">{t.name}</span>
+          <span className="pk-name">{teamNickname(t)}</span>
         </span>
       )}
       {...rest}

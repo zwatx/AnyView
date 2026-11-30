@@ -6,9 +6,10 @@ import { Icon } from "../icons.jsx";
 import { Link, useRoute } from "../router.jsx";
 import { apiDelete, apiPost } from "../api.js";
 import {
-  AllianceRow, ScoreCell, StatusOf, Meter, Empty, Segmented, LinkTabs,
+  AllianceRow, ScoreCell, StatusOf, Meter, Empty, LoadingState, Segmented, LinkTabs, ConfirmDialog, AreaTabs,
 } from "../primitives.jsx";
 import { useData } from "../store.jsx";
+import { teamNickname } from "../util.js";
 import { CalibrationsTable } from "./calibration.jsx";
 
 // Toggle followed on the backend; the snapshot poll picks up the new state.
@@ -49,7 +50,7 @@ function FollowStar({ event, size = 13 }) {
     <button
       className="btn sm ghost"
       aria-label={event.followed ? `Unfollow ${event.name}` : `Follow ${event.name}`}
-      style={{ padding: "2px 5px", color: event.followed ? "var(--accent)" : "var(--muted)" }}
+      style={{ padding: "2px 5px", color: event.followed ? "var(--accent)" : "var(--text-3)" }}
       title={event.followed ? "Unfollow — hide from lists and pickers" : "Follow — show in lists and pickers"}
       onClick={(e) => { e.stopPropagation(); setFollowed(event, !event.followed); }}
     >
@@ -60,7 +61,7 @@ function FollowStar({ event, size = 13 }) {
 
 export function EventsView() {
   const data = useData();
-  const { query, setQuery, navigate } = useRoute();
+  const { query, setQuery } = useRoute();
   const followed = data.followedEvents;
   const withData = data.events.filter((e) => e.matches_played > 0);
   // Before anything is followed there is no "following" list to show, so
@@ -69,12 +70,21 @@ export function EventsView() {
     ? query.filter
     : followed.length ? "following" : "all";
   const q = (query.q || "").trim().toLowerCase();
+  const sort = ["date", "name", "status"].includes(query.sort) ? query.sort : "date";
   const matchesQuery = (e) =>
     !q || e.name.toLowerCase().includes(q) || e.code.toLowerCase().includes(q) || e.city.toLowerCase().includes(q);
-  const items = (filter === "following" ? followed : filter === "data" ? withData : data.events).filter(matchesQuery);
+  const items = (filter === "following" ? followed : filter === "data" ? withData : data.events)
+    .filter(matchesQuery)
+    .slice()
+    .sort((a, b) => {
+      if (sort === "name") return a.name.localeCompare(b.name);
+      if (sort === "status") return String(a.status).localeCompare(String(b.status)) || String(b.start).localeCompare(String(a.start));
+      return String(b.start).localeCompare(String(a.start));
+    });
 
   return (
     <>
+      <AreaTabs area="matches" current="events" />
       <div className="view-head">
         <div>
           <h1>Events</h1>
@@ -83,6 +93,7 @@ export function EventsView() {
       </div>
       <div className="filterbar">
         <Segmented
+          label="Event filter"
           value={filter}
           onChange={(v) => setQuery({ filter: v })}
           items={[
@@ -94,10 +105,17 @@ export function EventsView() {
         <input
           className="input"
           style={{ width: 220 }}
+          aria-label="Find an event"
           placeholder="Find an event…"
           value={query.q || ""}
           onChange={(e) => setQuery({ q: e.target.value || null })}
         />
+        <select className="input compact-select" aria-label="Sort events" value={sort}
+          onChange={(e) => setQuery({ sort: e.target.value === "date" ? null : e.target.value })}>
+          <option value="date">Newest date</option>
+          <option value="name">Event name</option>
+          <option value="status">Status</option>
+        </select>
       </div>
       <div className="view-body">
         {items.length === 0 ? (
@@ -111,11 +129,11 @@ export function EventsView() {
             </button>}
           />
         ) : (
-          <table className="tbl">
+          <table className="tbl" tabIndex={0} aria-label="Events directory; scroll horizontally for more columns">
             <thead><tr>
-              <th style={{ width: 36 }} />
               <th style={{ width: 80 }}>Code</th>
               <th>Event</th>
+              <th style={{ width: 76 }}>Follow</th>
               <th style={{ width: 160 }}>Dates</th>
               <th style={{ width: 70 }}>Teams</th>
               <th style={{ width: 150 }}>Matches played</th>
@@ -123,13 +141,13 @@ export function EventsView() {
             </tr></thead>
             <tbody>
               {items.map((e) => (
-                <tr key={e.id} className="rowlink" onClick={() => navigate(`/events/${e.id}`)}>
-                  <td><FollowStar event={e} /></td>
+                <tr key={e.id}>
                   <td><Link className="mono primary" to={`/events/${e.id}`} onClick={(ev) => ev.stopPropagation()}>{e.code}</Link></td>
                   <td>
                     <div className="primary" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{e.name}</div>
                     <div className="sub">{[e.venue, e.city].filter(Boolean).join(" · ")}</div>
                   </td>
+                  <td><FollowStar event={e} /></td>
                   <td><span className="mono muted">{e.start}{e.end !== e.start ? ` → ${e.end.slice(5)}` : ""}</span></td>
                   <td><span className="mono">{e.teams || <span className="dash">—</span>}</span></td>
                   <td>
@@ -157,10 +175,13 @@ export function EventDetailView({ eventKey, tab }) {
   const data = useData();
   const setFollowed = useFollowEvent();
   const [syncing, setSyncing] = React.useState(false);
+  const [confirmClear, setConfirmClear] = React.useState(false);
+  const actionsRef = React.useRef(null);
+  const actionsSummaryRef = React.useRef(null);
   const ev = data.getEvent(eventKey);
   const all = data.matchesOf(eventKey);
   if (!ev) {
-    if (data.loading) return null;
+    if (data.loading) return <LoadingState label="Loading event…" />;
     return <Empty title="Event not found" action={<Link className="btn" to="/events">All events</Link>} />;
   }
 
@@ -170,16 +191,18 @@ export function EventDetailView({ eventKey, tab }) {
   const eventMatchIds = new Set(all.map((m) => m.id));
   const eventJobs = data.jobs.filter((j) => j.event === ev.id || eventMatchIds.has(j.match)).length;
   const hasData = ev.matches_total > 0 || eventJobs > 0 || eventCals.length > 0;
+  const clearParts = [
+    ev.matches_total && `${ev.matches_total} matches`,
+    eventJobs && `${eventJobs} tracking job${eventJobs === 1 ? "" : "s"} with robot tracks`,
+    eventCals.length && `${eventCals.length} calibration${eventCals.length === 1 ? "" : "s"}`,
+    "the team list",
+  ].filter(Boolean);
+  const clearSummary = clearParts.length > 1
+    ? `${clearParts.slice(0, -1).join(", ")}, and ${clearParts.at(-1)}`
+    : clearParts[0];
 
   const clearAllData = async () => {
-    const parts = [
-      ev.matches_total && `${ev.matches_total} matches`,
-      eventJobs && `${eventJobs} tracking job${eventJobs === 1 ? "" : "s"} (with all robot tracks)`,
-      eventCals.length && `${eventCals.length} calibration${eventCals.length === 1 ? "" : "s"}`,
-      "the team list",
-    ].filter(Boolean);
-    const summary = parts.length > 1 ? `${parts.slice(0, -1).join(", ")}, and ${parts.at(-1)}` : parts[0];
-    if (!window.confirm(`Delete ALL data for ${ev.code}?\n\nThis removes ${summary}. Robot tracks and output files are permanently deleted. This cannot be undone — you'd need to re-sync and re-track.`)) return;
+    setConfirmClear(false);
     try {
       const res = await apiDelete(`/api/events/${ev.id}/data`);
       toast.success(`Cleared all ${ev.code} data`, {
@@ -228,19 +251,31 @@ export function EventDetailView({ eventKey, tab }) {
           >
             <Icon name={ev.followed ? "starfill" : "star"} size={12} /> {ev.followed ? "Following" : "Follow"}
           </button>
-          <a className="btn" href={`https://www.thebluealliance.com/event/${ev.id}`} target="_blank" rel="noopener noreferrer">
-            <Icon name="open" size={12} /> Open on TBA
-          </a>
-          <button className="btn" onClick={resync} disabled={syncing}>
-            <Icon name="reload" size={12} /> {syncing ? "Syncing…" : "Re-sync schedule"}
-          </button>
-          {hasData && (
-            <button className="btn danger" onClick={clearAllData} title="Permanently delete everything for this event: schedule, teams, calibrations, and all tracking jobs">
-              <Icon name="trash" size={12} /> Clear all data
-            </button>
-          )}
+          <details ref={actionsRef} className="actions-menu"
+            onKeyDown={(event) => {
+              if (event.key !== "Escape") return;
+              event.preventDefault();
+              actionsRef.current?.removeAttribute("open");
+              actionsSummaryRef.current?.focus();
+            }}>
+            <summary ref={actionsSummaryRef} className="btn">More <Icon name="chevr" size={10} /></summary>
+            <div className="actions-menu-pop">
+              <a aria-label="Open event on The Blue Alliance" href={`https://www.thebluealliance.com/event/${ev.id}`} target="_blank" rel="noopener noreferrer"
+                onClick={() => actionsRef.current?.removeAttribute("open")}>
+                <Icon name="open" size={12} /> Open on TBA
+              </a>
+              <button type="button" aria-label="Re-sync event schedule" onClick={() => { actionsRef.current?.removeAttribute("open"); resync(); }} disabled={syncing}>
+                <Icon name="reload" size={12} /> {syncing ? "Syncing…" : "Re-sync schedule"}
+              </button>
+              {hasData && (
+                <button type="button" className="danger" aria-label="Clear all event data" onClick={() => { actionsRef.current?.removeAttribute("open"); setConfirmClear(true); }}>
+                  <Icon name="trash" size={12} /> Clear all data
+                </button>
+              )}
+            </div>
+          </details>
           <Link className="btn primary" to={`/track?event=${ev.id}`}>
-            <Icon name="plus" size={12} /> Track match
+            <Icon name="plus" size={12} /> Analyze a match
           </Link>
         </div>
       </div>
@@ -271,7 +306,13 @@ export function EventDetailView({ eventKey, tab }) {
       {tab === "matches" && <EventMatchesTab all={all} />}
       {tab === "teams" && <EventTeamsTab all={all} eventTeams={eventTeams} />}
       {tab === "calibrations" && (
-        <div className="view-body"><CalibrationsTable rows={eventCals} /></div>
+        <div className="view-body">
+          <div className="coverage-line">
+            <strong>{eventCals.some((cal) => cal.verified) ? "Verified calibration available" : "Verify a calibration before competition use"}</strong>
+            <span>Tracking jobs use the camera/event calibration you explicitly select; lower fit error is better.</span>
+          </div>
+          <CalibrationsTable rows={eventCals} />
+        </div>
       )}
       {tab === "rankings" && (
         <div className="view-body">
@@ -281,12 +322,21 @@ export function EventDetailView({ eventKey, tab }) {
       {!["matches", "teams", "calibrations", "rankings"].includes(tab) && (
         <div className="view-body"><Empty title="Unknown tab" /></div>
       )}
+      <ConfirmDialog
+        open={confirmClear}
+        danger
+        title={`Clear all ${ev.code} data?`}
+        description={`This permanently removes ${clearSummary}. You will need to re-sync and re-track the event to recover it.`}
+        confirmLabel="Clear event data"
+        onCancel={() => setConfirmClear(false)}
+        onConfirm={clearAllData}
+      />
     </>
   );
 }
 
 function EventMatchesTab({ all }) {
-  const { query, setQuery, navigate } = useRoute();
+  const { query, setQuery } = useRoute();
   const filter = ["tracked", "untracked", "upcoming"].includes(query.show) ? query.show : "all";
   const filtered = all.filter((m) => {
     if (filter === "tracked") return m.tracked;
@@ -299,6 +349,7 @@ function EventMatchesTab({ all }) {
     <>
       <div className="filterbar">
         <Segmented
+          label="Match filter"
           value={filter}
           onChange={(v) => setQuery({ show: v === "all" ? null : v })}
           items={[
@@ -313,7 +364,7 @@ function EventMatchesTab({ all }) {
         {filtered.length === 0 ? (
           <Empty title="No matches in this view" sub="Choose another tracking filter to see the event schedule." />
         ) : (
-        <table className="tbl">
+        <table className="tbl" tabIndex={0} aria-label="Event matches; scroll horizontally for more columns">
           <thead><tr>
             <th style={{ width: 76 }}>Match</th>
             <th style={{ width: 140 }}>Time</th>
@@ -325,7 +376,7 @@ function EventMatchesTab({ all }) {
           </tr></thead>
           <tbody>
             {filtered.map((m) => (
-              <tr key={m.id} className="rowlink" onClick={() => navigate(`/matches/${m.id}`)}>
+              <tr key={m.id}>
                 <td><Link className="mono primary" to={`/matches/${m.id}`} onClick={(e) => e.stopPropagation()}>{m.label}</Link></td>
                 <td><span className="mono muted">{m.time}</span></td>
                 <td><AllianceRow alliance="red" teams={m.red} /></td>
@@ -349,10 +400,13 @@ function EventMatchesTab({ all }) {
 
 function EventTeamsTab({ all, eventTeams }) {
   const data = useData();
-  const { navigate } = useRoute();
+  const sortedTeams = [...eventTeams].sort((a, b) => {
+    const trackedFor = (num) => all.filter((m) => m.tracked && (m.red.includes(num) || m.blue.includes(num))).length;
+    return trackedFor(a) - trackedFor(b) || a - b;
+  });
   return (
     <div className="view-body">
-      <table className="tbl">
+      <table className="tbl" tabIndex={0} aria-label="Event teams; scroll horizontally for more columns">
         <thead><tr>
           <th style={{ width: 80 }}>Team</th>
           <th>Name</th>
@@ -361,15 +415,16 @@ function EventTeamsTab({ all, eventTeams }) {
           <th style={{ width: 130 }}>Tracked</th>
         </tr></thead>
         <tbody>
-          {eventTeams.map((num) => {
+          {sortedTeams.map((num) => {
             const t = data.getTeam(num);
             if (!t) return null;
             const played = all.filter((m) => m.red.includes(num) || m.blue.includes(num));
             const tracked = played.filter((m) => m.tracked);
+            const firstMissing = played.find((m) => m.played && !m.tracked);
             return (
-              <tr key={num} className="rowlink" onClick={() => navigate(`/teams/${num}`)}>
+              <tr key={num}>
                 <td><Link className="mono primary" to={`/teams/${num}`} onClick={(e) => e.stopPropagation()}>{t.num}</Link></td>
-                <td>{t.name}</td>
+                <td>{teamNickname(t) || <span className="dash">—</span>}</td>
                 <td className="muted">{t.city}</td>
                 <td><span className="mono">{played.length}</span></td>
                 <td>
@@ -377,6 +432,7 @@ function EventTeamsTab({ all, eventTeams }) {
                     <Meter value={tracked.length / Math.max(1, played.length)} tone="ok" width={56} />
                     <span className="v">{tracked.length}/{played.length}</span>
                   </div>
+                  {firstMissing && <Link className="link accent" to={`/track?match=${firstMissing.id}`}>Analyze next</Link>}
                 </td>
               </tr>
             );

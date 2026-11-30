@@ -5,16 +5,18 @@ import { toast } from "sonner";
 import { Icon } from "../icons.jsx";
 import { Link, useRoute } from "../router.jsx";
 import { apiGet, apiPost, apiDelete } from "../api.js";
-import { StatusOf, Meter, Empty, Segmented, Section } from "../primitives.jsx";
+import { StatusOf, Meter, Empty, LoadingState, Segmented, Section, ConfirmDialog, AreaTabs, Note } from "../primitives.jsx";
 import { useData, isActiveJob, hasJobCalibration } from "../store.jsx";
 import { formatLogTime, normalizeLogLevel, shortMatchKey, formatJobTime } from "../util.js";
+import { MatchFlow } from "../flow.jsx";
 
 const STATUS_FILTERS = ["processing", "queued", "complete", "failed"];
 
 export function JobsView() {
   const data = useData();
-  const { query, setQuery, navigate } = useRoute();
-  const status = STATUS_FILTERS.includes(query.status) ? query.status : "all";
+  const { query, setQuery } = useRoute();
+  const status = ["operational", "all", ...STATUS_FILTERS].includes(query.status) ? query.status : "operational";
+  const q = (query.q || "").trim().toLowerCase();
 
   const jobs = [...data.jobs].sort((a, b) => {
     // Active first, then most recent.
@@ -22,31 +24,43 @@ export function JobsView() {
     if (act !== 0) return act;
     return String(b.started || "").localeCompare(String(a.started || ""));
   });
-  const items = status === "all" ? jobs : jobs.filter((j) => j.status === status);
+  const statusItems = status === "all"
+    ? jobs
+    : status === "operational"
+      ? jobs.filter((j) => isActiveJob(j) || j.status === "failed")
+      : jobs.filter((j) => j.status === status);
+  const items = statusItems.filter((j) => !q
+    || j.id.toLowerCase().includes(q)
+    || j.filename.toLowerCase().includes(q)
+    || String(j.match || "").toLowerCase().includes(q)
+    || String(data.getEvent(j.event)?.code || "").toLowerCase().includes(q));
 
   return (
     <>
+      <AreaTabs area="analysis" current="jobs" />
       <div className="view-head">
         <div>
-          <h1>Tracking jobs</h1>
-          <div className="lede">Each job runs robot detection over one match video</div>
+          <h1>Analysis jobs</h1>
+          <div className="lede">Each job detects and tracks robots in one match video. Open a finished job to confirm identities and review team paths.</div>
         </div>
         <div className="tail">
-          <Link className="btn primary" to="/track">
-            <Icon name="plus" size={12} /> Track a match
-          </Link>
+          <Link className="btn primary" to="/track"><Icon name="plus" size={14} /> New analysis</Link>
         </div>
       </div>
 
       <div className="filterbar">
         <Segmented
+          label="Job status"
           value={status}
-          onChange={(v) => setQuery({ status: v === "all" ? null : v })}
+          onChange={(v) => setQuery({ status: v === "operational" ? null : v })}
           items={[
+            { id: "operational", label: "Needs attention", count: jobs.filter((j) => isActiveJob(j) || j.status === "failed").length },
             { id: "all", label: "All", count: jobs.length },
             ...STATUS_FILTERS.map((s) => ({ id: s, label: s[0].toUpperCase() + s.slice(1), count: jobs.filter((j) => j.status === s).length })),
           ]}
         />
+        <input className="input" style={{ width: 230 }} aria-label="Filter analysis jobs" placeholder="Find source, match, event, or job…"
+          value={query.q || ""} onChange={(e) => setQuery({ q: e.target.value || null })} />
         <span className="grow" />
         <span className="count">{items.length} jobs</span>
       </div>
@@ -55,23 +69,24 @@ export function JobsView() {
         {items.length === 0 ? (
           <Empty
             icon="job"
-            title={jobs.length === 0 ? "No jobs yet" : "No jobs match this filter"}
-            sub={jobs.length === 0 ? "Track a match to run robot detection over its video." : undefined}
-            action={jobs.length === 0 && <Link className="btn primary" to="/track">Track a match</Link>}
+            title={jobs.length === 0 ? "No jobs yet" : status === "operational" ? "No jobs need attention" : "No jobs match this filter"}
+            sub={jobs.length === 0 ? "Start an analysis to detect and track robots in a match video." : status === "operational" ? "Nothing is queued, processing, or failed." : undefined}
+            action={jobs.length > 0 && status === "operational" && <button className="btn" onClick={() => setQuery({ status: "all" })}>View completed jobs</button>}
           />
         ) : (
-          <table className="tbl">
+          <table className="tbl" tabIndex={0} aria-label="Analysis jobs; scroll horizontally for more columns">
             <thead><tr>
               <th style={{ width: 100 }}>Match</th>
               <th>Source</th>
               <th style={{ width: 110 }}>Status</th>
+              <th style={{ width: 120 }}>Next step</th>
               <th style={{ width: 150 }}>Progress</th>
               <th style={{ width: 110 }}>Top-down</th>
               <th style={{ width: 130 }}>Started</th>
             </tr></thead>
             <tbody>
               {items.map((j) => (
-                <tr key={j.id} className="rowlink" onClick={() => navigate(`/jobs/${j.id}`)}>
+                <tr key={j.id}>
                   <td><Link className="mono primary" to={`/jobs/${j.id}`} onClick={(e) => e.stopPropagation()}>{shortMatchKey(j.match)}</Link></td>
                   <td>
                     <div className="row" style={{ gap: 6 }}>
@@ -83,6 +98,13 @@ export function JobsView() {
                   <td>
                     <StatusOf status={j.status} />
                     {j.error && <div className="sub" style={{ color: "var(--err)" }}>{j.error}</div>}
+                  </td>
+                  <td>
+                    {j.status === "complete"
+                      ? <Link className="link accent" to={`/jobs/${j.id}/video`}>Open replay</Link>
+                      : j.status === "failed"
+                        ? <Link className="link accent" to={`/jobs/${j.id}`}>Inspect &amp; retry</Link>
+                        : <Link className="link" to={`/jobs/${j.id}`}>Monitor job</Link>}
                   </td>
                   <td>
                     <div className="cellbar">
@@ -109,6 +131,7 @@ export function JobDetailView({ id }) {
   const { navigate } = useRoute();
   const j = data.jobs.find((x) => x.id === id);
   const [actionBusy, setActionBusy] = React.useState(null);
+  const [confirmDelete, setConfirmDelete] = React.useState(false);
   const [logResult, setLogResult] = React.useState({ jobId: null, state: "loading", logs: [] });
   const [previewFailureFor, setPreviewFailureFor] = React.useState(null);
   const [trackResult, setTrackResult] = React.useState({ jobId: null, state: "loading", tracks: [], error: null });
@@ -163,7 +186,16 @@ export function JobDetailView({ id }) {
   }, [jobId, jobStatus, trackAttempt]);
 
   if (!j) {
-    if (data.loading) return null;
+    if (data.loading) return <LoadingState label="Loading job…" />;
+    if (data.error && !data.loaded) {
+      return (
+        <Empty
+          icon="warn"
+          title="Job unavailable"
+          sub="The local backend isn't responding. This page loads the job as soon as it is reachable again."
+        />
+      );
+    }
     return (
       <Empty
         title="Job not found"
@@ -223,9 +255,7 @@ export function JobDetailView({ id }) {
       toast.error("Active jobs cannot be deleted", { description: "Cancel or wait for the worker to stop first." });
       return;
     }
-    if (!window.confirm(`Delete ${j.id}?\n\nTracks, identity review data, logs, and generated outputs for this job will be permanently removed.`)) {
-      return;
-    }
+    setConfirmDelete(false);
     setActionBusy("delete");
     try {
       await apiDelete(`/api/jobs/${encodeURIComponent(j.id)}`);
@@ -244,11 +274,11 @@ export function JobDetailView({ id }) {
       <div className="view-head">
         <div>
           <h1>
-            <span className="mono">{j.id}</span>
-            <span className="sub">{j.filename}</span>
+            <span>{j.filename}</span>
           </h1>
           <div className="lede">
             <StatusOf status={j.status} />
+            <span className="mono">{j.id}</span>
             <span>Started {formatJobTime(j.started)} · {j.model}</span>
           </div>
         </div>
@@ -257,13 +287,34 @@ export function JobDetailView({ id }) {
           {j.status === "queued" && <button className="btn primary" disabled={!!actionBusy} onClick={() => runJobAction("retry")}><Icon name="play" size={12} /> {actionBusy === "retry" ? "Starting…" : "Run now"}</button>}
           {j.status === "failed" && <button className="btn primary" disabled={!!actionBusy} onClick={() => runJobAction("retry")}><Icon name="reload" size={12} /> {actionBusy === "retry" ? "Retrying…" : "Retry"}</button>}
           {j.status === "complete" && (
-            <Link className="btn primary" to={`/jobs/${j.id}/video`}>
-              <Icon name="play" size={12} /> Review
+            <Link className="btn" to={`/track?${new URLSearchParams({ from: j.id, ...(j.event ? { event: j.event } : {}) })}`}>
+              <Icon name="reload" size={12} /> Re-analyze
             </Link>
           )}
-          <button className="btn danger" disabled={!!actionBusy || isActiveJob(j)} onClick={deleteJob}><Icon name="trash" size={12} /> {actionBusy === "delete" ? "Deleting…" : "Delete"}</button>
+          {j.status === "complete" && !hasJobCalibration(j) && (
+            <Link className="btn" to={`/calibrations/new?job=${encodeURIComponent(j.id)}`}>
+              <Icon name="calibrate" size={12} /> Add calibration
+            </Link>
+          )}
+          {j.status === "complete" && (
+            <Link className="btn primary" to={`/jobs/${j.id}/video`}>
+              <Icon name="play" size={12} /> Open replay
+            </Link>
+          )}
         </div>
       </div>
+
+      <MatchFlow
+        match={data.getMatch(j.match) || data.matches.find((m) => m.key === j.match) || null}
+        job={j}
+        currentStep="analysis"
+      />
+
+      {j.status === "failed" && j.error && (
+        <div className="job-error-note" role="alert">
+          <Note icon="warn" title="Analysis failed" detail={j.error} />
+        </div>
+      )}
 
       <div className="stats">
         <div className="stat"><div className="l">Progress</div><div className="v">{Math.round(j.progress * 100)}<span className="unit">%</span></div></div>
@@ -279,8 +330,8 @@ export function JobDetailView({ id }) {
         </div>
       </div>
 
-      <div className="view-body" style={{ padding: 14 }}>
-        <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.4fr) minmax(0, 1fr)", gap: 20, alignItems: "start" }}>
+      <div className="view-body" style={{ padding: "14px var(--gutter)" }}>
+        <div className="job-detail-grid">
           <div className="col" style={{ gap: 18 }}>
             <Section title="Source video" meta={j.status === "processing" ? "processing live" : null}>
               <div style={{ padding: "10px 0 0" }}>
@@ -326,7 +377,9 @@ export function JobDetailView({ id }) {
               title="Run log"
               tail={<button className="btn sm ghost" onClick={copyRunLog}><Icon name="copy" size={11} /> Copy</button>}
             >
-              <div className="log" style={{ marginTop: 10, maxHeight: 340 }}>
+              <details className="detail-disclosure">
+                <summary>{runLog.length ? `View ${runLog.length} log entries` : "View run log"}</summary>
+                <div className="log" style={{ marginTop: 10, maxHeight: 340 }}>
                 {runLog.length > 0 ? runLog.map((l, i) => (
                   <div key={`${l.sequence || i}-${l.created_at}`}>
                     <span className="ts">{formatLogTime(l.created_at)}</span>{" "}
@@ -337,24 +390,31 @@ export function JobDetailView({ id }) {
                     {logState === "loading" ? "Loading run log…" : logState === "error" ? "Run log is unavailable for this job." : "No run log entries yet."}
                   </div>
                 )}
-              </div>
+                </div>
+              </details>
             </Section>
           </div>
 
           <div className="col" style={{ gap: 18 }}>
             <Section title="Configuration">
-              <div className="kv" style={{ padding: "10px 0 0" }}>
+              <details className="detail-disclosure">
+                <summary>View source, model, and inference settings</summary>
+                <div className="kv" style={{ padding: "10px 0 0" }}>
                 <span className="k">Source</span><span className="v">{j.source}</span>
                 <span className="k">Source path</span><span className="v">{j.filename}</span>
                 <span className="k">Match</span><span className="v">{j.match}</span>
                 <span className="k">Event</span><span className="v">{data.getEvent(j.event)?.code || "—"}</span>
                 <span className="k">Model</span><span className="v">{j.model}</span>
-                <span className="k">Calibration</span><span className="v">{hasTopDown ? j.calibration : "no top-down"}</span>
+                <span className="k">Field mapping</span><span className="v">{hasTopDown ? j.calibration : params.auto_calibration?.reason || "Video only"}</span>
+                {(params.side_calibration_ids?.length > 0 || params.auto_calibration?.sides?.length > 0) && <>
+                  <span className="k">Side views</span><span className="v">{params.side_calibration_ids?.join(", ") || params.auto_calibration.sides.length}</span>
+                  {params.side_fusion && <><span className="k">Side observations</span><span className="v">{params.side_fusion.added} used · {params.side_fusion.duplicates} duplicates skipped</span></>}
+                </>}
                 <span className="k">Working res</span><span className="v">{workingWidth || "native"}px @ {fpsCap || "source"} fps</span>
                 <span className="k">Confidence</span><span className="v">{Number(params.confidence ?? 0.5).toFixed(2)}</span>
                 <span className="k">Match detect</span><span className="v">{params.detect_match_bounds === false ? "disabled" : "enabled"}</span>
-                {j.error && (<><span className="k">Error</span><span className="v" style={{ color: "var(--err)", whiteSpace: "normal" }}>{j.error}</span></>)}
-              </div>
+                </div>
+              </details>
             </Section>
 
             {j.status === "complete" && (
@@ -420,9 +480,30 @@ export function JobDetailView({ id }) {
                 )}
               </Section>
             )}
+            <Section title="Danger zone">
+              <div className="danger-zone-row">
+                <div>
+                  <strong>Delete this analysis job</strong>
+                  <p className="help">Permanently removes tracks, identity review data, logs, and generated outputs.</p>
+                </div>
+                <button className="btn danger" disabled={!!actionBusy || isActiveJob(j)} onClick={() => setConfirmDelete(true)}>
+                  <Icon name="trash" size={12} /> Delete job
+                </button>
+              </div>
+            </Section>
           </div>
         </div>
       </div>
+      <ConfirmDialog
+        open={confirmDelete}
+        danger
+        busy={actionBusy === "delete"}
+        title="Delete this analysis job?"
+        description="Tracks, identity review data, logs, and generated outputs will be permanently removed. This cannot be undone."
+        confirmLabel="Delete job"
+        onCancel={() => setConfirmDelete(false)}
+        onConfirm={deleteJob}
+      />
     </>
   );
 }

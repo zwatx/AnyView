@@ -13,13 +13,17 @@
 // match-relative (t = video_ts − video_offset).
 
 import React from "react";
+import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import { Link } from "../router.jsx";
+import { Icon } from "../icons.jsx";
+import { ReplayDockContext } from "../replay-dock.js";
 import { apiPost } from "../api.js";
-import { Note } from "../primitives.jsx";
+import { LoadingState, Note } from "../primitives.jsx";
 import { FieldSchematic, RobotPip } from "../field.jsx";
 import { useData, useIdentity, useRobotTracks, pathPointAt } from "../store.jsx";
 import { fmtTime } from "../util.js";
+import { MatchFlow } from "../flow.jsx";
 
 const teamNum = (key) => String(key || "").replace(/^frc/, "");
 const byRank = (a, b) => (a.rank ?? 0) - (b.rank ?? 0);
@@ -59,6 +63,7 @@ function IdrCrop({ src, alt }) {
 
 export function IdentityReviewView({ jobId }) {
   const data = useData();
+  const dock = React.useContext(ReplayDockContext);
   const job = data.jobs.find((j) => j.id === jobId);
   const complete = job?.status === "complete";
 
@@ -75,6 +80,7 @@ export function IdentityReviewView({ jobId }) {
   const [answered, setAnswered] = React.useState(() => new Set());
   const [focusIdx, setFocusIdx] = React.useState(0);
   const [busy, setBusy] = React.useState(false);
+  const [failedVideo, setFailedVideo] = React.useState(null);
 
   const videoRef = React.useRef(null);
   const replayTimer = React.useRef(null);
@@ -251,6 +257,10 @@ export function IdentityReviewView({ jobId }) {
     const start = Math.max(0, (cluster.video_ts_start ?? 0) - 2);
     const span = Math.max(0, (cluster.video_ts_end ?? 0) - (cluster.video_ts_start ?? 0));
     v.currentTime = start;
+    // On stacked layouts the video sits below the robot cards; bring it up
+    // (clear of the dock, via scroll-margin) so Replay is never off screen.
+    const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    v.scrollIntoView({ block: "nearest", behavior: reduce ? "auto" : "smooth" });
     v.play().catch(() => {});
     window.clearTimeout(replayTimer.current);
     replayTimer.current = window.setTimeout(() => { v.pause(); }, (span + 4) * 1000);
@@ -263,6 +273,9 @@ export function IdentityReviewView({ jobId }) {
   });
   React.useEffect(() => {
     const onKey = (e) => {
+      // Browser and OS shortcuts (⌘D bookmark, Ctrl+Backspace, ⌘←) must never
+      // pin or dismiss a cluster; only bare keys drive the review.
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
       const t = e.target;
       if (t?.isContentEditable || t?.closest?.(
         'button, a[href], input, textarea, select, summary, video, [role="button"], [role="option"], [role="slider"]',
@@ -300,7 +313,8 @@ export function IdentityReviewView({ jobId }) {
   // ── gates ──
   if (data.loaded && !job) {
     return (
-      <div className="view-body" style={{ padding: 16 }}>
+      <div className="view-body" style={{ padding: "16px var(--gutter)" }}>
+        <h1 className="sr-only">Identity review</h1>
         <Note icon="warn" title="Job not found" detail={`No tracking job ${jobId} in local data.`}
           action={<Link className="btn" to="/jobs">Back to jobs</Link>} />
       </div>
@@ -308,7 +322,8 @@ export function IdentityReviewView({ jobId }) {
   }
   if (job && !complete) {
     return (
-      <div className="view-body" style={{ padding: 16 }}>
+      <div className="view-body" style={{ padding: "16px var(--gutter)" }}>
+        <h1 className="sr-only">Identity review</h1>
         <Note
           title={job.status === "failed" ? "Tracking failed" : "Tracking not complete"}
           detail={job.status === "failed"
@@ -319,11 +334,12 @@ export function IdentityReviewView({ jobId }) {
     );
   }
   if (!identity && (idLoading || tracksLoading || !data.loaded)) {
-    return <div className="idr-loading">Loading…</div>;
+    return <><h1 className="sr-only">Identity review</h1><LoadingState label="Loading identity review…" /></>;
   }
   if (idError || tracksError) {
     return (
-      <div className="view-body" style={{ padding: 16 }}>
+      <div className="view-body" style={{ padding: "16px var(--gutter)" }}>
+        <h1 className="sr-only">Identity review</h1>
         <Note icon="warn" title="Couldn't load identity review data"
           detail={[idError, tracksError].filter(Boolean).join(" · ")}
           action={<button className="btn" onClick={() => {
@@ -335,7 +351,8 @@ export function IdentityReviewView({ jobId }) {
   }
   if (!identity) {
     return (
-      <div className="view-body" style={{ padding: 16 }}>
+      <div className="view-body" style={{ padding: "16px var(--gutter)" }}>
+        <h1 className="sr-only">Identity review</h1>
         <Note icon="warn" title="Couldn't load identity data"
           detail="The identity payload for this job failed to load. Is the backend up?"
           action={<Link className="btn" to={`/jobs/${jobId}`}>Open job</Link>} />
@@ -343,7 +360,7 @@ export function IdentityReviewView({ jobId }) {
     );
   }
 
-  const match = job ? data.getMatch(job.match) : null;
+  const match = job ? data.getMatch(job.match) || data.matches.find((m) => m.key === job.match) || null : null;
   const resolvedCount = clusters.filter((c) => c.status === "resolved").length;
   const dismissedCount = clusters.filter((c) => c.status === "dismissed").length;
   const autoCount = clusters.filter((c) => c.status === "auto").length;
@@ -352,14 +369,30 @@ export function IdentityReviewView({ jobId }) {
 
   const clusterMatchT = (c) => Math.max(0, (c.video_ts_start ?? 0) - videoOffset);
   const videoSrc = `/api/jobs/${encodeURIComponent(jobId)}/source-video`;
+  const videoMissing = failedVideo === videoSrc;
 
   // field window (match-relative)
   const midT = cluster ? ((cluster.video_ts_start + cluster.video_ts_end) / 2) - videoOffset : 0;
   const winStart = cluster ? cluster.video_ts_start - videoOffset - 5 : 0;
   const winEnd = cluster ? cluster.video_ts_end - videoOffset + 5 : 0;
+  const span = cluster
+    ? `${fmtTime(clusterMatchT(cluster))}–${fmtTime(Math.max(0, (cluster.video_ts_end ?? 0) - videoOffset))}`
+    : "";
+
+  const decisions = cluster && (
+    <div className="idr-decide" role="group" aria-label="Interval decision" aria-busy={busy || undefined}>
+      <button type="button" className="btn idr-decide-replay" onClick={replay} disabled={videoMissing}
+        aria-label={videoMissing ? "Replay unavailable: no source video" : `Replay ${span}`}>
+        <Icon name="play" size={12} />Replay
+      </button>
+      <button type="button" className="btn" disabled={busy} onClick={cantTell}>Can’t tell</button>
+      <button type="button" className="btn primary" disabled={busy} onClick={looksRight}>Looks right</button>
+    </div>
+  );
 
   return (
     <div className="idr">
+      <MatchFlow match={match} job={job} identity={identity} currentStep="identities" />
       <header className="idr-head">
         <h1>
           Identity review
@@ -369,6 +402,7 @@ export function IdentityReviewView({ jobId }) {
         </h1>
         <span className="idr-progress mono">{reviewedCount} of {reviewPool} reviewed</span>
         <span className="idr-remaining">{needsReview.length} to review</span>
+        <Link className="btn sm" to={`/jobs/${jobId}/video?lineup=1`}>Opening lineup</Link>
         <span className="idr-keys mono">
           1/2/3 assign · ↑↓ focus · Enter looks right · D can’t tell · ←→ prev/next
         </span>
@@ -376,15 +410,18 @@ export function IdentityReviewView({ jobId }) {
 
       {!cluster ? (
         <div className="idr-clear">
-          <div className="idr-clear-t">All clear</div>
+          <div className="idr-clear-t">No intervals to review</div>
           <div className="idr-clear-s mono">
             {autoCount} auto-resolved · {resolvedCount} confirmed · {dismissedCount} dismissed
           </div>
-          <div className="idr-clear-h">Spot-check any cluster below.</div>
-          <QueueTable
-            clusters={clusters} cluster={null} onSelect={selectCluster}
-            robotByTid={robotByTid} clusterMatchT={clusterMatchT}
-          />
+          <IdentityNextStep identity={identity} jobId={jobId} match={match} />
+          <details className="idr-spotcheck">
+            <summary>Spot-check resolved clusters <span className="mono">{clusters.length}</span></summary>
+            <QueueTable
+              clusters={clusters} cluster={null} onSelect={selectCluster}
+              robotByTid={robotByTid} clusterMatchT={clusterMatchT}
+            />
+          </details>
         </div>
       ) : (
         <>
@@ -404,7 +441,7 @@ export function IdentityReviewView({ jobId }) {
                   <div
                     key={tid}
                     className={`idr-robot ${i === focusIdx ? "focused" : ""}`}
-                    onClick={() => setFocusIdx(i)}
+                    onFocusCapture={() => setFocusIdx(i)}
                   >
                     <div className="idr-robot-hd">
                       <span className="idr-sw" style={{ background: alliance === "red" ? "var(--red)" : "var(--blue)" }} />
@@ -459,26 +496,30 @@ export function IdentityReviewView({ jobId }) {
                 );
               })}
 
-              <div className="idr-cluster-actions">
-                <button type="button" className="btn primary" disabled={busy} onClick={looksRight}>Looks right</button>
-                <button type="button" className="btn" disabled={busy} onClick={cantTell}>Can’t tell</button>
-              </div>
+              {/* One decision row. It rides in the floating dock above the
+                  page tabs (like the replay transport) so it stays in reach
+                  however far the cards scroll; inline only without a dock. */}
+              {dock ? createPortal(decisions, dock) : decisions}
             </div>
 
             <div className="idr-right">
-              <div className="idr-video">
-                <video
-                  ref={videoRef}
-                  key={videoSrc}
-                  src={videoSrc}
-                  preload="metadata"
-                  muted
-                  playsInline
-                  controls
-                  onLoadedMetadata={seekToCluster}
-                />
-                <button type="button" className="btn sm idr-replay" onClick={replay}>Replay</button>
-              </div>
+              {videoMissing ? (
+                <div className="idr-nofield">Source video unavailable — compare the crops and the field.</div>
+              ) : (
+                <div className="idr-video">
+                  <video
+                    ref={videoRef}
+                    key={videoSrc}
+                    src={videoSrc}
+                    preload="metadata"
+                    muted
+                    playsInline
+                    controls
+                    onLoadedMetadata={seekToCluster}
+                    onError={() => setFailedVideo(videoSrc)}
+                  />
+                </div>
+              )}
 
               {robots.length > 0 ? (
                 <FieldSchematic showLabels={false}
@@ -504,7 +545,7 @@ export function IdentityReviewView({ jobId }) {
               )}
 
               <div className="idr-meta mono">
-                <span>{fmtTime(clusterMatchT(cluster))}–{fmtTime(Math.max(0, (cluster.video_ts_end ?? 0) - videoOffset))}</span>
+                <span>{span}</span>
                 <span>risk {(cluster.risk ?? 0).toFixed(2)}</span>
                 {Number.isFinite(cluster.impact) && <span>affects ~{Math.round(cluster.impact)}s</span>}
                 {cluster.margin != null && <span>margin {Number(cluster.margin).toFixed(2)}</span>}
@@ -544,9 +585,8 @@ function QueueTable({ clusters, cluster, onSelect, robotByTid, clusterMatchT }) 
             return (
               <tr
                 key={c.cluster_id}
-                className={`rowlink ${cluster && c.cluster_id === cluster.cluster_id ? "selected" : ""}`}
+                className={cluster && c.cluster_id === cluster.cluster_id ? "selected" : ""}
                 style={muted ? { opacity: 0.5 } : undefined}
-                onClick={() => onSelect(c.cluster_id)}
               >
                 <td>
                   <button
@@ -575,6 +615,37 @@ function QueueTable({ clusters, cluster, onSelect, robotByTid, clusterMatchT }) 
           )}
         </tbody>
       </table>
+    </div>
+  );
+}
+
+// After the interval queue is clear: send the scout to whatever still blocks
+// trustworthy team paths (the opening lineup), or on to the paths themselves.
+function IdentityNextStep({ identity, jobId, match }) {
+  const lineup = identity.lineup || [];
+  const confirmed = lineup.filter((row) => row.manual_team_key && row.manual_team_key === row.team_key).length;
+  if (lineup.length && confirmed < lineup.length) {
+    return (
+      <div className="idr-next">
+        <p>The opening lineup is not confirmed yet, so team names on these paths are still suggestions.</p>
+        <Link className="btn primary" to={`/jobs/${jobId}/video?lineup=1`}>
+          Confirm opening lineup · {confirmed} of {lineup.length}
+        </Link>
+      </div>
+    );
+  }
+  const teams = match ? [...match.red.map((n) => [n, "red"]), ...match.blue.map((n) => [n, "blue"])] : [];
+  return (
+    <div className="idr-next">
+      <p>{lineup.length
+        ? "Identities are confirmed. Team paths from this match are ready."
+        : "There are no opening tracks to confirm the lineup."}</p>
+      <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+        <Link className="btn primary" to={match ? `/matches/${match.id}` : `/jobs/${jobId}/video`}>Open match replay</Link>
+        {teams.map(([num, alliance]) => (
+          <Link key={num} className={`btn team-auto-link ${alliance}`} to={`/teams/${num}/autos`}>{num} autos</Link>
+        ))}
+      </div>
     </div>
   );
 }

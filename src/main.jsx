@@ -7,6 +7,7 @@ import '@fontsource/geist-mono/400.css';
 import '@fontsource/geist-mono/500.css';
 import '@fontsource/geist-mono/600.css';
 import './styles.css';
+import './replay-transport.css';
 import App from './App.jsx';
 import { getInitialDensity, getInitialTheme } from './appearance.js';
 

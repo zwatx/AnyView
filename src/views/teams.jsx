@@ -4,15 +4,20 @@ import React from "react";
 import { Icon } from "../icons.jsx";
 import { Link, useRoute } from "../router.jsx";
 import {
-  AllianceRow, StatusOf, TeamChip, Empty, Note, Section, Segmented, ToggleRow,
+  AllianceRow, StatusOf, TeamChip, Empty, LoadingState, Note, Section, Segmented, ToggleRow, AreaTabs,
 } from "../primitives.jsx";
 import { FieldSchematic, HeatmapLayer, AutoPath } from "../field.jsx";
 import { useData, useRobotTracks, REBUILT_TIMING, phaseOfT } from "../store.jsx";
+import { teamNickname } from "../util.js";
+
+const hasScore = (m) => Boolean(m?.played) && m.rScore != null && m.bScore != null;
 
 export function TeamsView() {
   const data = useData();
-  const { query, setQuery, navigate } = useRoute();
+  const { query, setQuery } = useRoute();
   const q = (query.q || "").trim().toLowerCase();
+  const sort = ["number", "name", "tracked"].includes(query.sort) ? query.sort : "number";
+  const limit = Math.min(Math.max(200, data.teams.length), Math.max(200, Number.parseInt(query.limit || "200", 10) || 200));
 
   // One pass over the schedule instead of a scan per team.
   const counts = React.useMemo(() => {
@@ -31,9 +36,15 @@ export function TeamsView() {
 
   const items = data.teams.filter((t) =>
     !q || String(t.num).startsWith(q) || t.name.toLowerCase().includes(q) || t.city.toLowerCase().includes(q));
+  const sortedItems = [...items].sort((a, b) => {
+    if (sort === "name") return a.name.localeCompare(b.name) || a.num - b.num;
+    if (sort === "tracked") return (counts.get(b.num)?.tracked || 0) - (counts.get(a.num)?.tracked || 0) || a.num - b.num;
+    return a.num - b.num;
+  });
 
   return (
     <>
+      <AreaTabs area="teams" current="teams" />
       <div className="view-head">
         <div>
           <h1>Teams</h1>
@@ -44,10 +55,17 @@ export function TeamsView() {
         <input
           className="input"
           style={{ width: 250 }}
+          aria-label="Filter teams"
           placeholder="Filter by number, name, or city…"
           value={query.q || ""}
           onChange={(e) => setQuery({ q: e.target.value })}
         />
+        <select className="input compact-select" aria-label="Sort teams" value={sort}
+          onChange={(e) => setQuery({ sort: e.target.value === "number" ? null : e.target.value })}>
+          <option value="number">Team number</option>
+          <option value="name">Team name</option>
+          <option value="tracked">Most tracked</option>
+        </select>
         <span className="grow" />
         <span className="count">{items.length} teams</span>
       </div>
@@ -56,7 +74,7 @@ export function TeamsView() {
           <Empty title="No teams match this search" sub="Try a different team number, name, or city."
             action={<button className="btn" onClick={() => setQuery({ q: null })}>Clear search</button>} />
         ) : (
-        <table className="tbl">
+        <table className="tbl" tabIndex={0} aria-label="Teams directory; scroll horizontally for more columns">
           <thead><tr>
             <th style={{ width: 80 }}>Team</th>
             <th>Name</th>
@@ -66,12 +84,12 @@ export function TeamsView() {
             <th style={{ width: 90 }}>Tracked</th>
           </tr></thead>
           <tbody>
-            {items.slice(0, 200).map((t) => {
+            {sortedItems.slice(0, limit).map((t) => {
               const c = counts.get(t.num) || { scheduled: 0, played: 0, tracked: 0 };
               return (
-                <tr key={t.num} className="rowlink" onClick={() => navigate(`/teams/${t.num}`)}>
+                <tr key={t.num}>
                   <td><Link className="mono primary" to={`/teams/${t.num}`} onClick={(e) => e.stopPropagation()}>{t.num}</Link></td>
-                  <td style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{t.name}</td>
+                  <td style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{teamNickname(t) || <span className="dash">—</span>}</td>
                   <td className="muted">{t.city}</td>
                   <td><span className="mono">{c.scheduled || <span className="dash">—</span>}</span></td>
                   <td><span className="mono">{c.played || <span className="dash">—</span>}</span></td>
@@ -82,8 +100,11 @@ export function TeamsView() {
           </tbody>
         </table>
         )}
-        {items.length > 200 && (
-          <div className="tbl-note">Showing the first 200 of {items.length} — narrow it down with the filter above.</div>
+        {items.length > limit && (
+          <div className="tbl-note">
+            Showing {limit} of {items.length}.{" "}
+            <button className="link-button" onClick={() => setQuery({ limit: String(limit + 200) })}>Show 200 more</button>
+          </div>
         )}
       </div>
     </>
@@ -94,7 +115,6 @@ export function TeamsView() {
 
 export function TeamDetailView({ num }) {
   const data = useData();
-  const { navigate } = useRoute();
   const t = data.getTeam(num);
   const teamMatches = data.matchesForTeam(num);
   const trackedMatches = teamMatches.filter((m) => m.tracked);
@@ -105,12 +125,15 @@ export function TeamDetailView({ num }) {
   const [phase, setPhase] = React.useState("all");
 
   if (!t) {
-    if (data.loading) return null;
+    if (data.loading) return <LoadingState label="Loading team…" />;
     return <Empty title="Team not found" action={<Link className="btn" to="/teams">All teams</Link>} />;
   }
 
-  const wins = teamMatches.filter((m) => m.played && (m.red.includes(num) ? m.rScore > m.bScore : m.bScore > m.rScore)).length;
-  const ties = teamMatches.filter((m) => m.played && m.rScore === m.bScore).length;
+  // A played match without a synced score has no result; it must not count
+  // as a tie (null === null) or render "null–null".
+  const scoredMatches = teamMatches.filter(hasScore);
+  const wins = scoredMatches.filter((m) => (m.red.includes(num) ? m.rScore > m.bScore : m.bScore > m.rScore)).length;
+  const ties = scoredMatches.filter((m) => m.rScore === m.bScore).length;
   const heatPoints = robots
     .flatMap((r) => r.path)
     .filter((p) => phase === "all" || phaseOfT(p.t) === phase);
@@ -121,7 +144,7 @@ export function TeamDetailView({ num }) {
         <div>
           <h1>
             <span className="mono">{t.num}</span>
-            <span>{t.name}</span>
+            {teamNickname(t) && <span>{teamNickname(t)}</span>}
           </h1>
           <div className="lede">{t.city || "Location unknown"}</div>
         </div>
@@ -138,11 +161,21 @@ export function TeamDetailView({ num }) {
       <div className="stats">
         <div className="stat"><div className="l">Scheduled</div><div className="v">{teamMatches.length}</div><div className="d">matches from TBA</div></div>
         <div className="stat"><div className="l">Played</div><div className="v">{teamMatches.filter((m) => m.played).length}</div></div>
-        <div className="stat"><div className="l">Record</div><div className="v">{wins}–{teamMatches.filter((m) => m.played).length - wins - ties}–{ties}</div><div className="d">W–L–T</div></div>
+        <div className="stat"><div className="l">Record</div><div className="v">{scoredMatches.length ? `${wins}–${scoredMatches.length - wins - ties}–${ties}` : "—"}</div><div className="d">{scoredMatches.length ? "W–L–T" : "no scores synced"}</div></div>
         <div className="stat">
           <div className="l">Tracked</div><div className="v">{trackedMatches.length}</div>
           <div className="d">{hasProjection ? "field paths available" : trackedMatches.length ? "tracks need calibration" : "no robot data yet"}</div>
         </div>
+      </div>
+
+      <div className={`coverage-line ${trackedMatches.length === teamMatches.filter((m) => m.played).length ? "complete" : "partial"}`}>
+        <strong>Tracking evidence</strong>
+        <span>{trackedMatches.length} of {teamMatches.filter((m) => m.played).length} played matches tracked</span>
+        <span>·</span>
+        <span>{projectedMatches.length} with field projection</span>
+        {trackedMatches.length < teamMatches.filter((m) => m.played).length && (
+          <Link className="link accent" to="/track">Track another match</Link>
+        )}
       </div>
 
       <div className="view-body">
@@ -167,18 +200,19 @@ export function TeamDetailView({ num }) {
                     const onRed = m.red.includes(num);
                     const partners = onRed ? m.red.filter((n) => n !== num) : m.blue.filter((n) => n !== num);
                     const won = onRed ? m.rScore > m.bScore : m.bScore > m.rScore;
-                    const tied = m.played && m.rScore === m.bScore;
+                    const scored = hasScore(m);
+                    const tied = scored && m.rScore === m.bScore;
                     const own = onRed ? m.rScore : m.bScore;
                     const opp = onRed ? m.bScore : m.rScore;
                     return (
-                      <tr key={m.id} className="rowlink" onClick={() => navigate(`/matches/${m.id}`)}>
+                      <tr key={m.id}>
                         <td><span className="mono muted">{data.getEvent(m.event_id)?.code}</span></td>
                         <td><Link className="mono primary" to={`/matches/${m.id}`} onClick={(e) => e.stopPropagation()}>{m.label}</Link></td>
                         <td><TeamChip num={onRed ? "Red" : "Blue"} alliance={onRed ? "red" : "blue"} /></td>
                         <td><AllianceRow alliance={onRed ? "red" : "blue"} teams={partners} /></td>
                         <td>
-                          <span className="mono" style={{ color: m.played ? (won ? "var(--ok)" : "var(--text-3)") : "var(--text-4)" }}>
-                            {m.played ? `${tied ? "T" : won ? "W" : "L"} ${own}–${opp}` : "—"}
+                          <span className="mono" style={{ color: scored ? (won ? "var(--ok)" : "var(--text-3)") : "var(--text-4)" }}>
+                            {scored ? `${tied ? "T" : won ? "W" : "L"} ${own}–${opp}` : m.played ? "Played" : "—"}
                           </span>
                         </td>
                         <td>{m.tracked ? <StatusOf status="tracked" /> : <span className="dash">—</span>}</td>
@@ -195,7 +229,7 @@ export function TeamDetailView({ num }) {
               title="Field heatmap"
               meta={hasProjection ? `${projectedMatches.length} projected matches` : null}
               tail={hasProjection && (
-                <Segmented value={phase} onChange={setPhase} items={[
+                <Segmented label="Heatmap phase" value={phase} onChange={setPhase} items={[
                   { id: "all", label: "All" },
                   { id: "auto", label: "Auto" },
                   { id: "teleop", label: "Teleop" },
@@ -315,7 +349,7 @@ export function TeamAutosView({ num }) {
         <div>
           <h1>
             <span className="mono">{num}</span>
-            <span>{t?.name}</span>
+            {teamNickname(t, num) && <span>{teamNickname(t, num)}</span>}
             <span className="sub">· autonomous paths</span>
           </h1>
           <div className="lede">First {REBUILT_TIMING.autoEnd} seconds of every tracked match — start dot, end square</div>
@@ -352,7 +386,7 @@ export function TeamAutosView({ num }) {
               {autos.map((a, i) => {
                 const m = data.getMatch(a.match_key);
                 return (
-                  <Link key={a.id} to={`/matches/${a.match_key}`} className="row link" style={{ gap: 6, fontSize: 12 }}>
+                  <Link key={a.id} to={`/jobs/${a.job_id}/video?lineup=1`} className="row link" style={{ gap: 6, fontSize: 12 }}>
                     <span style={{ width: 10, height: 10, borderRadius: 2, background: OVERLAY_COLORS[i % OVERLAY_COLORS.length] }} />
                     <span className="mono">{m?.label || a.match_key}</span>
                   </Link>
@@ -365,19 +399,20 @@ export function TeamAutosView({ num }) {
             {autos.map((a) => {
               const m = data.getMatch(a.match_key);
               const onRed = a.alliance === "red";
-              const won = m?.played && (onRed ? m.rScore > m.bScore : m.bScore > m.rScore);
-              const tied = m?.played && m.rScore === m.bScore;
+              const scored = hasScore(m);
+              const won = scored && (onRed ? m.rScore > m.bScore : m.bScore > m.rScore);
+              const tied = scored && m.rScore === m.bScore;
               return (
                 <div key={a.id} className="cell">
                   <div className="cap">
                     <Link className="m link" to={`/matches/${a.match_key}`}>{m?.label || a.match_key}</Link>
                     <span className="r">{data.getEvent(m?.event_id)?.code}</span>
-                    {m?.played && (
+                    {scored && (
                       <span className="r" style={{ color: won ? "var(--ok)" : "var(--text-3)" }}>
                         {tied ? "T" : won ? "W" : "L"} {onRed ? m.rScore : m.bScore}–{onRed ? m.bScore : m.rScore}
                       </span>
                     )}
-                    <span className="tail">{a.path.length} samples</span>
+                    <Link className="tail link" to={`/jobs/${a.job_id}/video?lineup=1`}>Review auto</Link>
                   </div>
                   <FieldSchematic showLabels={false}
                     summary={`Autonomous path for team ${num} in ${m?.label || a.match_key}.`}>

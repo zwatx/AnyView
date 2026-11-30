@@ -1,0 +1,335 @@
+/* src/dashboard-workspace.css — Today, Plan and the match replay workspace.
+ *
+ * One material for all three: borderless stone/graphite tonal surfaces that
+ * sit on the page background with a shared gap, so panes read as one
+ * fitted workspace rather than boxed cards. Section titles stay sentence
+ * case over no rule; hairlines only separate rows inside a list.
+ * Loaded after styles.css (imported from the views), so equal-specificity
+ * rules here win.
+ */
+
+:root {
+  --dw-surface: color-mix(in oklch, var(--panel) 72%, var(--bg));
+  --dw-surface-2: color-mix(in oklch, var(--panel-2) 70%, var(--bg));
+  --dw-gap: 12px;
+  --dw-radius: 12px;
+  --dw-inner-radius: 8px;
+}
+
+/* ─── Shared surface ───────────────────────────────────── */
+.dw-tile {
+  min-width: 0; display: flex; flex-direction: column;
+  background: var(--dw-surface); border-radius: var(--dw-radius);
+  padding: 14px 16px 16px;
+}
+.dw-tile.flush { padding: 0; overflow: hidden; }
+.dw-head {
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 10px;
+  min-height: 24px; margin-bottom: 10px;
+}
+.dw-tile.flush > .dw-head { padding: 14px 16px 0; }
+.dw-head h2 { margin: 0; font-size: 13.5px; font-weight: 600; letter-spacing: -0.006em; color: var(--text); }
+.dw-head .meta { font-size: 12px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.dw-head .tail { margin-left: auto; display: inline-flex; align-items: baseline; gap: 14px; font-size: 12px; }
+.dw-head .tail .link, .dw-head .tail .link-button {
+  color: var(--text-2); text-decoration: underline; text-decoration-color: var(--border-2); text-underline-offset: 3px;
+}
+.dw-head .tail .link:hover, .dw-head .tail .link-button:hover { color: var(--text); text-decoration-color: currentColor; }
+.dw-empty { margin: 0; padding: 6px 0 2px; font-size: 12.5px; line-height: 1.5; color: var(--text-3); max-width: 62ch; }
+.dw-empty .link { color: var(--text-2); text-decoration: underline; text-underline-offset: 3px; }
+
+/* Field maps sit on the tile without their own outline. */
+.dw-tile .field-svg, .dw-map .field-svg, .rs .field-svg { border-color: transparent !important; }
+.dw-map { min-width: 0; }
+.dw-map-cap { display: flex; align-items: baseline; gap: 8px; margin: 0 0 6px; font-size: 12px; color: var(--text-2); font-weight: 500; }
+.dw-map-cap .meta { font-weight: 400; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.dw-map-cap .tail { margin-left: auto; }
+.dw-map-empty {
+  display: grid; place-items: center; aspect-ratio: 7992 / 3240; padding: 12px;
+  border-radius: var(--dw-inner-radius); background: var(--fill);
+  font-size: 12px; color: var(--text-3); text-align: center;
+}
+
+/* Film: a recording with its match context underneath. */
+.dw-film { position: relative; aspect-ratio: 16 / 9; background: #000; border-radius: var(--dw-inner-radius); overflow: hidden; }
+.dw-film video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
+.dw-film-msg { position: absolute; inset: 0; display: grid; place-items: center; padding: 16px; color: oklch(0.85 0.01 80); font-size: 12.5px; text-align: center; }
+
+/* Notes inside a tile: a quiet writing surface. */
+.dw-notes { display: flex; flex-direction: column; min-height: 132px; border-radius: var(--dw-inner-radius); background: var(--fill); }
+.dw-notes .notes-input { min-height: 112px; padding: 10px 12px; font-size: 13px; border-radius: var(--dw-inner-radius); }
+.dw-notes .notes-foot { padding: 0 12px 8px; }
+.dw-notes .sec-empty { border: 0; }
+
+.dw-note-list { list-style: none; margin: 0; padding: 0; }
+.dw-note-list > li + li { border-top: 1px solid var(--grid); }
+.dw-note {
+  display: grid; grid-template-columns: 74px minmax(0, 1fr); gap: 2px 12px; padding: 9px 0; color: inherit;
+}
+.dw-note-m { font-family: var(--mono); font-size: 12px; font-weight: 600; color: var(--text); }
+.dw-note-ev { grid-column: 1; font-family: var(--mono); font-size: 11px; color: var(--text-3); }
+.dw-note-text {
+  grid-column: 2; grid-row: 1 / span 2; font-size: 12.5px; line-height: 1.45; color: var(--text-2);
+  display: -webkit-box; -webkit-line-clamp: 3; line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+  white-space: pre-line;
+}
+a.dw-note:hover .dw-note-text { color: var(--text); }
+a.dw-note:hover .dw-note-m { text-decoration: underline; text-underline-offset: 3px; }
+
+/* ─── Today dashboard ─────────────────────────────────── */
+.dash { display: grid; gap: var(--dw-gap); align-content: start; max-width: 1480px; padding: 10px var(--gutter) 24px; }
+/* Two independent stacks, so tiles of uneven height never leave holes. */
+.dash-grid { display: grid; grid-template-columns: minmax(0, 7fr) minmax(340px, 5fr); gap: var(--dw-gap); align-items: start; }
+.dash-col { display: grid; gap: var(--dw-gap); align-content: start; min-width: 0; }
+
+/* Event strip: progress bar + legend on one tonal band. */
+.dash .pipe { background: var(--dw-surface); border-radius: var(--dw-radius); padding: 14px 16px; gap: 10px; }
+.dash .pipe-bar { height: 8px; border-radius: 4px; }
+
+.dash .mrow { border-bottom-color: var(--grid); }
+.dash .mrow.mine { background: linear-gradient(90deg, var(--fill), transparent 60%); border-radius: 6px; }
+.dash .td-list > li + li { border-top-color: var(--grid); }
+.dash .td-li { margin: 0 -8px; padding: 6px 8px; border-radius: 6px; }
+
+/* Next match */
+.dn-hero { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; }
+.dn-title { font-family: var(--mono); font-size: 24px; font-weight: 600; letter-spacing: -0.02em; color: var(--text); }
+.dn-when { font-size: 12.5px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.dn-side { font-size: 12.5px; font-weight: 600; }
+.dn-side.red { color: var(--red); }
+.dn-side.blue { color: var(--blue); }
+.dn-actions { margin-left: auto; display: flex; gap: 8px; align-self: center; }
+.dn-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px 16px; margin-top: 12px; }
+.dn-alliance { display: grid; align-content: start; }
+.dn-alliance-h { font-size: 12px; font-weight: 600; padding-bottom: 4px; }
+.dn-alliance.red .dn-alliance-h { color: var(--red); }
+.dn-alliance.blue .dn-alliance-h { color: var(--blue); }
+.dn-team {
+  display: grid; grid-template-columns: 56px minmax(0, 1fr) auto; align-items: baseline; gap: 10px;
+  min-height: 34px; padding: 7px 8px; margin: 0 -8px; border-radius: 6px; color: var(--text-2); font-size: 12.5px;
+}
+.dn-team:hover { background: var(--hover); }
+.dn-team .tn { font-family: var(--mono); font-weight: 600; }
+.dn-alliance.red .dn-team .tn { color: var(--red); }
+.dn-alliance.blue .dn-team .tn { color: var(--blue); }
+.dn-team .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dn-team.mine .nm { color: var(--text); font-weight: 600; }
+.dn-team .cov { font-family: var(--mono); font-size: 11.5px; color: var(--text-3); }
+.dn-team .cov.none { color: var(--text-4); }
+.dn-notes { grid-column: 1 / -1; }
+
+/* Latest replay */
+.df-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin: 10px 0 12px; font-size: 12.5px; }
+.df-score { font-family: var(--mono); font-weight: 600; font-variant-numeric: tabular-nums; }
+.df-score .r { color: var(--red); }
+.df-score .b { color: var(--blue); }
+.df-score .sep { color: var(--text-4); padding: 0 4px; }
+.df-teams { font-family: var(--mono); font-size: 11.5px; color: var(--text-3); }
+.df-meta .grow { flex: 1 1 auto; }
+
+/* ─── Plan ────────────────────────────────────────────── */
+.pl { display: grid; gap: var(--dw-gap); align-content: start; max-width: 1480px; padding: 10px var(--gutter) 24px; }
+.pl-setup { display: grid; grid-template-columns: minmax(240px, 320px) minmax(0, 1fr) auto; gap: 12px 18px; align-items: end; }
+.pl-setup .field { display: grid; gap: 5px; min-width: 0; }
+.pl-setup .field > .l { font-size: 12px; color: var(--text-3); }
+.pl-lineup { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.pl-lineup .input { width: 74px; text-align: center; font-family: var(--mono); }
+.pl-lineup .input.red { box-shadow: inset 0 -2px 0 color-mix(in oklch, var(--red) 70%, transparent); }
+.pl-lineup .input.blue { box-shadow: inset 0 -2px 0 color-mix(in oklch, var(--blue) 70%, transparent); }
+.pl-lineup .vs { padding: 0 6px; font-family: var(--mono); font-size: 11.5px; color: var(--text-4); }
+.pl-quick { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; padding-bottom: 2px; margin-top: 12px; }
+.pl-quick::-webkit-scrollbar { display: none; }
+.pl-quick-l { flex: 0 0 auto; align-self: center; padding-right: 4px; font-size: 12px; color: var(--text-3); }
+.pl-quick button {
+  flex: 0 0 auto; display: grid; gap: 1px; text-align: left; padding: 7px 11px; min-height: 44px;
+  border: 0; border-radius: var(--dw-inner-radius); background: var(--fill); color: var(--text-2); cursor: pointer; font: inherit;
+}
+.pl-quick button:hover { background: var(--hover); color: var(--text); }
+.pl-quick button[aria-pressed="true"] { background: var(--selected); color: var(--text); box-shadow: inset 0 0 0 1px var(--border-2); }
+.pl-quick .m { font-family: var(--mono); font-size: 12.5px; font-weight: 600; color: var(--text); }
+.pl-quick .w { font-size: 11px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.pl-issue { margin: 10px 0 0; font-size: 12.5px; color: var(--err); }
+
+.pl-board { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--dw-gap); }
+.pl-alliance-h { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 12px; margin-bottom: 8px; }
+.pl-alliance-h h2 { margin: 0; font-size: 14px; font-weight: 600; }
+.pl-alliance.red .pl-alliance-h h2 { color: var(--red); }
+.pl-alliance.blue .pl-alliance-h h2 { color: var(--blue); }
+.pl-alliance-h .meta { font-size: 12px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+
+.pl-teams { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; margin-bottom: 14px; }
+.pl-teams th { padding: 4px 8px 6px; font-size: 11.5px; font-weight: 500; color: var(--text-3); text-align: right; white-space: nowrap; }
+.pl-teams th:first-child, .pl-teams td:first-child { text-align: left; padding-left: 0; }
+.pl-teams td { padding: 7px 8px; border-top: 1px solid var(--grid); text-align: right; font-family: var(--mono); color: var(--text-2); white-space: nowrap; }
+.pl-teams td.team { font-family: var(--sans); white-space: normal; }
+.pl-team { display: inline-flex; align-items: baseline; gap: 8px; min-width: 0; max-width: 100%; }
+.pl-team .sw { width: 9px; height: 9px; border-radius: 2px; flex: 0 0 auto; align-self: center; }
+.pl-team .tn { font-family: var(--mono); font-weight: 600; color: var(--text); }
+.pl-team .nm { color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 18ch; }
+.pl-team:hover .tn { text-decoration: underline; text-underline-offset: 3px; }
+.pl-teams .none { color: var(--text-4); }
+.pl-teams .mine .tn { text-decoration: underline; text-underline-offset: 3px; }
+.pl-maps { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
+.pl-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 2px 2px 0; }
+.pl-toolbar .l { font-size: 12px; color: var(--text-3); }
+.pl-toolbar .seg { flex-wrap: wrap; height: auto; max-width: 100%; }
+
+.pl-lower { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: var(--dw-gap); align-items: start; }
+.pl-film-list { list-style: none; margin: 12px 0 0; padding: 0; }
+.pl-film-list > li + li { border-top: 1px solid var(--grid); }
+.pl-film-row { display: grid; grid-template-columns: 74px minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 6px 8px; margin: 0 -8px; border-radius: 6px; }
+.pl-film-row[aria-current="true"] { background: var(--selected); }
+.pl-film-row .m { font-family: var(--mono); font-size: 12.5px; font-weight: 600; }
+.pl-film-row .ev { display: block; font-family: var(--mono); font-size: 11px; color: var(--text-3); font-weight: 400; }
+.pl-film-row .who { display: flex; flex-wrap: wrap; gap: 2px 10px; font-family: var(--mono); font-size: 12px; min-width: 0; }
+.pl-film-row .who .red { color: var(--red); }
+.pl-film-row .who .blue { color: var(--blue); }
+.pl-film-row .acts { display: flex; gap: 6px; }
+.pl-notes-sub { margin: 16px 0 4px; font-size: 12.5px; font-weight: 600; color: var(--text-2); }
+
+/* ─── Replay workspace ────────────────────────────────── */
+/* Panels drop their outlines and header rules; the tonal panel and the
+   shared gap do the separating. */
+.review.rs { position: relative; }
+.rs .review-stage { padding: 12px 0 12px var(--gutter); display: flex; flex-direction: column; gap: 12px; }
+.rs-grid {
+  flex: 1 1 auto; min-height: 0; position: relative; display: grid; gap: 12px;
+  grid-template-columns: minmax(0, 1fr); grid-auto-rows: minmax(280px, 1fr);
+}
+.rs-stage.n2 .rs-grid, .rs-stage.n3 .rs-grid, .rs-stage.n4 .rs-grid {
+  grid-template-columns: calc((100% - 12px) * var(--split, 50) / 100) minmax(0, 1fr);
+}
+.rs .panel { border: 0; border-radius: var(--dw-radius); background: var(--dw-surface); }
+.rs .panel.dragging { outline: 1.5px dashed var(--border-2); outline-offset: -1.5px; opacity: 0.55; }
+.rs .panel-hd { border-bottom: 0; background: transparent; height: 40px; padding: 0 6px 0 14px; color: var(--text-2); }
+.rs .panel-tools { border-bottom: 0; padding: 0 12px 6px; }
+.rs .panel-scroll { padding: 0 12px 12px; }
+.rs .review-video { border-radius: 0 0 var(--dw-radius) var(--dw-radius); }
+.rs .notes-input { padding: 4px 14px 10px; }
+
+/* Dividers: an invisible 12px hit area with a short grip that brightens
+   on hover, focus and drag. */
+.rs-sep {
+  position: relative; z-index: 2; flex: 0 0 12px; width: 12px; cursor: col-resize; touch-action: none;
+  outline: none;
+}
+.rs-sep::after {
+  content: ""; position: absolute; top: 50%; left: 50%; width: 4px; height: 36px; border-radius: 2px;
+  transform: translate(-50%, -50%); background: var(--border-2); opacity: 0.7;
+  transition: opacity 120ms var(--ease), height 160ms var(--ease), background-color 120ms var(--ease);
+}
+.rs-sep:hover::after, .rs-sep.dragging::after { opacity: 1; height: 56px; background: var(--text-3); }
+.rs-sep:focus-visible::after { opacity: 1; height: 56px; background: var(--text); box-shadow: 0 0 0 2px var(--bg); }
+.rs-sep-cols { position: absolute; top: 0; bottom: 0; left: calc((100% - 12px) * var(--split, 50) / 100); }
+.rs-sep-rail { align-self: stretch; margin: 12px 0 calc(var(--float-clear, 0px) + 12px); }
+.review.rs:has(.rs-sep.dragging) { cursor: col-resize; user-select: none; }
+.review.rs:has(.rs-sep.dragging) video { pointer-events: none; }
+
+.rs .review-rail {
+  width: var(--rail-w, 288px); flex: 0 0 var(--rail-w, 288px);
+  border-left: 0; background: transparent; padding: 12px var(--gutter) 0 0; gap: 12px;
+}
+.rs .review-rail .sec { border-bottom: 0; background: var(--dw-surface); border-radius: var(--dw-radius); flex: 0 0 auto; }
+.rs .review-rail .sec > .sec-head { border-bottom: 0; padding: 11px 14px 4px; flex-wrap: wrap; row-gap: 2px; }
+.rs .review-rail .sec > .sec-head .tail .link { color: var(--text-2); text-decoration: underline; text-decoration-color: var(--border-2); text-underline-offset: 3px; }
+.rs .review-rail .pad { padding: 6px 14px 12px; }
+.rs .review-rail .kv { padding: 6px 14px 12px !important; }
+.rs .review-rail .review-form { padding: 6px 14px 12px; }
+.rs .id-review-cta { padding: 4px 14px 14px; }
+.rs .id-lineup { border-bottom-color: var(--grid); }
+
+/* On-the-field roster: six slots and one catch-all row. */
+.rs-roster { list-style: none; margin: 0; padding: 2px 8px 8px; }
+.rs-slot {
+  display: grid; grid-template-columns: 44px minmax(0, 1fr) auto 28px; align-items: center; gap: 8px;
+  min-height: 34px; padding: 2px 6px; border-radius: 6px; font-size: 12.5px;
+}
+.rs-slot:hover { background: var(--hover); }
+.rs-slot-id { font-size: 11.5px; color: var(--text-3); white-space: nowrap; padding-left: 8px; box-shadow: inset 2px 0 0 var(--text-4); }
+.rs-slot.red .rs-slot-id { box-shadow: inset 2px 0 0 var(--red); }
+.rs-slot.blue .rs-slot-id { box-shadow: inset 2px 0 0 var(--blue); }
+.rs-slot-team { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.rs-slot-team .mono { font-weight: 600; color: var(--text); }
+.rs-slot-team a.mono:hover { text-decoration: underline; text-underline-offset: 3px; }
+.rs-slot-name { font-size: 11.5px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rs-slot-state { font-size: 11.5px; color: var(--text-4); white-space: nowrap; }
+.rs-slot-state.on { color: var(--text-2); }
+.rs-slot-state.on::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; background: var(--ok); vertical-align: 1px; }
+.rs-slot.off .rs-slot-team, .rs-slot.off .rs-slot-state { opacity: 0.45; }
+.rs-slot .icon-btn { width: 28px; height: 28px; border: 0; box-shadow: none; background: transparent; color: var(--text-3); }
+.rs-slot .icon-btn[aria-pressed="true"] { color: var(--text-2); }
+.rs-slot .icon-btn:hover:not(:disabled) { background: var(--lens); color: var(--text); }
+
+/* Score band and workflow strip lose their rules inside the workspace. */
+.review-shell .scoreband { border-bottom: 0; margin: 0 var(--gutter); border-radius: var(--dw-radius); overflow: hidden; }
+.review-shell .flow { border-bottom: 0; }
+
+/* ─── Responsive ──────────────────────────────────────── */
+@media (max-width: 1180px) {
+  /* One column, interleaved by what matters next rather than by stack. */
+  .dash-grid { grid-template-columns: minmax(0, 1fr); }
+  .dash-col { display: contents; }
+  .dash-next { order: 1; } .dash-film { order: 2; } .dash-work { order: 3; }
+  .dash-upnext { order: 4; } .dash-recent { order: 5; } .dash-notes { order: 6; } .dash-ops { order: 7; }
+  .pl-lower { grid-template-columns: minmax(0, 1fr); }
+  .pl-setup { grid-template-columns: minmax(0, 1fr); align-items: start; }
+}
+@media (max-width: 1023px) {
+  /* Stacked replay scrolls as one page: the title, workflow strip and
+     score band scroll away instead of pinning ~350px above a short
+     scroller that the transport dock then covers. */
+  .review-shell { overflow-y: auto; overscroll-behavior-y: contain; }
+  .review-shell > .review { flex: 0 0 auto; overflow: visible; }
+  /* One dock clearance at the end of the page, not one under the stage
+     (a ~200px hole above the rail) plus another under the rail. */
+  .frame:has(.wf-replay-slot:not(:empty)) .review-shell .review-stage { margin-bottom: 0; }
+  .review-shell .review-rail::after { display: none; }
+  .review-shell > .review::after { content: ""; display: block; height: var(--float-clear); }
+  /* Focus view keeps its inline transport reachable while the stacked
+     panels scroll, instead of starting below the first screen. */
+  .review-shell.fullscreen .review-transport { position: sticky; bottom: 0; z-index: 5; padding-bottom: max(10px, env(safe-area-inset-bottom)); }
+  .rs-sep { display: none; }
+  .rs .review-stage { padding: 10px var(--gutter); }
+  .rs-stage.n2 .rs-grid, .rs-stage.n3 .rs-grid, .rs-stage.n4 .rs-grid { grid-template-columns: minmax(0, 1fr); }
+  .rs-grid { grid-auto-rows: minmax(320px, auto); }
+  .rs .review-rail { width: 100%; flex: 0 0 auto; padding: 0 var(--gutter); }
+  .pl-board { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 767px) {
+  .dash, .pl { padding-top: 6px; }
+  .dw-tile { padding: 12px 12px 14px; border-radius: 10px; }
+  .dn-body { grid-template-columns: minmax(0, 1fr); }
+  .dn-actions { margin-left: 0; width: 100%; }
+  .dn-actions .btn { flex: 1 1 0; justify-content: center; height: 40px; }
+  .dn-title { font-size: 21px; }
+  .rs-grid { grid-auto-rows: minmax(260px, auto); gap: 10px; }
+  .rs-slot { min-height: 44px; }
+  .rs-slot .icon-btn { width: 40px; height: 40px; }
+  .review-shell .scoreband { margin: 0; border-radius: 0; }
+  .pl-lineup .input { width: calc((100% - 60px) / 3); min-width: 0; font-size: 16px; }
+  .pl-lineup .vs { width: 100%; padding: 0; text-align: center; }
+  .pl-film-row { grid-template-columns: 64px minmax(0, 1fr); }
+  .pl-film-row .acts { grid-column: 1 / -1; }
+  .pl-film-row .acts .btn { flex: 1 1 0; justify-content: center; height: 40px; }
+  .pl-teams .hide-sm { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rs-sep::after { transition: none; }
+}
+
+/* Touch tablets. Width alone (768–1023px) cannot tell an iPad from a narrow
+   desktop window, so the pointer type lifts replay controls to 44px targets. */
+@media (pointer: coarse) and (min-width: 768px) {
+  .review-shell .btn, .review-shell .input, .review-shell .toggle-row { min-height: 44px; }
+  /* Padding, not flex, so the disclosure keeps its marker. */
+  .review-shell summary { padding-block: 12.5px; }
+  .rs .panel-hd { height: 52px; }
+  .review-shell .icon-btn { width: 44px; height: 44px; }
+  .rs-slot { min-height: 44px; }
+}
+
+/* Landscape phones: a stacked panel fits between the top of the screen
+   and the replay dock instead of always running under it. */
+@media (max-width: 1023px) and (max-height: 500px) {
+  .rs-grid { grid-auto-rows: minmax(min(320px, calc(100dvh - var(--float-clear) - 40px)), auto); }
+}

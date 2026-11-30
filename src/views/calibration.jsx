@@ -5,7 +5,7 @@ import { toast } from "sonner";
 import { Icon } from "../icons.jsx";
 import { Link, useRoute } from "../router.jsx";
 import { apiGet, apiPost } from "../api.js";
-import { StatusOf, Empty, Segmented, Section } from "../primitives.jsx";
+import { StatusOf, Empty, LoadingState, Segmented, Section, AreaTabs } from "../primitives.jsx";
 import { Picker, EventPicker } from "../picker.jsx";
 import { FieldSchematic, fcoord } from "../field.jsx";
 import { useData } from "../store.jsx";
@@ -25,28 +25,28 @@ function rmsColor(rms) {
 // Shared by the calibrations view and the event-detail tab.
 export function CalibrationsTable({ rows }) {
   const data = useData();
-  const { navigate } = useRoute();
   if (rows.length === 0) {
     return <div className="tbl-note">No calibrations yet. Create one from a job snapshot to unlock top-down replays and heatmaps.</div>;
   }
   return (
-    <table className="tbl">
+    <table className="tbl" tabIndex={0} aria-label="Calibrations; scroll horizontally for more columns">
       <thead><tr>
-        <th style={{ width: 190 }}>ID</th>
         <th>Camera</th>
         <th style={{ width: 90 }}>Event</th>
-        <th style={{ width: 70 }}>Points</th>
+        <th style={{ width: 190 }}>ID</th>
+        <th style={{ width: 86 }}>Anchors</th>
         <th style={{ width: 90 }}>Fit error</th>
         <th style={{ width: 130 }}>Created</th>
         <th style={{ width: 100 }}>Status</th>
+        <th style={{ width: 72 }} />
       </tr></thead>
       <tbody>
         {rows.map((c) => (
-          <tr key={c.id} className="rowlink" onClick={() => navigate(`/calibrations/${c.id}`)}>
-            <td><Link className="mono primary" to={`/calibrations/${c.id}`} onClick={(e) => e.stopPropagation()}>{c.id}</Link></td>
-            <td className="muted">{c.camera}</td>
+          <tr key={c.id}>
+            <td><Link className="primary" to={`/calibrations/${c.id}`} onClick={(e) => e.stopPropagation()}>{c.camera || "Unnamed camera"}</Link>{c.camera_role === "side" && <div className="sub">Side view</div>}</td>
             <td><span className="mono muted">{data.getEvent(c.event_id)?.code || c.event_id || "—"}</span></td>
-            <td><span className="mono">{c.points || "—"}</span></td>
+            <td><span className="mono muted">{c.id}</span></td>
+            <td><span className="mono">{c.tag_fit ? `${c.tag_fit.ids.length} tags` : c.points || "—"}</span></td>
             <td>
               {c.rms != null
                 ? <span className="mono" style={{ color: rmsColor(c.rms) }}>{c.rms.toFixed(2)} px</span>
@@ -54,6 +54,10 @@ export function CalibrationsTable({ rows }) {
             </td>
             <td><span className="mono muted">{formatCalTime(c.created)}</span></td>
             <td><StatusOf status={c.draft ? "draft" : c.verified ? "verified" : "unverified"} /></td>
+            <td><Link className="btn sm" to={`/track?${new URLSearchParams({
+              event: c.event_id || "",
+              [c.camera_role === "side" ? "sides" : "calibration"]: c.id,
+            })}`}>{c.camera_role === "side" ? "Use as side" : "Use"}</Link></td>
           </tr>
         ))}
       </tbody>
@@ -65,10 +69,11 @@ export function CalibrationsView() {
   const data = useData();
   return (
     <>
+      <AreaTabs area="analysis" current="calibrations" />
       <div className="view-head">
         <div>
           <h1>Calibrations</h1>
-          <div className="lede">Maps camera pixels to field positions — set up once per camera angle, reused for every match</div>
+          <div className="lede">A calibration maps camera pixels to field positions. Make one per camera angle and reuse it for every match from that camera.</div>
         </div>
         <div className="tail">
           <Link className="btn primary" to="/calibrations/new">
@@ -125,35 +130,51 @@ function useHomographyFit(pairs, imageSize) {
 
 export function CalibrationEditorView({ id }) {
   const data = useData();
-  const { navigate } = useRoute();
   const isNew = id === "new";
-  const cal = isNew ? null : data.calibrations.find((c) => c.id === id);
+  if (isNew) return <CalibrationEditor key="new" id={id} initialCal={null} />;
+
+  const cal = data.calibrations.find((item) => item.id === id);
+  if (!cal) {
+    if (data.loading || !data.loaded) {
+      return <LoadingState label="Loading calibration…" />;
+    }
+    return (
+      <Empty
+        icon="warn"
+        title="Calibration not found"
+        sub={`No saved calibration matches ${id}.`}
+        action={<Link className="btn" to="/calibrations">All calibrations</Link>}
+      />
+    );
+  }
+  return <CalibrationEditor key={cal.id} id={id} initialCal={cal} />;
+}
+
+function CalibrationEditor({ id, initialCal }) {
+  const data = useData();
+  const { navigate, query } = useRoute();
+  const isNew = id === "new";
+  // Opened from a finished job (?job=): start on that job's video, and send
+  // the scout back to re-run its analysis with the new calibration.
+  const fromJobId = isNew && query.job ? query.job : "";
+  const cal = initialCal;
 
   const [pairs, setPairs] = React.useState(() => pairsFrom(cal));
   const [pending, setPending] = React.useState({ img: null, field: null });
   const [activeIdx, setActiveIdx] = React.useState(-1);
-  const [mode, setMode] = React.useState("pick"); // pick | section | preview
+  const [mode, setMode] = React.useState(isNew || query.method === "tags" || cal?.tag_fit ? "tags" : "pick");
+  const modeControls = React.useRef(null);
+  const [cameraRole, setCameraRole] = React.useState(cal?.camera_role || (query.view === "side" ? "side" : "main"));
   // Normalized {x1,y1,x2,y2} crop marking the main field view (null = full frame).
-  const [section, setSection] = React.useState(cal?.section_of_interest || null);
+  const [draftSection, setSection] = React.useState(cal?.section_of_interest);
   const [cameraLabel, setCameraLabel] = React.useState(cal?.camera || "");
-  const [eventKey, setEventKey] = React.useState(cal?.event_id || "");
+  const [eventKey, setEventKey] = React.useState(cal?.event_id ?? null);
   const [saving, setSaving] = React.useState(false);
-  const [loadedFrom, setLoadedFrom] = React.useState(cal ? cal.id : null);
-
-  // Editing an existing calibration: the snapshot may land after mount.
-  React.useEffect(() => {
-    if (!isNew && cal && loadedFrom !== cal.id) {
-      const timer = window.setTimeout(() => {
-        setPairs(pairsFrom(cal));
-        setCameraLabel(cal.camera || "");
-        setEventKey(cal.event_id || "");
-        setSection(cal.section_of_interest || null);
-        setLoadedFrom(cal.id);
-      }, 0);
-      return () => window.clearTimeout(timer);
-    }
-    return undefined;
-  }, [isNew, cal, loadedFrom]);
+  const [tagScan, setTagScan] = React.useState(null);
+  const [scanning, setScanning] = React.useState(false);
+  const [fieldLayout, setFieldLayout] = React.useState(cal?.tag_fit?.field || "welded");
+  const [tagDraft, setTagDraft] = React.useState(null);
+  const [tagToMark, setTagToMark] = React.useState("");
 
   // Frame source: picked by event + match. Each match with a video-bearing
   // job maps to its newest such job; matches with only a TBA YouTube link are
@@ -161,14 +182,14 @@ export function CalibrationEditorView({ id }) {
   // jobs never paired stay reachable under "Unpaired jobs".
   // Source ids: a job id, or "yt:<match_key>" for a YouTube-backed match.
   const videoJobs = data.jobs.filter((j) => j.status === "complete" || j.status === "processing");
-  const [sourceId, setSourceId] = React.useState("");
+  const [sourceId, setSourceId] = React.useState(fromJobId || cal?.tag_fit?.source_id || "");
   const jobsByMatch = React.useMemo(() => {
     const map = new Map();
     for (const j of videoJobs) {
-      if (j.match && j.match !== "unpaired" && !map.has(j.match)) map.set(j.match, j); // jobs arrive newest-first
+      if (j.match && j.match !== "unpaired" && (!map.has(j.match) || j.id === sourceId)) map.set(j.match, j);
     }
     return map;
-  }, [videoJobs]);
+  }, [videoJobs, sourceId]);
   const matchesWithVideo = data.matches.filter(
     (m) => (jobsByMatch.has(m.id) || jobsByMatch.has(m.key)) && (!eventKey || m.event_id === eventKey),
   );
@@ -187,10 +208,17 @@ export function CalibrationEditorView({ id }) {
   const effectiveSourceId = sourceId || defaultSourceId;
   const ytKey = effectiveSourceId.startsWith("yt:") ? effectiveSourceId.slice(3) : null;
   const ytMatch = ytKey ? data.getMatch(ytKey) : null;
-  const [frameTime, setFrameTime] = React.useState(2.0);
+  const [chosenFrameTime, setFrameTime] = React.useState(cal?.tag_fit?.frame_time ?? null);
   const [scrubOpen, setScrubOpen] = React.useState(false);
   const [videoMeta, setVideoMeta] = React.useState({ width: 1280, height: 720, duration: 0 });
   const job = ytKey ? null : data.jobs.find((j) => j.id === effectiveSourceId);
+  const sourceCalibration = data.calibrations.find((item) => item.id === job?.calibration_id);
+  const section = draftSection === undefined
+    ? (cameraRole === "main" ? sourceCalibration?.section_of_interest || job?.params?.auto_calibration?.main?.section || null : null)
+    : draftSection;
+  const needsSideArea = cameraRole === "side" && !section;
+  const start = job?.params?.match_start_video_ts;
+  const frameTime = chosenFrameTime ?? (start == null ? 2 : Math.min(Number(start) + 5, videoMeta.duration || Infinity));
 
   // YouTube sources download on demand; poll until the cache file lands.
   // ytState: null | "downloading" | "ready" | { error }
@@ -234,7 +262,7 @@ export function CalibrationEditorView({ id }) {
 
   // Picking a match ties the calibration to that match's event; an explicit
   // event choice overrides (and filters the match list).
-  const effectiveEventKey = eventKey || (isNew && (job?.event || ytMatch?.event_id)) || "";
+  const effectiveEventKey = eventKey ?? (isNew ? job?.event || ytMatch?.event_id || "" : "");
   const pickEvent = (id) => {
     setEventKey(id || "");
     // Drop a selected snapshot that belongs to a different event.
@@ -249,6 +277,77 @@ export function CalibrationEditorView({ id }) {
   const imageSize = React.useMemo(() => [videoMeta.width, videoMeta.height], [videoMeta.width, videoMeta.height]);
   const fit = useHomographyFit(pairs, imageSize);
   const rms = fit.rms_error;
+  const tagSource = {
+    ...(ytKey ? { match_key: ytKey } : { job_id: effectiveSourceId }),
+    frame_time: frameTime,
+    field: fieldLayout,
+    camera_role: cameraRole,
+    section_of_interest: section,
+    event_key: effectiveEventKey || null,
+  };
+  const tagSourceKey = JSON.stringify(tagSource);
+  const savedTagFit = cal?.tag_fit;
+  const savedMarks = savedTagFit?.source_id === effectiveSourceId && savedTagFit.frame_time === frameTime
+    && savedTagFit.field === fieldLayout && (cal?.event_id || null) === tagSource.event_key && cameraRole === "side"
+    && JSON.stringify(cal.section_of_interest) === JSON.stringify(section) ? savedTagFit.tag_centers : null;
+  const tagCenters = tagDraft?.key === tagSourceKey ? tagDraft.centers : savedMarks || {};
+  const tagArgs = { ...tagSource, tag_centers: tagCenters };
+  const tagKey = JSON.stringify(tagArgs);
+  const currentScan = tagScan?.key === tagKey ? tagScan : null;
+  const tagResult = currentScan?.result;
+  const tagIssue = currentScan?.error || tagResult?.reason;
+  const tagScanOnFrame = tagScan?.source === tagSourceKey ? tagScan.catalog : null;
+  const decodedTags = tagScanOnFrame?.tags || [];
+  const choices = (tagScanOnFrame?.layout_tags || []).filter((tag) => !decodedTags.some((decoded) => decoded.id === tag.id));
+  const selectedTag = choices.find((tag) => String(tag.id) === tagToMark);
+  const markIds = Object.keys(tagCenters);
+  const usedMarks = Object.fromEntries(Object.entries(tagCenters).filter(([tag]) => !decodedTags.some((d) => String(d.id) === tag)));
+  const decodedMarks = markIds.filter((tag) => !usedMarks[tag]);
+  const fieldCoverage = currentScan ? tagResult?.field_x_range : cal?.field_x_range;
+
+  const markTag = (id, coords) => {
+    const centers = { ...tagCenters };
+    if (coords) centers[id] = coords;
+    else delete centers[id];
+    setTagDraft({ key: tagSourceKey, centers });
+    setTagToMark("");
+  };
+
+  const pickSourcePoint = (point) => {
+    if (mode === "pick") {
+      setPending((prev) => ({ ...prev, img: point }));
+    } else if (selectedTag && section) {
+      if (point.x < section.x1 || point.x > section.x2 || point.y < section.y1 || point.y > section.y2) {
+        toast.error("Click the tag center inside the side camera field area");
+        return;
+      }
+      if (Object.keys(tagCenters).length >= 12 && !tagCenters[selectedTag.id]) {
+        toast.error("Remove a marked tag before adding another");
+        return;
+      }
+      markTag(selectedTag.id, [point.x, point.y]);
+    }
+  };
+
+  const pickPointsManually = () => {
+    setMode("pick");
+    window.requestAnimationFrame(() => modeControls.current?.querySelector('[aria-pressed="true"]')?.focus());
+  };
+
+  const scanAprilTags = async () => {
+    setScanning(true);
+    try {
+      const result = await apiPost("/api/calibrations/tags", tagArgs);
+      setTagScan({ key: tagKey, source: tagSourceKey, catalog: result, result });
+    } catch (err) {
+      setTagScan((previous) => ({
+        key: tagKey, source: tagSourceKey, catalog: previous?.source === tagSourceKey ? previous.catalog : null,
+        error: err instanceof Error ? err.message : String(err),
+      }));
+    } finally {
+      setScanning(false);
+    }
+  };
 
   const commitPair = () => {
     if (!pending.img || !pending.field) return;
@@ -293,32 +392,55 @@ export function CalibrationEditorView({ id }) {
     const value = Number(rawValue);
     if (!Number.isFinite(value)) return;
     setSection((previous) => ({
-      ...(previous || { x1: 0.1, y1: 0.1, x2: 0.9, y2: 0.9 }),
+      ...(previous || section || { x1: 0.1, y1: 0.1, x2: 0.9, y2: 0.9 }),
       [axis]: Math.min(1, Math.max(0, value)),
     }));
   };
 
   const save = async () => {
-    if (pairs.length < 4) {
+    if (mode === "tags" ? scanning || !tagResult?.available : pairs.length < 4) {
+      if (mode === "tags") return;
       toast.error("A homography needs at least 4 point pairs");
       return;
     }
     setSaving(true);
     try {
-      const res = await apiPost("/api/calibrations", {
+      const res = mode === "tags"
+        ? await apiPost("/api/calibrations/tags", {
+          ...tagArgs, calibration_id: isNew ? undefined : id,
+          camera_label: cameraLabel.trim() || (cameraRole === "side" ? "Side camera" : "Main camera"), save: true,
+        })
+        : await apiPost("/api/calibrations", {
         calibration_id: isNew ? undefined : id,
         event_key: effectiveEventKey || null,
-        camera_label: cameraLabel.trim() || "default",
+        camera_label: cameraLabel.trim() || (cameraRole === "side" ? "Side camera" : "default"),
+        camera_role: cameraRole,
         image_points: pairs.map((p) => [p.img.x, p.img.y]),
         field_points: pairs.map((p) => [p.field.x, p.field.y]),
         image_size: imageSize,
         section_of_interest: section,
       });
+      const anchorCount = mode === "tags" ? `${res.tags.length} decoded tags` : `${pairs.length} point pairs`;
       toast.success(`Saved ${res.calibration_id}`, {
-        description: res.rms_error != null ? `RMS ${res.rms_error.toFixed(2)} px over ${pairs.length} points` : `${pairs.length} point pairs`,
+        description: res.rms_error != null ? `${res.rms_error.toFixed(2)} px RMS · ${anchorCount}` : anchorCount,
       });
       data.refresh();
-      navigate("/calibrations");
+      const fromJob = fromJobId ? data.jobs.find((j) => j.id === fromJobId) : null;
+      if (fromJob && res.calibration_id) {
+        const matchKey = fromJob.match !== "unpaired" ? fromJob.match : "";
+        const main = cameraRole === "side" ? query.main || fromJob.calibration_id : res.calibration_id;
+        const previousSides = query.sides?.split(",") || fromJob.params?.side_calibration_ids || [];
+        const sides = cameraRole === "side" ? [...new Set([res.calibration_id, ...previousSides])].slice(0, 2) : previousSides;
+        navigate(`/track?${new URLSearchParams({
+          ...(matchKey ? { match: matchKey } : {}),
+          ...(fromJob.event ? { event: fromJob.event } : {}),
+          ...(main ? { calibration: main } : {}),
+          ...(sides.length ? { sides: sides.join(",") } : {}),
+          from: fromJob.id,
+        })}`);
+      } else {
+        navigate("/calibrations");
+      }
     } catch (err) {
       toast.error("Could not save calibration", { description: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -331,29 +453,41 @@ export function CalibrationEditorView({ id }) {
       <div className="view-head" style={{ paddingTop: 12, paddingBottom: 10 }}>
         <div>
           <h1>
-            {isNew ? "New calibration" : id}
+            {isNew ? "New calibration" : (cal?.camera || "Calibration")}
             <span className="sub">
-              {cal ? `${cal.venue} · ${cal.camera}` : "Pair points between a video frame and the top-down field"}
+              {cal ? data.getEvent(cal.event_id)?.name || cal.event_id || "Unassigned" : null}
             </span>
           </h1>
           <div className="lede">
+            {mode === "tags" ? <>
+              <span>{tagResult?.tags.length ?? cal?.tag_fit?.ids.length ?? 0} stable decoded tags</span>
+              {markIds.length > 0 && <span>· {markIds.length - decodedMarks.length} marked</span>}
+              <span>·</span>
+              <span>{tagResult?.available ? `${tagResult.rms_error.toFixed(2)} px tag fit` : cal?.tag_fit && cal.rms != null ? `${cal.rms.toFixed(2)} px saved fit` : "NAPA AprilTag calibration"}</span>
+              {fieldCoverage && <>
+                <span>·</span>
+                <span>Covers {Math.round(100 * (fieldCoverage[1] - fieldCoverage[0]))}% of field length</span>
+              </>}
+            </> : <>
             <span className="mono">{pairs.length}</span> point pairs (min 4)
             <span>·</span>
             <span>fit</span>
             {rms != null
               ? <span className="mono" style={{ color: rmsColor(rms) }}>{rms.toFixed(2)} px RMS</span>
               : <span className="muted">needs ≥ 4 points</span>}
+            </>}
           </div>
         </div>
-        <div className="tail">
-          <Segmented value={mode} onChange={setMode} items={[
+        <div className="tail" ref={modeControls}>
+          <Segmented label="Calibration mode" value={mode} onChange={setMode} items={[
+            { id: "tags", label: "AprilTags" },
             { id: "pick", label: "Pick points" },
             { id: "section", label: "Field area" },
             { id: "preview", label: "Preview fit" },
           ]} />
           <Link className="btn" to="/calibrations"><Icon name="x" size={12} /> Discard</Link>
-          <button className="btn primary" disabled={saving || pairs.length < 4} onClick={save}>
-            <Icon name="check" size={12} /> {saving ? "Saving…" : "Save calibration"}
+          <button className="btn primary" disabled={saving || needsSideArea || (mode === "tags" ? scanning || !tagResult?.available : pairs.length < 4)} onClick={save}>
+            <Icon name="check" size={12} /> {saving ? "Saving…" : mode === "tags" ? "Save AprilTag calibration" : "Save calibration"}
           </button>
         </div>
       </div>
@@ -370,6 +504,7 @@ export function CalibrationEditorView({ id }) {
         />
         <span>Match</span>
         <Picker
+          ariaLabel="Source match"
           style={{ width: 250 }}
           value={effectiveSourceId || null}
           onChange={(id) => setSourceId(id || "")}
@@ -411,13 +546,17 @@ export function CalibrationEditorView({ id }) {
           )}
         />
         <span className="kbd mono">t = {frameTime.toFixed(1)}s</span>
-        <button className={`btn sm ${scrubOpen ? "" : "ghost"}`} onClick={() => setScrubOpen((o) => !o)}>
+        <button type="button" className={`btn sm ${scrubOpen ? "" : "ghost"}`} aria-expanded={scrubOpen} onClick={() => setScrubOpen((o) => !o)}>
           <Icon name="edit" size={11} /> Change frame
         </button>
         <span className="sep" />
         <span>Camera</span>
-        <input className="input" style={{ height: 24, fontSize: 11, width: 130 }}
+        <input className="input" style={{ height: 24, fontSize: 11, width: 130 }} aria-label="Camera label"
           placeholder="camera label" value={cameraLabel} onChange={(e) => setCameraLabel(e.target.value)} />
+        <select className="input" aria-label="Camera view" value={cameraRole} onChange={(e) => setCameraRole(e.target.value)}>
+          <option value="main">Main view</option>
+          <option value="side">Side view</option>
+        </select>
         <span className="grow" />
         {mode === "section" ? (
           <>
@@ -428,6 +567,19 @@ export function CalibrationEditorView({ id }) {
               Drag a box around the main field view — detection only runs inside it. Leave unset to use the full frame.
             </span>
           </>
+        ) : mode === "tags" ? (
+          <>
+            <label className="row" style={{ gap: 6 }}>
+              <span>Field layout</span>
+              <select className="input" value={fieldLayout} onChange={(e) => setFieldLayout(e.target.value)}>
+                <option value="welded">Welded</option>
+                <option value="andymark">AndyMark</option>
+              </select>
+            </label>
+            <button className="btn sm" disabled={!videoSrc || needsSideArea || scanning || saving} onClick={scanAprilTags}>
+              {scanning ? "Scanning…" : "Scan AprilTags"}
+            </button>
+          </>
         ) : (
           <span style={{ fontSize: 11.5 }}>
             Click matching points on the snapshot and the field, then add the pair. <span className="kbd">Shift</span>+click a point to delete it.
@@ -436,12 +588,56 @@ export function CalibrationEditorView({ id }) {
       </div>
 
       <div className="view-body">
+        {needsSideArea && mode !== "section" && (
+          <div className="tbl-note">
+            Draw a field area around this side view before scanning or saving.
+            {" "}<button type="button" className="btn sm ghost" onClick={() => setMode("section")}>Set field area</button>
+          </div>
+        )}
+        {mode === "tags" && !needsSideArea && (
+          <div className="tbl-note">
+            <span role="status">
+              {scanning ? "Scanning nearby frames for stable decoded IDs…"
+                : tagIssue
+                || (tagResult?.available
+                  ? `Decoded IDs ${tagResult.tags.map((tag) => tag.id).join(", ")}. Review the marked tags, then save the camera fit.`
+                  : Object.keys(tagCenters).length ? "Scan again to fit the camera with your marked tags."
+                  : videoSrc
+                    ? "Choose a clear frame. Use Field area to isolate the camera you want to calibrate."
+                    : "Select a recording to scan its AprilTags.")}
+            </span>
+            {tagIssue && (
+              <> <button className="btn sm ghost" type="button" onClick={pickPointsManually}>Pick points manually</button></>
+            )}
+          </div>
+        )}
+        {mode === "tags" && cameraRole === "side" && (choices.length > 0 || markIds.length > 0) && (
+          <div className="tbl-note">
+            {choices.length > 0 && <label>
+              Mark distant tag{" "}
+              <select value={selectedTag ? tagToMark : ""} onChange={(e) => setTagToMark(e.target.value)}>
+                <option value="">Choose tag</option>
+                {choices.map((tag) => <option key={tag.id} value={tag.id}>Tag {tag.id}</option>)}
+              </select>
+            </label>}
+            {" "}{selectedTag
+              ? `Click where the diagonals of tag ${selectedTag.id} cross in the source frame.`
+              : choices.length > 0 && "Choose a visible tag by its field location. Use at least three spread across different structures."}
+            {markIds.map((tag) => (
+              <button key={tag} className="btn sm ghost" type="button" onClick={() => markTag(tag, null)}>Remove mark {tag}</button>
+            ))}
+            {decodedMarks.length > 0 && <span> · Using decoded corners for {decodedMarks.join(", ")}</span>}
+            {tagResult?.held_out_tag_error_px != null && (
+              <span> · {tagResult.held_out_tag_error_px.toFixed(2)} px held-out tag error</span>
+            )}
+          </div>
+        )}
         <div className="cal-grid">
           <div className="cal-pane">
             <div className="hd">
               <Icon name="play" size={12} />
               <span>
-                {job ? `Snapshot from ${job.id}` : ytMatch ? `Snapshot from YouTube · ${ytMatch.label}` : "Snapshot"}
+                {effectiveSourceId ? "Source frame" : "Snapshot"}
               </span>
               <span className="tail">
                 {job ? shortMatchKey(job.match) : ytMatch ? data.getEvent(ytMatch.event_id)?.code : "—"} · {fmtTime(frameTime)}
@@ -459,11 +655,13 @@ export function CalibrationEditorView({ id }) {
                 pairs={pairs}
                 pending={pending}
                 activeIdx={activeIdx}
-                pickEnabled={mode === "pick"}
+                pickEnabled={mode === "pick" || (mode === "tags" && Boolean(selectedTag))}
                 sectionMode={mode === "section"}
                 section={section}
+                tags={mode === "tags" ? decodedTags : undefined}
+                markedTags={mode === "tags" ? usedMarks : undefined}
                 onSectionChange={setSection}
-                onPick={(pt) => setPending((prev) => ({ ...prev, img: pt }))}
+                onPick={pickSourcePoint}
                 onSelect={setActiveIdx}
                 onDelete={removePair}
                 onMeta={setVideoMeta}
@@ -489,6 +687,19 @@ export function CalibrationEditorView({ id }) {
               <FieldSchematic showLabels
                 summary={`Top-down calibration reference with ${pairs.length} paired points.`}>
                 <FieldClickLayer enabled={mode === "pick"} onPick={(pt) => setPending((prev) => ({ ...prev, field: pt }))} />
+                {mode === "tags" && tagScanOnFrame?.season === 2026 && decodedTags.filter((tag) => tag.field_position).map((tag) => {
+                  const { cx, cy } = fcoord(...tag.field_position);
+                  return <circle key={tag.id} cx={cx} cy={cy} r={48} fill="var(--ok)" stroke="black" strokeWidth={9}>
+                    <title>Tag {tag.id}</title>
+                  </circle>;
+                })}
+                {mode === "tags" && tagScanOnFrame?.season === 2026
+                  && choices.filter((tag) => tagCenters[tag.id] || tag.id === selectedTag?.id).map((tag) => {
+                    const { cx, cy } = fcoord(...tag.field_position);
+                    return <g key={tag.id}><circle cx={cx} cy={cy} r={72} fill="var(--mark)" stroke="black" strokeWidth={9} />
+                      <text x={cx} y={cy + 18} textAnchor="middle" fontSize="56" fontWeight="700" fill="black">{tag.id}</text>
+                    </g>;
+                  })}
                 {pairs.map((p, i) => {
                   const c = fcoord(p.field.x, p.field.y);
                   return (
@@ -496,7 +707,7 @@ export function CalibrationEditorView({ id }) {
                       onClick={(e) => { e.stopPropagation(); if (e.shiftKey) removePair(i); else setActiveIdx(i); }}>
                       <circle cx={c.cx} cy={c.cy} r={80}
                         fill="oklch(0.5 0 0 / 0.2)"
-                        stroke={i === activeIdx ? "var(--accent)" : "var(--warn)"}
+                        stroke={i === activeIdx ? "var(--mark)" : "var(--warn)"}
                         strokeWidth={i === activeIdx ? 14 : 9} />
                       <text x={c.cx} y={c.cy + 22} textAnchor="middle"
                         fontFamily="Geist Mono" fontSize="62" fontWeight="600" fill="white">{i + 1}</text>
@@ -507,7 +718,7 @@ export function CalibrationEditorView({ id }) {
                   const c = fcoord(pending.field.x, pending.field.y);
                   return (
                     <circle cx={c.cx} cy={c.cy} r={80} fill="none"
-                      stroke="var(--accent)" strokeWidth={10} strokeDasharray="26 18" />
+                      stroke="var(--mark)" strokeWidth={10} strokeDasharray="26 18" />
                   );
                 })()}
                 {/* real reprojections: image points mapped through the fitted homography */}
@@ -554,7 +765,7 @@ export function CalibrationEditorView({ id }) {
           </Section>
         )}
 
-        <Section
+        {mode !== "tags" && <Section
           title="Point pairs"
           tail={
             <>
@@ -626,7 +837,7 @@ export function CalibrationEditorView({ id }) {
               {pairs.map((p, i) => {
                 const err = fit.point_errors[i];
                 return (
-                  <tr key={i} className={`rowlink ${i === activeIdx ? "selected" : ""}`} onClick={() => setActiveIdx(i)}>
+                  <tr key={i} className={i === activeIdx ? "selected" : ""}>
                     <td>
                       <button type="button" className="link-button mono"
                         aria-pressed={i === activeIdx}
@@ -654,7 +865,7 @@ export function CalibrationEditorView({ id }) {
               })}
             </tbody>
           </table>
-        </Section>
+        </Section>}
       </div>
     </>
   );
@@ -680,7 +891,7 @@ function FieldClickLayer({ enabled, onPick }) {
   );
 }
 
-function SnapshotCanvas({ videoSrc, missing, frameTime, pairs, pending, activeIdx, pickEnabled, sectionMode, section, onSectionChange, onPick, onSelect, onDelete, onMeta }) {
+function SnapshotCanvas({ videoSrc, missing, frameTime, pairs, pending, activeIdx, pickEnabled, sectionMode, section, tags, markedTags, onSectionChange, onPick, onSelect, onDelete, onMeta }) {
   const videoRef = React.useRef(null);
   const [meta, setMeta] = React.useState({ width: 1280, height: 720, duration: 0 });
   const [erroredSrc, setErroredSrc] = React.useState(null);
@@ -790,7 +1001,7 @@ function SnapshotCanvas({ videoSrc, missing, frameTime, pairs, pending, activeId
               <path fillRule="evenodd" fill="rgba(0,0,0,0.45)"
                 d={`M0 0H${vw}V${vh}H0Z M${x1} ${y1}H${x2}V${y2}H${x1}Z`} />
               <rect x={x1} y={y1} width={x2 - x1} height={y2 - y1} fill="none"
-                stroke="var(--accent)" strokeWidth={sectionMode ? 2 : 1.25}
+                stroke="var(--mark)" strokeWidth={sectionMode ? 2 : 1.25}
                 strokeDasharray={drag ? "6 4" : undefined} />
               {sectionMode && (
                 <text x={x1 + 6} y={y1 + 16} fontFamily="Geist Mono" fontSize="12" fill="white">
@@ -800,15 +1011,32 @@ function SnapshotCanvas({ videoSrc, missing, frameTime, pairs, pending, activeId
             </g>
           );
         })()}
+        <g pointerEvents="none">
+          {tags?.map((tag) => (
+            <g key={tag.id}>
+              <polygon points={tag.corners.map(([x, y]) => `${x * vw},${y * vh}`).join(" ")}
+                fill="none" stroke="var(--ok)" strokeWidth="3" />
+              <text x={tag.corners[0][0] * vw} y={tag.corners[0][1] * vh - 7}
+                fill="white" stroke="black" strokeWidth="3" paintOrder="stroke" fontSize="24" fontWeight="700">{tag.id}</text>
+            </g>
+          ))}
+          {Object.entries(markedTags || {}).map(([tag, [x, y]]) => (
+            <g key={tag}>
+              <circle cx={x * vw} cy={y * vh} r="8" fill="none" stroke="var(--mark)" strokeWidth="2" />
+              <text x={x * vw + 10} y={y * vh - 8} fill="white" stroke="black" strokeWidth="3" paintOrder="stroke"
+                fontSize="24" fontWeight="700">{tag}</text>
+            </g>
+          ))}
+        </g>
         <g pointerEvents={sectionMode ? "none" : undefined}>
         {pairs.map((p, i) => (
           <g key={i} style={{ cursor: "pointer" }}
             onClick={(e) => { e.stopPropagation(); if (e.shiftKey) onDelete(i); else onSelect(i); }}>
-            <line x1={p.img.x * vw - 10} y1={p.img.y * vh} x2={p.img.x * vw + 10} y2={p.img.y * vh} stroke="var(--accent)" strokeWidth="1" opacity="0.6" />
-            <line x1={p.img.x * vw} y1={p.img.y * vh - 10} x2={p.img.x * vw} y2={p.img.y * vh + 10} stroke="var(--accent)" strokeWidth="1" opacity="0.6" />
+            <line x1={p.img.x * vw - 10} y1={p.img.y * vh} x2={p.img.x * vw + 10} y2={p.img.y * vh} stroke="var(--mark)" strokeWidth="1" opacity="0.6" />
+            <line x1={p.img.x * vw} y1={p.img.y * vh - 10} x2={p.img.x * vw} y2={p.img.y * vh + 10} stroke="var(--mark)" strokeWidth="1" opacity="0.6" />
             <circle cx={p.img.x * vw} cy={p.img.y * vh} r={i === activeIdx ? 14 : 12}
               fill="oklch(0.5 0 0 / 0.2)"
-              stroke={i === activeIdx ? "var(--accent)" : "var(--warn)"}
+              stroke={i === activeIdx ? "var(--mark)" : "var(--warn)"}
               strokeWidth={i === activeIdx ? 2.5 : 1.5} />
             <text x={p.img.x * vw} y={p.img.y * vh + 3} textAnchor="middle"
               fontFamily="Geist Mono" fontSize="10" fontWeight="600" fill="white">{i + 1}</text>
@@ -816,7 +1044,7 @@ function SnapshotCanvas({ videoSrc, missing, frameTime, pairs, pending, activeId
         ))}
         {pending?.img && (
           <circle cx={pending.img.x * vw} cy={pending.img.y * vh} r={13} fill="none"
-            stroke="var(--accent)" strokeWidth="2" strokeDasharray="5 4" />
+            stroke="var(--mark)" strokeWidth="2" strokeDasharray="5 4" />
         )}
         </g>
       </svg>
