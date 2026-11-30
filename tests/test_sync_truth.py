@@ -29,6 +29,8 @@ def test_missing_local_model_does_not_queue_fake_remote_work(tmp_path, monkeypat
     source.write_bytes(b"video")
     monkeypatch.setattr(settings, "upload_dir", uploads)
     monkeypatch.setattr(settings, "model_path", tmp_path / "missing.onnx")
+    monkeypatch.setattr(settings, "bumper_model_path", tmp_path / "missing-bumpers.onnx")
+    monkeypatch.setattr(settings, "offpalette_model_path", tmp_path / "missing-offpalette.onnx")
     client = TestClient(app)
 
     job = client.post(

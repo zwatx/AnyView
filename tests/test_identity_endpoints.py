@@ -55,6 +55,24 @@ def _seed_flagged_job(conn):
     )
 
 
+def test_video_track_anchors_are_exact_bounded_and_hide_ignored_tracks(temp_db):
+    with tx() as conn:
+        _seed_flagged_job(conn)
+        conn.execute("UPDATE tracks SET ignored = 1 WHERE track_id = ?", (f"{JOB}_2",))
+        conn.executemany(
+            "INSERT INTO track_points (track_id, frame_index, video_ts, bbox_json, confidence) VALUES (?, ?, ?, ?, 0.9)",
+            [(f"{JOB}_{slot}", frame, frame / 10, dumps([10, 20.5, 30, 40]))
+             for slot in (1, 2) for frame in reversed(range(6))],
+        )
+
+    anchors = TestClient(app).get(f"/api/jobs/{JOB}/identity").json()["video_track_anchors"]
+
+    assert sorted(anchors, key=lambda anchor: anchor["frame_index"]) == [
+        {"track_id": f"{JOB}_1", "frame_index": frame, "alliance": "red", "bbox": [10, 20.5, 30, 40]}
+        for frame in range(4)
+    ]
+
+
 def test_dismiss_marks_event_and_survives_resolve(temp_db):
     with tx() as conn:
         _seed_flagged_job(conn)
@@ -110,6 +128,35 @@ def test_manual_identity_correction_replaces_previous_answer(temp_db):
         if segment["segment_id"] == segment_id
     )
     assert solved_segment["team_key"] == "frc2"
+
+
+def test_opening_lineup_without_clusters_updates_team_paths_atomically(temp_db):
+    with tx() as conn:
+        _seed_flagged_job(conn)
+        conn.execute("DELETE FROM track_events WHERE job_id = ?", (JOB,))
+        conn.executemany(
+            "INSERT INTO track_points (track_id, frame_index, video_ts, match_ts, bbox_json,"
+            " field_x, field_y, confidence) VALUES (?, ?, ?, ?, '[]', ?, 0.5, 1)",
+            [(f"{JOB}_{tid}", 40, 42, 2, tid / 10) for tid in (1, 2, 3)],
+        )
+    solve_job(JOB)
+    client = TestClient(app)
+    route = f"/api/jobs/{JOB}/identity/lineup"
+    segment1, segment2, segment3 = (f"{JOB}_{tid}_s0" for tid in (1, 2, 3))
+    bad = client.put(route, json={"assignments": {segment1: "frc2", segment2: "frc2"}})
+    assert bad.status_code == 400
+    assert client.put(route, json={"assignments": {segment1: ""}}).status_code == 400
+    assert not rows("SELECT * FROM identity_evidence WHERE source = 'manual'")
+
+    good = client.put(route, json={"assignments": {segment1: "frc2", segment2: "frc1", segment3: "frc3"}})
+    assert good.status_code == 200
+    assert not good.json()["clusters"]
+    assert [row["manual_team_key"] for row in good.json()["lineup"]] == ["frc2", "frc1", "frc3"]
+    solve_job(JOB)
+    track = client.get("/api/track-points", params={"team_key": "frc2"}).json()["tracks"][0]
+    assert track["track_id"] == f"{JOB}_1"
+    assert track["points"][0][:3] == [2, 0.1, 0.5]
+    assert track["video_offset"] == 40
 
 
 def test_migration_keeps_latest_legacy_manual_answer(temp_db):

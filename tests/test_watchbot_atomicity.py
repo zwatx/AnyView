@@ -7,6 +7,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from server.app.bumper_digits import lineup_suggestions, save_lineup_suggestions
 from server.app.config import settings
 from server.app.db import loads, one, tx, utcnow
 from server.app.watchbot import _MatchCapture
@@ -108,7 +109,8 @@ def test_live_worker_records_exception_and_stops():
         capture.ensure_worker_healthy()
 
 
-def test_staged_refinement_replaces_database_and_files_together(temp_db):
+@pytest.mark.parametrize("with_lineup", [False, True])
+def test_staged_refinement_replaces_database_and_files_together(temp_db, with_lineup):
     target = "job_watch_live"
     stage = f"{target}_refine_test"
     now = utcnow()
@@ -156,6 +158,10 @@ def test_staged_refinement_replaces_database_and_files_together(temp_db):
     old_crops = settings.output_dir / f"{target}_crops"
     old_crops.mkdir()
     (old_crops / "old.jpg").write_text("stale")
+    hint = {"team_key": "frc999", "video_ts": 1.5, "reads": 2, "span_seconds": 0.5}
+    if with_lineup:
+        (settings.output_dir / f"{stage}_crops").mkdir()
+        save_lineup_suggestions(stage, {f"{stage}_1": hint})
 
     capture = _capture_shell(target)
     capture._promote_staged_job(stage, {"detections_path": str(stage_detection)})
@@ -172,7 +178,9 @@ def test_staged_refinement_replaces_database_and_files_together(temp_db):
     )
     assert point == {"frame_index": 4, "confidence": 0.9}
     assert target_detection.read_text() == "new"
-    assert not old_crops.exists()
+    assert not (old_crops / "old.jpg").exists()
+    assert old_crops.exists() is with_lineup
+    assert lineup_suggestions(target) == ({f"{target}_1": hint} if with_lineup else {})
 
 
 def test_failed_stage_publish_restores_live_files(temp_db):

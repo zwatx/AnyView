@@ -10,5 +10,6 @@ numpy>=2.0
 # exactly one headless OpenCV wheel installed so cv2 is not assembled from two
 # conflicting packages and server environments do not pull GUI dependencies.
 opencv-contrib-python-headless>=4.10,<5
+napa-vision==0.6.1
 onnxruntime>=1.20
 yt-dlp>=2025.1.1

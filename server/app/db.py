@@ -335,6 +335,8 @@ CREATE TABLE IF NOT EXISTS watch_bots (
   stream_url TEXT NOT NULL,
   event_key TEXT,
   status TEXT NOT NULL DEFAULT 'idle',
+  enabled INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
   auto_track INTEGER NOT NULL DEFAULT 1,
   settings_json TEXT NOT NULL DEFAULT '{}',
   local_dirty INTEGER NOT NULL DEFAULT 1,
@@ -400,6 +402,17 @@ def _migrate(conn) -> None:
     cal_cols = {row["name"] for row in conn.execute("PRAGMA table_info(calibrations)").fetchall()}
     if "section_of_interest_json" not in cal_cols:
         conn.execute("ALTER TABLE calibrations ADD COLUMN section_of_interest_json TEXT")
+    watch_bot_cols = {
+        row["name"] for row in conn.execute("PRAGMA table_info(watch_bots)").fetchall()
+    }
+    if "enabled" not in watch_bot_cols:
+        conn.execute("ALTER TABLE watch_bots ADD COLUMN enabled INTEGER NOT NULL DEFAULT 0")
+        conn.execute(
+            "UPDATE watch_bots SET enabled = 1"
+            " WHERE status IN ('connecting', 'watching', 'match')"
+        )
+    if "last_error" not in watch_bot_cols:
+        conn.execute("ALTER TABLE watch_bots ADD COLUMN last_error TEXT")
 
     # Manual identity evidence is an authoritative answer, not an accumulating
     # vote. Older builds appended a new weight-50 row for every correction,

@@ -5,10 +5,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import cv2
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 
+from server.app import evidence
+from server.app.bumper_digits import lineup_suggestions
 from server.app.config import settings
-from server.app.db import dumps, tx, utcnow
+from server.app.db import dumps, rows, tx, utcnow
 from server.app.evidence import (
     _CLUSTER_CROP_RE,
     _LINEUP_CROP_RE,
@@ -116,6 +119,29 @@ def _crop_dir():
     return settings.output_dir / f"{JOB}_crops"
 
 
+def test_short_opening_segment_gets_a_separate_crop_budget(temp_db, monkeypatch):
+    monkeypatch.setattr(evidence, "_DIGIT_SEGMENTS", 1)
+    with tx() as conn:
+        _seed(conn, None)
+        track = f"{JOB}_2"
+        conn.execute("UPDATE track_segments SET end_frame=15 WHERE segment_id=?", (f"{track}_s0",))
+        for segment, start, end in ((1, 16, 40), (2, 600, 700)):
+            conn.execute(
+                "INSERT INTO track_segments (segment_id, job_id, track_id, start_frame, end_frame, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (f"{track}_s{segment}", JOB, track, start, end, utcnow()),
+            )
+        conn.execute("UPDATE track_points SET match_ts=video_ts, video_ts=video_ts+40 WHERE track_id=?", (track,))
+        conn.execute(
+            "INSERT INTO track_points (track_id, frame_index, video_ts, match_ts, bbox_json, confidence)"
+            " VALUES (?, 650, 72.5, 32.5, '[0,0,20,20]', 0.9)", (track,),
+        )
+    _, regular = evidence._segment_digit_plan(JOB, FPS)
+    _, opening = evidence._segment_digit_plan(JOB, FPS, opening_only=True)
+    assert {segment for picks in regular.values() for segment, *_ in picks} == {f"{track}_s2"}
+    assert {segment for picks in opening.values() for segment, *_ in picks} == {f"{track}_s1"}
+
+
 # --- 1. crop pass writes expected files, idempotent -------------------------
 
 def test_crop_pass_writes_lineup_and_cluster_crops(tmp_path, temp_db, monkeypatch):
@@ -186,6 +212,178 @@ def test_identity_payload_includes_crops(tmp_path, temp_db, monkeypatch):
         assert pre_frames == sorted(pre_frames)
         assert all(_CLUSTER_CROP_RE.fullmatch(n).group("pos") == "pre" for n in by_pos["pre"])
         assert all(_CLUSTER_CROP_RE.fullmatch(n).group("pos") == "post" for n in by_pos["post"])
+
+
+@pytest.mark.parametrize("reads, span, expected", [(1, 0, "frc1"), (2, 0.1, "frc1"), (2, 0.5, "frc2")])
+def test_ocr_only_pass_preserves_review_and_exposes_unconfirmed_suggestions(
+    tmp_path, temp_db, monkeypatch, reads, span, expected,
+):
+    _setup(tmp_path, temp_db, monkeypatch)
+    with tx() as conn:
+        conn.execute("UPDATE inference_jobs SET model_id = 'team2102-bumpers' WHERE job_id = ?", (JOB,))
+        conn.execute("UPDATE track_events SET status = 'auto' WHERE job_id = ?", (JOB,))
+        conn.executemany(
+            "INSERT INTO match_alliances (match_key, alliance, station, team_key) VALUES (?, 'blue', ?, ?)",
+            [(MATCH, station, f"frc{station + 3}") for station in (1, 2, 3)],
+        )
+        conn.execute(
+            "INSERT INTO identity_evidence (evidence_id, job_id, segment_id, team_key, source, weight, created_at)"
+            " VALUES ('existing', ?, ?, 'frc1', 'appearance', 1.5, ?)",
+            (JOB, f"{JOB}_1_s0", utcnow()),
+        )
+    model = tmp_path / "digit.onnx"
+    model.touch()
+    monkeypatch.setattr(settings, "bumper_digit_model_path", model)
+    crop_dir = _crop_dir()
+    crop_dir.mkdir()
+    existing_crop = crop_dir / f"cl__{CLUSTER}__t1__f50__pre.jpg"
+    existing_crop.touch()
+
+    def fake_read(model_path, roster, crops, *, rejected):
+        assert model_path == model
+        assert len(roster["red"]) == len(roster["blue"]) == 3
+        assert 1 <= len(crops) <= 6
+        track, alliance, when, _ = next(row for row in crops if row[0] == f"{JOB}_1")
+        assert alliance == "red" and 0 <= when < 15
+        return {track: {"team_key": "frc2", "video_ts": when, "reads": reads, "span_seconds": span}}
+
+    monkeypatch.setattr(evidence, "read_opening_bumpers", fake_read)
+    client = TestClient(app)
+    url = f"/api/jobs/{JOB}/identity"
+    assert client.post(f"{url}/evidence-pass").json()["digit_suggestions"] == 1
+    assert existing_crop.is_file()
+    first = client.get(url).json()["lineup"][0]
+    assert first["bumper_read"]["team_key"] == "frc2"
+    assert first["team_key"] == expected and first["manual_team_key"] is None
+    stored = rows("SELECT source FROM identity_evidence WHERE job_id = ? ORDER BY source", (JOB,))
+    assert stored == ([{"source": "appearance"}, {"source": "bumper"}]
+                      if expected == "frc2" else [{"source": "appearance"}])
+
+    model.unlink()
+    assert client.post(f"{url}/evidence-pass").status_code == 200
+    assert "bumper_read" not in client.get(url).json()["lineup"][0]
+
+
+def test_agreeing_bumper_reads_reassign_only_the_later_segment(tmp_path, temp_db, monkeypatch):
+    _setup(tmp_path, temp_db, monkeypatch)
+    track1, track2 = f"{JOB}_1", f"{JOB}_2"
+    later = f"{track1}_s1"
+    with tx() as conn:
+        conn.execute("UPDATE inference_jobs SET model_id = 'team2102-bumpers' WHERE job_id = ?", (JOB,))
+        conn.execute("UPDATE track_events SET status = 'auto' WHERE job_id = ?", (JOB,))
+        conn.execute("UPDATE track_segments SET end_frame = ? WHERE job_id = ?", (CROSS - 1, JOB))
+        conn.executemany(
+            "INSERT INTO track_segments (segment_id, job_id, track_id, start_frame, end_frame, confidence, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, 0.95, ?)",
+            [(f"{track}_s1", JOB, track, CROSS, N - 1, utcnow()) for track in (track1, track2)],
+        )
+        conn.executemany(
+            "INSERT INTO match_alliances (match_key, alliance, station, team_key) VALUES (?, 'blue', ?, ?)",
+            [(MATCH, station, f"frc{station + 3}") for station in (1, 2, 3)],
+        )
+        conn.executemany(
+            "INSERT INTO identity_evidence (evidence_id, job_id, segment_id, team_key, source, weight, created_at)"
+            " VALUES (?, ?, ?, ?, 'manual', 50, ?)",
+            [(f"pin{index}", JOB, f"{track}_s0", f"frc{index}", utcnow())
+             for index, track in enumerate((track1, track2), 1)],
+        )
+    model = tmp_path / "digits.onnx"
+    model.touch()
+    monkeypatch.setattr(settings, "bumper_digit_model_path", model)
+    monkeypatch.setattr(evidence, "read_opening_bumpers", lambda *_, **__: {})
+
+    def read_segments(_model, _roster, crops, *, contrast_crops, opening_crops):
+        times = [when for segment, _, when, _ in crops if segment == later]
+        assert 2 <= len(times) <= 5
+        assert all(CROSS / FPS <= when < N / FPS for when in times)
+        assert {segment for segment, *_ in crops} == {later, f"{track2}_s1"}
+        assert {segment for segment, *_ in contrast_crops} == {
+            f"{track1}_s0", later, f"{track2}_s0", f"{track2}_s1",
+        }
+        assert not opening_crops
+        return {later: {"team_key": "frc2", "video_ts": times[0], "reads": len(times)}}
+
+    monkeypatch.setattr(evidence, "read_bumper_segments", read_segments)
+    for _ in range(2):
+        assert run_evidence_pass(JOB)["bumper_evidence"] == 1
+    saved = rows("SELECT segment_id, team_key, source FROM identity_evidence WHERE job_id = ? ORDER BY source, segment_id", (JOB,))
+    assert saved == [
+        {"segment_id": later, "team_key": "frc2", "source": "bumper"},
+        {"segment_id": f"{track1}_s0", "team_key": "frc1", "source": "manual"},
+        {"segment_id": f"{track2}_s0", "team_key": "frc2", "source": "manual"},
+    ]
+    names = {row["segment_id"]: row["team_key"] for row in rows(
+        "SELECT segment_id, team_key FROM track_segments WHERE job_id = ?", (JOB,),
+    )}
+    assert names == {f"{track1}_s0": "frc1", f"{track2}_s0": "frc2", later: "frc2", f"{track2}_s1": "frc1"}
+
+    model.unlink()
+    (tmp_path / "crop.avi").unlink()
+    run_evidence_pass(JOB)
+    assert not rows("SELECT 1 FROM identity_evidence WHERE job_id = ? AND source = 'bumper'", (JOB,))
+    assert rows("SELECT team_key FROM track_segments WHERE segment_id = ?", (later,)) == [{"team_key": "frc1"}]
+
+
+def test_optional_tight_read_failures_keep_primary_evidence(tmp_path, temp_db, monkeypatch):
+    _setup(tmp_path, temp_db, monkeypatch)
+    track = f"{JOB}_1"
+    segment = f"{track}_s0"
+    reading = {"team_key": "frc1", "reads": 2, "video_ts": 0, "span_seconds": 0.6}
+    with tx() as conn:
+        conn.execute("UPDATE inference_jobs SET model_id = 'team2102-bumpers' WHERE job_id = ?", (JOB,))
+        conn.executemany(
+            "INSERT INTO match_alliances (match_key, alliance, station, team_key) VALUES (?, 'blue', ?, ?)",
+            [(MATCH, station, f"frc{station + 3}") for station in (1, 2, 3)],
+        )
+    model = tmp_path / "digits.onnx"
+    model.touch()
+    monkeypatch.setattr(settings, "bumper_digit_model_path", model)
+    monkeypatch.setattr(evidence, "read_opening_bumpers", lambda *_, **__: {track: reading})
+    monkeypatch.setattr(evidence, "read_bumper_segments", lambda *_, **__: {segment: reading})
+
+    def fail(*_, **__):
+        raise RuntimeError("optional retry failed")
+
+    monkeypatch.setattr(evidence, "read_tight_bumpers", fail)
+    assert run_evidence_pass(JOB)["bumper_evidence"] == 1
+    assert lineup_suggestions(JOB) == {track: reading}
+    assert rows("SELECT segment_id, team_key FROM identity_evidence WHERE source = 'bumper'") == [
+        {"segment_id": segment, "team_key": "frc1"},
+    ]
+
+
+def test_tight_opening_does_not_replace_primary_contrast_read(tmp_path, temp_db, monkeypatch):
+    _setup(tmp_path, temp_db, monkeypatch)
+    track = f"{JOB}_1"
+    segment = f"{track}_s0"
+    reading = {"team_key": "frc1", "reads": 2, "video_ts": 0, "span_seconds": 0.6, "contrast": True}
+    hint = {"team_key": "frc2", "reads": 2, "video_ts": 0, "span_seconds": 0.6, "tight": True}
+
+    assert evidence._replace_bumper_evidence(
+        JOB, None, {segment: reading}, utcnow(), review_needed=False, opening_hints={track: hint},
+    ) == 1
+    assert rows("SELECT segment_id, team_key FROM identity_evidence WHERE source = 'bumper'") == [
+        {"segment_id": segment, "team_key": "frc1"},
+    ]
+
+
+def test_stale_crop_generation_cannot_publish_opening_reads(tmp_path, temp_db, monkeypatch):
+    _setup(tmp_path, temp_db, monkeypatch)
+    track = f"{JOB}_1"
+    with tx() as conn:
+        generation = evidence._latest_track_point(conn, JOB)
+        conn.execute(
+            "INSERT INTO track_points (track_id, frame_index, video_ts, bbox_json, confidence)"
+            " VALUES (?, ?, ?, '[0,0,1,1]', 0.9)",
+            (track, N, N / FPS),
+        )
+    _crop_dir().mkdir()
+    hint = {"team_key": "frc2", "video_ts": 1.0, "reads": 2, "span_seconds": 0.5}
+    assert evidence._replace_bumper_evidence(
+        JOB, generation, {}, utcnow(), review_needed=False, opening_hints={track: hint},
+    ) == 0
+    assert not (_crop_dir() / "lineup_ocr.json").exists()
+    assert not rows("SELECT 1 FROM identity_evidence WHERE job_id = ? AND source = 'bumper'", (JOB,))
 
 
 def test_crop_endpoint_serves_and_rejects(tmp_path, temp_db, monkeypatch):

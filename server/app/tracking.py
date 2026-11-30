@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from math import hypot
 from typing import Iterable
 
 import numpy as np
@@ -178,6 +179,14 @@ class ByteTrackLayer:
     CONFLICT_EXIT = 0.16
     CONFLICT_IOU_ENTER = 0.3
     CONFLICT_IOU_EXIT = 0.15
+    WEAK_RECOVERY_MIN_CONFIDENCE = 0.23
+    RECENT_RECOVERY_MAX_SECONDS = 0.35
+    RECENT_RECOVERY_FIELD_GATE = 0.18
+    UNCLAIMED_RECOVERY_MIN_CONFIDENCE = 0.60
+    UNCLAIMED_RECOVERY_PEER_SECONDS = 0.5
+    UNCLAIMED_RECOVERY_LOST_SECONDS = 0.6
+    UNCLAIMED_RECOVERY_CONFIRM_SECONDS = 0.3
+    UNCLAIMED_RECOVERY_MIN_SEPARATION = 0.09
 
     def __init__(
         self,
@@ -190,6 +199,8 @@ class ByteTrackLayer:
         max_lost_seconds: float = 4.0,
         recovery_field_gate: float = 0.5,
         recovery_iou_threshold: float = 0.08,
+        prediction_horizon_seconds: float | None = None,
+        weak_recovery_field_gate: float | None = None,
     ) -> None:
         self.high_confidence = high_confidence
         self.low_confidence = low_confidence
@@ -199,10 +210,17 @@ class ByteTrackLayer:
         self.max_lost_frames = max(max_lost_frames, int(fps * max_lost_seconds))
         self.recovery_field_gate = recovery_field_gate
         self.recovery_iou_threshold = recovery_iou_threshold
+        self.weak_recovery_field_gate = weak_recovery_field_gate
+        self._prediction_horizon_frames = (
+            self.fps * prediction_horizon_seconds if prediction_horizon_seconds is not None else None
+        )
         self._red_ids: list[int] = [3, 2, 1]
         self._blue_ids: list[int] = [6, 5, 4]
         self.tracks: dict[int, Track] = {}
         self._kf_frame: dict[int, int] = {}  # track_id → frame the KF was last advanced to
+        # Unmatched observations held while confirming that a long-lost slot
+        # is the only identity that can own them.
+        self._unclaimed: dict[int, tuple[int, int, tuple[float, float]]] = {}
         # identity-risk instrumentation (pure bookkeeping, no image ops)
         self.events: list[dict] = []
         self._released_ids: set[int] = set()  # ids freed mid-match → spawn risk
@@ -246,10 +264,15 @@ class ByteTrackLayer:
             if label != track_alliance:
                 return None
         pred_field = track.predicted_field()
+        same_view = track.detection.view_id == det.view_id
+        if not same_view:
+            field_gate = min(field_gate, self.field_gate)
         if pred_field is not None and det.field_x is not None and det.field_y is not None:
             dist = ((pred_field[0] - det.field_x) ** 2 + (pred_field[1] - det.field_y) ** 2) ** 0.5
             if dist <= field_gate:
                 return 2.0 - dist
+        if not same_view:
+            return None
         iou = _iou(track.predicted_bbox(), det.bbox)
         if iou < iou_gate:
             return None
@@ -258,7 +281,7 @@ class ByteTrackLayer:
     def _apply_match(self, track: Track, det: Detection, frame_index: int) -> None:
         if track.lost_frames:
             track.reacquired_count += 1
-        if track.kf is None:
+        if track.kf is None or track.detection.view_id != det.view_id:
             track.kf = _BoxKalman(det.bbox)
         else:
             track.kf.update(det.bbox)
@@ -304,6 +327,92 @@ class ByteTrackLayer:
             track_ids.discard(track_id)
             used_dets.add(det_idx)
             matched_dets.add(id(det))
+
+    def _recover_unclaimed(self, detections: list[Detection], matched: set[int], frame: int) -> None:
+        """Recover the sole missing robot when repeated observations are unclaimed."""
+        previous, self._unclaimed = self._unclaimed, {}
+        peer_window = self.fps * self.UNCLAIMED_RECOVERY_PEER_SECONDS
+        lost_window = self.fps * self.UNCLAIMED_RECOVERY_LOST_SECONDS
+        minimum = max(self.high_confidence, self.UNCLAIMED_RECOVERY_MIN_CONFIDENCE)
+        for color, ids in (("red", (1, 2, 3)), ("blue", (4, 5, 6))):
+            if not all(tid in self.tracks for tid in ids):
+                continue
+            tracks = [self.tracks[tid] for tid in ids]
+            peers = [track for track in tracks if frame - track.last_frame <= peer_window]
+            missing = [track for track in tracks if frame - track.last_frame >= lost_window]
+            if len(peers) != 2 or len(missing) != 1 or not any(t.last_frame == frame for t in peers):
+                continue
+            positions = [track.predicted_field() for track in peers]
+            if any(pos is None for pos in positions):
+                continue
+            candidates = [
+                det for det in detections
+                if id(det) not in matched and det.label == color and det.confidence >= minimum
+                and det.field_x is not None and det.field_y is not None
+                and all(hypot(det.field_x - pos[0], det.field_y - pos[1]) >= self.UNCLAIMED_RECOVERY_MIN_SEPARATION
+                        for pos in positions)
+            ]
+            if len(candidates) != 1:
+                continue
+            det, = candidates
+            track, = missing
+            xy = (det.field_x, det.field_y)
+            first, last, prev = previous.get(track.track_id, (frame, frame, xy))
+            if frame - last > peer_window or hypot(xy[0] - prev[0], xy[1] - prev[1]) > self.field_gate:
+                first = frame
+            if frame - first < self.fps * self.UNCLAIMED_RECOVERY_CONFIRM_SECONDS:
+                self._unclaimed[track.track_id] = (first, frame, xy)
+                continue
+            # The old filters are several robot lengths away. Initialize them
+            # from the observed return so this frame doesn't publish a stale box.
+            track.kf = track.fkf = None
+            self._apply_match(track, det, frame)
+            matched.add(id(det))
+
+    def _recover_recent(
+        self, detections: list[Detection], unmatched: set[int], matched: set[int], frame: int,
+    ) -> None:
+        """Give a recently seen track a slightly wider gate for a unique bumper."""
+        gate = min(self.RECENT_RECOVERY_FIELD_GATE, self.weak_recovery_field_gate)
+        max_age = self.fps * self.RECENT_RECOVERY_MAX_SECONDS
+        eligible = {
+            tid for tid in unmatched
+            if not self.tracks[tid].lost_frames
+            and frame - self.tracks[tid].last_frame <= max_age
+            and self.tracks[tid].detection.confidence >= self.high_confidence
+        }
+        self._recover_unique(detections, eligible, unmatched, matched, frame, gate)
+
+    def _recover_unique(
+        self, detections: Iterable[Detection], eligible: set[int], unmatched: set[int],
+        matched: set[int], frame: int, gate: float,
+    ) -> None:
+        """Recover the only missing alliance slot from an unambiguous projection."""
+        if not eligible:
+            return
+        visible = {"red": 0, "blue": 0}
+        for track in self.tracks.values():
+            if track.last_frame == frame:
+                visible[self._alliance_of(track.track_id)] += 1
+
+        candidates: dict[int, list[Detection]] = {}
+        for det in detections:
+            if (id(det) in matched or det.field_x is None or det.field_y is None
+                    or det.confidence < self.WEAK_RECOVERY_MIN_CONFIDENCE):
+                continue
+            plausible = [track for track in self.tracks.values()
+                         if self._score(track, det, gate, float("inf")) is not None]
+            if len(plausible) != 1:
+                continue
+            track, = plausible
+            if track.track_id in eligible and visible[self._alliance_of(track.track_id)] == 2:
+                candidates.setdefault(track.track_id, []).append(det)
+        for tid, options in candidates.items():
+            if len(options) == 1:
+                det, = options
+                self._apply_match(self.tracks[tid], det, frame)
+                unmatched.remove(tid)
+                matched.add(id(det))
 
     @staticmethod
     def _alliance_of(track_id: int) -> str:
@@ -458,6 +567,8 @@ class ByteTrackLayer:
         pa, pb = a.predicted_field(), b.predicted_field()
         if pa is not None and pb is not None:
             return ((pa[0] - pb[0]) ** 2 + (pa[1] - pb[1]) ** 2) ** 0.5, False
+        if a.detection.view_id != b.detection.view_id:
+            return 0.0, True
         return _iou(a.predicted_bbox(), b.predicted_bbox()), True
 
     def _close_conflict(self, key: frozenset[int]) -> None:
@@ -495,12 +606,20 @@ class ByteTrackLayer:
             self._open_conflicts[key]["frame_end"] = frame_index
             self._close_conflict(key)
 
-    def update(self, frame_index: int, detections: Iterable[Detection]) -> list[Track]:
+    def update(
+        self, frame_index: int, detections: Iterable[Detection], *, fallback: Iterable[Detection] = (),
+    ) -> list[Track]:
         # advance every track's motion model to this frame
         for track_id, track in self.tracks.items():
             last = self._kf_frame.get(track_id, track.last_frame)
             dt = frame_index - last
             coasting = track.lost_frames > 0
+            if (coasting and self._prediction_horizon_frames is not None
+                    and frame_index - track.last_frame >= self._prediction_horizon_frames):
+                # A long occlusion makes extrapolated motion unreliable. Use the
+                # last observation for association and restart the filters on return.
+                track.kf = None
+                track.fkf = None
             if track.kf is not None:
                 track.kf.predict(dt, coasting=coasting)
             if track.fkf is not None:
@@ -535,10 +654,38 @@ class ByteTrackLayer:
         if lost_track_ids:
             self._associate(high, lost_track_ids, matched_dets, frame_index,
                             self.recovery_field_gate, self.recovery_iou_threshold)
+            if lost_track_ids and self.weak_recovery_field_gate is not None:
+                # Trust a weaker observation for a lost slot only with nearby
+                # field support, after stronger detections have had first pick.
+                projected_tracks = {
+                    tid for tid in lost_track_ids if self.tracks[tid].predicted_field() is not None
+                }
+                medium = [
+                    d for d in low if d.confidence >= self.WEAK_RECOVERY_MIN_CONFIDENCE
+                    and d.label in ("red", "blue") and d.field_x is not None and d.field_y is not None
+                ]
+                self._associate(medium, projected_tracks, matched_dets, frame_index,
+                                self.weak_recovery_field_gate, float("inf"))
             # anything matched in recovery has last_frame == frame_index now
             unmatched_tracks = {
                 tid for tid in unmatched_tracks if self.tracks[tid].last_frame != frame_index
             }
+
+        if self.weak_recovery_field_gate is not None:
+            self._recover_recent(usable, unmatched_tracks, matched_dets, frame_index)
+            self._recover_unclaimed(usable, matched_dets, frame_index)
+            if fallback:
+                # A brief dropout still has a trustworthy motion prediction.
+                # Use the focused view only after the wide views miss several
+                # observations, and before the last position becomes stale.
+                eligible = {
+                    tid for tid in unmatched_tracks
+                    if self.fps * 0.5 <= frame_index - self.tracks[tid].last_frame <= self.fps * 2.5
+                }
+                self._recover_unique(
+                    fallback, eligible, unmatched_tracks, matched_dets, frame_index,
+                    self.weak_recovery_field_gate,
+                )
 
         # emit a recovery event for every lost track reacquired this frame
         for tid, gap in lost_before.items():
@@ -564,7 +711,7 @@ class ByteTrackLayer:
             for det in red_dets + blue_dets + other_dets:
                 tid = self._assign_id(det.label.lower())
                 if tid is None:
-                    break
+                    continue  # The other alliance may still have open slots.
                 if tid in self._released_ids:
                     # re-created after being freed mid-match: identity is a pure
                     # guess (vertical-order prior no longer applies), so high risk
@@ -593,6 +740,84 @@ class ByteTrackLayer:
 
         self._update_conflicts(frame_index)
         return list(self.tracks.values())
+
+
+class SideTrackAssignments:
+    """Fill gaps in the main track output without updating its filters or slots."""
+
+    def __init__(self) -> None:
+        self._last: dict[int, tuple[int, Detection]] = {}
+        self.events: list[dict] = []
+
+    def assign(
+        self, frame_index: int, main: ByteTrackLayer, candidates: list[Detection],
+    ) -> dict[int, Detection]:
+        """Assign projected inset candidates to slots with no current main observation."""
+        anchors = {}
+        free = []
+        for tid in range(1, main.MAX_ROBOTS + 1):
+            track = main.tracks.get(tid)
+            previous = self._last.get(tid)
+            if track is not None and track.last_frame == frame_index:
+                if previous is not None:
+                    old_frame, old = self._last.pop(tid)
+                    if len(track.history) == 1 and (
+                        frame_index - old_frame > main.fps
+                        or track.detection.field_x is None or track.detection.field_y is None
+                        or hypot(old.field_x - track.detection.field_x,
+                                 old.field_y - track.detection.field_y) > main.field_gate
+                    ):
+                        # The main tracker can claim a slot previously shown
+                        # from the inset. Review it if continuity is unclear.
+                        self.events.append({
+                            "event_type": "spawn", "frame_start": frame_index, "frame_end": frame_index,
+                            "track_ids": [tid], "risk": 0.85, "components": {"reason": "side_slot_handoff"},
+                        })
+                continue
+            recent = previous is not None and frame_index - previous[0] <= main.fps
+            if previous is not None and (track is None or recent):
+                det = previous[1]
+                anchors[tid] = (det.field_x, det.field_y)
+            elif track is not None:
+                position = track.predicted_field()
+                if position is not None:
+                    anchors[tid] = position
+            # A stale provisional slot can still match a nearby observation,
+            # but it must not block a returning robot elsewhere in the inset.
+            if track is None and not recent:
+                free.append(tid)
+
+        pairs = []
+        for index, det in enumerate(candidates):
+            for tid, (x, y) in anchors.items():
+                if det.label == main._alliance_of(tid):
+                    distance = hypot(det.field_x - x, det.field_y - y)
+                    if distance <= main.field_gate:
+                        pairs.append((distance, -det.confidence, tid, index))
+
+        assigned = {}
+        used = set()
+        for _, _, tid, index in sorted(pairs):
+            if tid not in assigned and index not in used:
+                assigned[tid] = candidates[index]
+                used.add(index)
+        # Inset-only slots are provisional. The main tracker can still create
+        # a track in any of its unused slots on a future frame.
+        for index, det in enumerate(candidates):
+            if index in used:
+                continue
+            tid = next((tid for tid in free if tid not in assigned and main._alliance_of(tid) == det.label), None)
+            if tid is not None:
+                if tid in self._last:
+                    self.events.append({
+                        "event_type": "spawn", "frame_start": frame_index, "frame_end": frame_index,
+                        "track_ids": [tid], "risk": 0.85, "components": {"reason": "side_slot_reused"},
+                    })
+                assigned[tid] = det
+
+        self._last.update((tid, (frame_index, det)) for tid, det in assigned.items())
+        return assigned
+
 
 # The newer diagnostics tracker is isolated from the persisted ByteTrack implementation.
 from .hybrid_tracking import HybridRobotTracker  # noqa: E402, F401

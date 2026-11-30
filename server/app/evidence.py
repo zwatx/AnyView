@@ -10,11 +10,11 @@ This module adds two cheap, image-derived evidence sources and re-solves:
   * Motion (event -> pairing): for each flagged event, re-track the physical
     robots across the boundary with CSRT and record which pre-event slot each
     post-event slot actually continues — an `identity_event_evidence` map.
+  * Bumper (segment -> team): for the optional bumper model, corroborate the
+    team number across several crops of an interval.
 
-COMPUTE BUDGET (hard): this never adds a full-video pass. Video decoding is
-limited to bounded template/segment crops and per-flagged-event windows of a
-few seconds. When there is nothing to do (no low-confidence segments and no
-flagged events) the pass exits in milliseconds without opening the video.
+Appearance, review crops and digits share a forward decode. Each has a crop
+budget. Motion decoding uses bounded windows around flagged events.
 """
 from __future__ import annotations
 
@@ -22,16 +22,24 @@ import re
 import shutil
 import sqlite3
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from uuid import uuid4
 
 import cv2
 import numpy as np
 
+from .bumper_digits import (
+    MIN_CONSENSUS_SECONDS,
+    read_bumper_segments,
+    read_opening_bumpers,
+    read_tight_bumpers,
+    save_lineup_suggestions,
+    valid_roster,
+)
 from .config import settings
 from .db import dumps, loads, one, rows, tx, utcnow
-from .identity import solve_job
+from .identity import OPENING_LINEUP_SECONDS, opening_lineup, solve_job
 
 # --- tunables ---------------------------------------------------------------
 _TRUSTED_CONF = 0.75          # segment confidence at/above this is a template source
@@ -88,10 +96,15 @@ _CROP_SIDE_SECONDS = 4.0      # per cluster participant: the window before frame
                               # and after frame_end to sample crops from
 _CROPS_PER_SIDE = 3           # up to this many crops per participant per side, spread
                               # across the window (largest bbox per time bucket)
-_LINEUP_WINDOW_SECONDS = 15.0  # per track: the starting-lineup crop is the biggest,
-                               # confident box in this opening window
 _LINEUP_MIN_CONF = 0.5        # prefer points at/above this confidence for the lineup
 _MAX_CROPS = 600              # hard cap; over budget, needs_review clusters win (by rank)
+_DIGIT_MIN_CONF = 0.5
+_DIGIT_SEGMENTS = 100
+_OPENING_DIGIT_SEGMENTS = 24
+_DIGIT_CROPS_PER_SEGMENT = 5
+_CONTRAST_MIN_CONF = 0.35
+_CONTRAST_CROPS_PER_SEGMENT = 10
+_DIGIT_WEIGHT = 4.0
 
 # Filename convention (LOAD-BEARING — the classifier label export parses tid+frame
 # out of these names; see export_labeled_crops). Cluster crops name their cluster,
@@ -314,7 +327,9 @@ def _sample(items: list, limit: int) -> list:
 # (score histograms, write rows) so the DECODE lives in the shared sweep
 # (_decode_sweep) alongside the review-crop writes — one traversal serves both.
 
-def _appearance_plan(job_id, segments, points_by_track, manual_segs, fps, densify_tids=None) -> dict | None:
+def _appearance_plan(
+    job_id, segments, points_by_track, manual_segs, fps, densify_tids=None, *, manual_templates_only=False,
+) -> dict | None:
     """Decide templates/queries and collect frame->crop requests for the shared
     sweep. Returns None when there is nothing to score (no decode needed).
 
@@ -325,6 +340,9 @@ def _appearance_plan(job_id, segments, points_by_track, manual_segs, fps, densif
         clear colour separation can auto-resolve a flagged cluster.
     Manually pinned segments are always skipped — their identity is already
     ground truth, so scoring them wastes decode budget.
+
+    For bumper jobs, seed templates only from manual pins so an initial
+    assignment cannot generate its own evidence against the digit reader.
     """
     densify_tids = densify_tids or set()
     min_len = _MIN_SEG_SECONDS * fps
@@ -339,7 +357,9 @@ def _appearance_plan(job_id, segments, points_by_track, manual_segs, fps, densif
         if team:
             all_by_team[team].append(seg)
             team_alliance[team] = _alliance_of(tid)
-        is_trusted = seg["segment_id"] in manual_segs or (conf is not None and conf >= _TRUSTED_CONF)
+        is_trusted = seg["segment_id"] in manual_segs or (
+            not manual_templates_only and conf is not None and conf >= _TRUSTED_CONF
+        )
         if is_trusted and team:
             trusted_by_team[team].append(seg)
         if seg["segment_id"] in manual_segs:
@@ -370,7 +390,7 @@ def _appearance_plan(job_id, segments, points_by_track, manual_segs, fps, densif
         if trusted:
             if sum(_seg_seconds(s) for s in trusted) >= _MIN_TRUSTED_SECONDS:
                 template_segs[team] = trusted
-        else:
+        elif not manual_templates_only:
             longest = max(all_by_team[team], key=_seg_seconds, default=None)
             if longest is not None and _seg_seconds(longest) >= _MIN_LONG_SEG_SECONDS:
                 template_segs[team] = [longest]
@@ -503,7 +523,7 @@ def _conflict_pairing(cap, job_id, ev, points_by_track, fps) -> dict:
             return {"map": None, "frames": frames}
         tr = _new_csrt_tracker()
         tr.init(small, rect)
-        trackers[tid] = {"tr": tr, "box": _rect_to_xyxy(rect), "updates": 0, "ok": 0, "failed": False}
+        trackers[tid] = {"tr": tr, "box": _rect_to_xyxy(rect), "updates": 0, "ok": 0}
 
     fi = ws
     while fi < we:
@@ -520,14 +540,12 @@ def _conflict_pairing(cap, job_id, ev, points_by_track, fps) -> dict:
         for st in trackers.values():
             st["updates"] += 1
             ok2, rect = st["tr"].update(small)
-            if ok2:
-                st["ok"] += 1
-                st["box"] = _rect_to_xyxy(rect)
-            else:
-                st["failed"] = True
-
-    if any(st["failed"] for st in trackers.values()):
-        return {"map": None, "frames": frames}
+            if not ok2:
+                # A failed re-track cannot supply a bijection. The next
+                # event seeks independently, so this window can end here.
+                return {"map": None, "frames": frames}
+            st["ok"] += 1
+            st["box"] = _rect_to_xyxy(rect)
 
     # match each CSRT box (pre identity, scaled back to full-res) to whichever
     # participant track it landed on
@@ -599,7 +617,6 @@ def _recovery_pairing(cap, job_id, ev, points_by_track, fps) -> dict:
     tr.init(small, rect)
     box = _rect_to_xyxy(rect)
     updates = ok = 0
-    failed = False
 
     fi = ws
     while fi < we:
@@ -614,14 +631,10 @@ def _recovery_pairing(cap, job_id, ev, points_by_track, fps) -> dict:
             break
         updates += 1
         ok2, rect = tr.update(_shrink(frame))
-        if ok2:
-            ok += 1
-            box = _rect_to_xyxy(rect)
-        else:
-            failed = True
-
-    if failed:
-        return {"map": None, "frames": frames}
+        if not ok2:
+            return {"map": None, "frames": frames}
+        ok += 1
+        box = _rect_to_xyxy(rect)
 
     # who did the pre-gap identity actually land on at the re-match frame?
     box = _scale_bbox(box, 1.0 / _MOTION_SCALE)  # back to full-res for IoU
@@ -696,8 +709,7 @@ def _crop_dir(job_id: str) -> Path:
     return settings.output_dir / f"{job_id}_crops"
 
 
-def _extract_crop(frame: np.ndarray, bbox) -> np.ndarray | None:
-    """Encode a padded, clamped bbox crop to a JPEG buffer (upscaled if small)."""
+def _padded_crop(frame: np.ndarray, bbox, margin: float) -> np.ndarray | None:
     if frame is None or not bbox or len(bbox) != 4:
         return None
     h, w = frame.shape[:2]
@@ -706,21 +718,35 @@ def _extract_crop(frame: np.ndarray, bbox) -> np.ndarray | None:
     bh = y2 - y1
     if bw <= 1 or bh <= 1:
         return None
-    mx = bw * _CROP_MARGIN
-    my = bh * _CROP_MARGIN
+    mx = bw * margin
+    my = bh * margin
     cx1 = max(0, int(x1 - mx))
     cy1 = max(0, int(y1 - my))
     cx2 = min(w, int(x2 + mx))
     cy2 = min(h, int(y2 + my))
     if cx2 - cx1 < 2 or cy2 - cy1 < 2:
         return None
-    crop = frame[cy1:cy2, cx1:cx2]
-    if crop.size == 0:
+    return frame[cy1:cy2, cx1:cx2]
+
+
+def _extract_crop(frame: np.ndarray, bbox) -> np.ndarray | None:
+    """Encode a padded, clamped bbox crop to a JPEG buffer (upscaled if small)."""
+    crop = _padded_crop(frame, bbox, _CROP_MARGIN)
+    if crop is None:
         return None
     if crop.shape[0] < _CROP_MIN_H:
         crop = cv2.resize(crop, None, fx=_CROP_UPSCALE, fy=_CROP_UPSCALE, interpolation=cv2.INTER_CUBIC)
     ok, buf = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), _CROP_JPEG_QUALITY])
     return buf if ok else None
+
+
+def _tight_digit_crop(frame, bbox):
+    if not bbox or len(bbox) != 4:
+        return None
+    x0, y0, x1, y1 = bbox
+    a, b, c, d = (max(0, round(value)) for value in (x0, y0, x1, y1 + .12 * (y1 - y0)))
+    crop = frame[b:d, a:c]
+    return crop if crop.shape[0] >= 20 and crop.shape[1] >= 64 else None
 
 
 def _spread_largest(points: list[tuple[int, list]], lo: int, hi: int, k: int):
@@ -753,7 +779,7 @@ def _spread_largest(points: list[tuple[int, list]], lo: int, hi: int, k: int):
     return out
 
 
-def _crop_plan(job_id, clusters, points_by_track, fps) -> dict:
+def _crop_plan(job_id, clusters, points_by_track, fps, *, read_digits=False, reset_crops=True) -> dict:
     """Select and name robot crops for the review UI (no decoding here).
 
     Per review CLUSTER (statuses shift after pins, so all clusters, not just
@@ -769,34 +795,45 @@ def _crop_plan(job_id, clusters, points_by_track, fps) -> dict:
     needs_review clusters are kept first (by rank); the rest are logged.
     """
     crop_dir = _crop_dir(job_id)
-    if crop_dir.exists():
+    if reset_crops and crop_dir.exists():
         shutil.rmtree(crop_dir, ignore_errors=True)
     crop_dir.mkdir(parents=True, exist_ok=True)
 
     side = max(1, int(round(_CROP_SIDE_SECONDS * fps)))
     requests: dict[int, list[tuple[str, list]]] = defaultdict(list)
+    digit_requests = defaultdict(list)
 
     # lineup crops: largest confident box per track in the opening window
-    lineup_cut = int(round(_LINEUP_WINDOW_SECONDS * fps))
-    lineup_pts: dict[int, list[tuple[int, list, float]]] = defaultdict(list)
+    lineup_pts: dict[int, list[tuple[int, list, float, float]]] = defaultdict(list)
     for r in rows(
         "SELECT tp.track_id AS track_id, tp.frame_index AS frame_index,"
-        " tp.bbox_json AS bbox_json, tp.confidence AS confidence"
+        " tp.bbox_json AS bbox_json, tp.confidence AS confidence, tp.video_ts"
         " FROM track_points tp JOIN tracks t ON t.track_id = tp.track_id"
-        " WHERE t.job_id = ? AND tp.frame_index <= ? ORDER BY tp.frame_index",
-        (job_id, lineup_cut),
+        " WHERE t.job_id = ? AND t.ignored = 0"
+        " AND COALESCE(tp.match_ts, tp.video_ts) >= 0 AND COALESCE(tp.match_ts, tp.video_ts) < ?"
+        " AND tp.frame_index <= COALESCE(("
+        "   SELECT end_frame FROM track_segments s WHERE s.track_id = tp.track_id"
+        "   ORDER BY s.start_frame, s.segment_id LIMIT 1"
+        " ), tp.frame_index) ORDER BY tp.frame_index",
+        (job_id, OPENING_LINEUP_SECONDS),
     ):
         tid = _tid_from_full(r["track_id"])
         bbox = loads(r["bbox_json"], []) or []
         if bbox and len(bbox) == 4:
-            lineup_pts[tid].append((r["frame_index"], bbox, r["confidence"] or 0.0))
+            lineup_pts[tid].append((r["frame_index"], bbox, r["confidence"] or 0.0, r["video_ts"]))
     for tid, pts in lineup_pts.items():
-        clear = [(f, b) for f, b, c in pts if c >= _LINEUP_MIN_CONF]
-        pool = clear or [(f, b) for f, b, _ in pts]
+        clear = [(f, b) for f, b, c, _ in pts if c >= _LINEUP_MIN_CONF]
+        pool = clear or [(f, b) for f, b, _, _ in pts]
         if not pool:
             continue
         fi, bbox = max(pool, key=lambda p: (p[1][2] - p[1][0]) * (p[1][3] - p[1][1]))
         requests[fi].append((f"lineup_t{tid}_f{fi}.jpg", bbox))
+        if read_digits:
+            timestamps = {f: timestamp for f, _, _, timestamp in pts}
+            # Up to one legible-looking crop per third of the opening track.
+            picks = _spread_largest(pool, pool[0][0], pool[-1][0], 3) or [(fi, bbox)]
+            for frame, box in picks:
+                digit_requests[frame].append((f"{job_id}_{tid}", _alliance_of(tid), timestamps[frame], box))
 
     # cluster crops in priority order (needs_review first, then rank), budget-capped
     ordered = sorted(clusters, key=lambda c: (c["status"] != "needs_review", c.get("rank") or 1_000_000))
@@ -829,19 +866,88 @@ def _crop_plan(job_id, clusters, points_by_track, fps) -> dict:
     if skipped_clusters:
         _log(job_id, "info", f"Evidence pass: crop budget {_MAX_CROPS} reached, skipped {skipped_clusters} clusters")
 
-    return {"dir": crop_dir, "requests": requests, "skipped": skipped_clusters}
+    return {"dir": crop_dir, "requests": requests, "digit_requests": digit_requests, "skipped": skipped_clusters}
 
 
-def _decode_sweep(cap, fps, app_requests, crop_plan) -> dict:
-    """ONE ascending forward traversal serving both decode consumers:
-    appearance histograms (app_requests: frame -> [(key, bbox)]) and review-crop
-    JPEG writes (crop_plan["requests"]: frame -> [(filename, bbox)]). Runs over
-    the UNION of both frame sets so neither pass triggers a second sweep."""
+def _latest_track_point(conn, job_id: str) -> int | None:
+    return conn.execute(
+        "SELECT MAX(p.id) AS latest FROM track_points p JOIN tracks t ON p.track_id = t.track_id"
+        " WHERE t.job_id = ? AND t.ignored = 0",
+        (job_id,),
+    ).fetchone()["latest"]
+
+
+def _segment_digit_plan(
+    job_id: str, fps: float, *, contrast=False, opening_only=False, exclude=(),
+) -> tuple[int | None, dict]:
+    """Plan spread-out crops. The fallback also samples the opening segments."""
+    with tx() as conn:
+        generation = _latest_track_point(conn, job_id)
+        opening = [] if contrast else [row["segment_id"] for row in opening_lineup(conn, job_id)]
+        excluded = (*opening, *exclude) or ("",)
+        placeholders = ", ".join("?" for _ in excluded)
+        min_seconds = MIN_CONSENSUS_SECONDS if contrast else 0.7
+        min_conf = _CONTRAST_MIN_CONF if contrast else _DIGIT_MIN_CONF
+        points = conn.execute(
+            f"""
+            WITH opening_bounds AS (
+                SELECT MAX(p.frame_index) AS end_frame
+                FROM track_points p JOIN tracks t ON t.track_id = p.track_id
+                WHERE t.job_id = ? AND t.ignored = 0
+                  AND COALESCE(p.match_ts, p.video_ts) >= 0
+                  AND COALESCE(p.match_ts, p.video_ts) < ?
+            ), candidates AS (
+                SELECT s.segment_id, s.track_id, s.start_frame, s.end_frame, t.alliance
+                FROM track_segments s JOIN tracks t ON s.track_id = t.track_id
+                WHERE s.job_id = ? AND t.ignored = 0 AND s.end_frame - s.start_frame >= ?
+                  AND s.segment_id NOT IN ({placeholders})
+                  AND (NOT ? OR s.start_frame <= (SELECT end_frame FROM opening_bounds))
+                ORDER BY s.end_frame - s.start_frame DESC, s.segment_id
+                LIMIT ?
+            )
+            SELECT s.segment_id, s.start_frame, s.end_frame, s.alliance,
+                   p.frame_index, p.video_ts, p.bbox_json
+            FROM candidates s JOIN track_points p ON s.track_id = p.track_id
+                 AND p.frame_index BETWEEN s.start_frame AND s.end_frame
+            WHERE p.confidence >= ?
+              AND (NOT ? OR COALESCE(p.match_ts, p.video_ts) BETWEEN 0 AND ?)
+            ORDER BY s.segment_id, p.frame_index
+            """,
+            (job_id, OPENING_LINEUP_SECONDS, job_id, round(fps * min_seconds),
+             *excluded, opening_only, _OPENING_DIGIT_SEGMENTS if opening_only else _DIGIT_SEGMENTS,
+             min_conf, opening_only, OPENING_LINEUP_SECONDS),
+        ).fetchall()
+    requests = defaultdict(list)
+    by_segment = defaultdict(list)
+    for point in points:
+        if point["alliance"] in ("red", "blue"):
+            by_segment[point["segment_id"]].append(point)
+    for segment, samples in by_segment.items():
+        interval = samples[0]
+        boxes = [(p["frame_index"], loads(p["bbox_json"], [])) for p in samples]
+        timestamps = {p["frame_index"]: p["video_ts"] for p in samples}
+        seconds = (interval["end_frame"] - interval["start_frame"]) / fps
+        count = (min(_CONTRAST_CROPS_PER_SEGMENT, max(_DIGIT_CROPS_PER_SEGMENT, round(seconds)))
+                 if contrast else _DIGIT_CROPS_PER_SEGMENT)
+        end_frame = boxes[-1][0] if opening_only else interval["end_frame"]
+        for frame, box in _spread_largest(boxes, interval["start_frame"], end_frame, count):
+            requests[frame].append((segment, interval["alliance"], timestamps[frame], box))
+    return generation, requests
+
+
+def _decode_sweep(cap, fps, app_requests, crop_plan, segment_requests, contrast_requests, opening_requests) -> dict:
+    """Decode appearance, review images, and digit crops in source frame order."""
     hists: dict[tuple, list] = defaultdict(list)
     written = 0
-    wanted = sorted(set(app_requests) | set(crop_plan["requests"]))
-    if not wanted:
-        return {"hists": hists, "crops_written": 0, "frames": 0}
+    digit_crops = []
+    segment_crops = []
+    contrast_crops = []
+    opening_crops = []
+    tight_lineup = []
+    tight_segments = []
+    digit_requests = crop_plan["digit_requests"]
+    wanted = sorted(set(app_requests) | set(crop_plan["requests"]) | set(digit_requests)
+                    | set(segment_requests) | set(contrast_requests) | set(opening_requests))
     reader = _ForwardReader(cap, fps)
     crop_dir = crop_plan["dir"]
     for fi in wanted:
@@ -861,7 +967,66 @@ def _decode_sweep(cap, fps, app_requests, crop_plan) -> dict:
                 written += 1
             except OSError:
                 pass
-    return {"hists": hists, "crops_written": written, "frames": reader.frames}
+        for requests, crops, margin in ((digit_requests, digit_crops, 0.25), (segment_requests, segment_crops, 0.25),
+                                        (contrast_requests, contrast_crops, 0.15), (opening_requests, opening_crops, 0.25)):
+            for key, alliance, timestamp, bbox in requests.get(fi, ()):
+                crop = _padded_crop(frame, bbox, margin)
+                if crop is not None:
+                    crops.append((key, alliance, timestamp, crop.copy()))
+        for requests, crops in ((digit_requests, tight_lineup), (segment_requests, tight_segments)):
+            for key, alliance, timestamp, bbox in requests.get(fi, ()):
+                tight = _tight_digit_crop(frame, bbox)
+                if tight is not None:
+                    crops.append((key, alliance, timestamp, tight.copy()))
+    return {"hists": hists, "crops_written": written, "frames": reader.frames,
+            "digit_crops": digit_crops, "segment_crops": segment_crops, "contrast_crops": contrast_crops,
+            "opening_crops": opening_crops, "tight_lineup": tight_lineup, "tight_segments": tight_segments}
+
+
+def _replace_bumper_evidence(
+    job_id: str, generation: int | None, readings: dict, now: str, *,
+    review_needed: bool, opening_hints: dict | None = None,
+) -> int:
+    suggestion_error = None
+    with tx() as conn:
+        # A retry or replacement can reuse segment ids. Point ids are
+        # monotonic across track generations in the same database.
+        if generation is not None and _latest_track_point(conn, job_id) != generation:
+            if review_needed:
+                solve_job(job_id, conn=conn)
+            return 0
+        if opening_hints is not None:
+            try:
+                save_lineup_suggestions(job_id, opening_hints)
+            except OSError as error:
+                suggestion_error = error
+        if opening_hints:
+            opening_reads = {}
+            for row in opening_lineup(conn, job_id):
+                hint = opening_hints.get(row["track_id"])
+                segment = row["segment_id"]
+                if (hint and hint["reads"] >= 2
+                        and hint.get("span_seconds", 0) >= MIN_CONSENSUS_SECONDS
+                        and (not hint.get("tight") or segment not in readings)):
+                    opening_reads[segment] = {**hint, "opening": True}
+            # A direct opening read is stronger than a contrast-only match.
+            readings = {**opening_reads, **{segment: reading for segment, reading in readings.items()
+                                           if segment not in opening_reads or not reading.get("contrast")}}
+        removed = conn.execute(
+            "DELETE FROM identity_evidence WHERE job_id = ? AND source = 'bumper'", (job_id,),
+        ).rowcount
+        conn.executemany(
+            "INSERT INTO identity_evidence"
+            " (evidence_id, job_id, segment_id, team_key, source, weight, details_json, created_at)"
+            " VALUES (?, ?, ?, ?, 'bumper', ?, ?, ?)",
+            [(f"{segment}_bumper", job_id, segment, reading["team_key"], _DIGIT_WEIGHT, dumps(reading), now)
+             for segment, reading in readings.items()],
+        )
+        if readings or removed or review_needed:
+            solve_job(job_id, conn=conn)
+    if suggestion_error is not None:
+        _log(job_id, "warn", f"Could not save lineup suggestions: {suggestion_error}")
+    return len(readings)
 
 
 def _parse_crop_name(name: str) -> tuple[int, int] | None:
@@ -976,12 +1141,38 @@ def _job_fps(job_id: str, fallback: float = 30.0) -> float:
     return fps if fps and fps > 0 else fallback
 
 
+def _digit_roster(job_id: str) -> dict[str, list[str]] | None:
+    from .inference import BUMPER_DETECTORS
+
+    if not settings.bumper_digit_model_path.is_file():
+        return None
+    teams = {"red": [], "blue": []}
+    for row in rows(
+        "SELECT ma.alliance, ma.team_key FROM inference_jobs j"
+        " JOIN match_alliances ma ON j.match_key = ma.match_key"
+        " WHERE j.job_id = ? AND j.model_id IN (?, ?) AND ma.alliance IN ('red', 'blue')"
+        " ORDER BY ma.station",
+        (job_id, *BUMPER_DETECTORS),
+    ):
+        teams[row["alliance"]].append(row["team_key"])
+    return teams if valid_roster(teams) else None
+
+
 def run_evidence_pass(job_id: str) -> dict:
     """Appearance + motion evidence pass, then re-solve. Compute-bounded; no-op
     fast when there is nothing to do. Returns and logs a one-line summary."""
     started = time.perf_counter()
     fps = _job_fps(job_id)
     min_len = _MIN_SEG_SECONDS * fps
+    digit_roster = _digit_roster(job_id)
+    if not digit_roster:
+        save_lineup_suggestions(job_id, {})
+    if not digit_roster and one(
+        "SELECT 1 FROM identity_evidence WHERE job_id = ? AND source = 'bumper' LIMIT 1", (job_id,),
+    ):
+        # The reader was disabled or the roster is no longer complete. Prune
+        # the old reads even if the original video is unavailable.
+        _retry_locked(lambda: _replace_bumper_evidence(job_id, None, {}, utcnow(), review_needed=False))
 
     lowconf = one(
         "SELECT COUNT(*) AS c FROM track_segments WHERE job_id = ?"
@@ -996,7 +1187,8 @@ def run_evidence_pass(job_id: str) -> dict:
     if flagged and not motion_available:
         _log(job_id, "warn", f"Motion evidence skipped: {_CSRT_INSTALL_HINT}")
 
-    if not lowconf and not flagged:
+    review_needed = bool(lowconf or flagged)
+    if not review_needed and not digit_roster:
         summary = {"appearance": 0, "motion": 0, "crops": 0, "events": 0, "frames": 0,
                    "seconds": round(time.perf_counter() - started, 3), "skipped": "nothing to do"}
         _log(job_id, "ok", _summary_line(summary))
@@ -1024,14 +1216,6 @@ def run_evidence_pass(job_id: str) -> dict:
         with tx() as conn:
             conn.execute("DELETE FROM identity_evidence WHERE job_id = ? AND source = 'appearance'", (job_id,))
             conn.execute("DELETE FROM identity_event_evidence WHERE job_id = ? AND source = 'motion'", (job_id,))
-    try:
-        _retry_locked(_clear_prior)
-    except Exception:
-        cap.release()  # a DB still locked after retries propagates to the caller
-        raise
-
-    points_by_track = _load_points(job_id)
-
     # review clusters are the crop + densification unit; they were rebuilt by the
     # solve that ran just before this pass. Tracks in a needs_review cluster get
     # their segments densely appearance-scored (see _appearance_plan).
@@ -1049,22 +1233,24 @@ def run_evidence_pass(job_id: str) -> dict:
             " FROM review_clusters WHERE job_id = ? ORDER BY rank",
             (job_id,),
         )
-    ]
+    ] if review_needed else []
     densify_tids = {
         tid for cl in clusters if cl["status"] == "needs_review" for tid in cl["track_ids"]
     }
 
     app_written = 0
     crops_written = 0
+    digit_suggestions = 0
+    hints = {}
+    segment_readings = None
+    digit_generation = None
     mot = {"written": 0, "frames": 0, "events": 0}
     try:
+        if review_needed:
+            _retry_locked(_clear_prior)
+        points_by_track = _load_points(job_id) if review_needed else {}
         app_plan = None
         if lowconf or densify_tids:
-            segments = rows(
-                "SELECT segment_id, track_id, start_frame, end_frame, team_key, confidence"
-                " FROM track_segments WHERE job_id = ?",
-                (job_id,),
-            )
             manual_segs = {
                 r["segment_id"]
                 for r in rows(
@@ -1072,21 +1258,69 @@ def run_evidence_pass(job_id: str) -> dict:
                     (job_id,),
                 )
             }
-            app_plan = _appearance_plan(
-                job_id, segments, points_by_track, manual_segs, fps, densify_tids
-            )
+            if manual_segs or not digit_roster:
+                segments = rows(
+                    "SELECT segment_id, track_id, start_frame, end_frame, team_key, confidence"
+                    " FROM track_segments WHERE job_id = ?",
+                    (job_id,),
+                )
+                app_plan = _appearance_plan(
+                    job_id, segments, points_by_track, manual_segs, fps, densify_tids,
+                    manual_templates_only=bool(digit_roster),
+                )
 
-        # crop-assisted review: plan crops for EVERY cluster (statuses change once
-        # pins land) plus the starting lineup...
-        crop_plan = _crop_plan(job_id, clusters, points_by_track, fps)
+        segment_requests, contrast_requests, opening_requests = {}, {}, {}
+        if digit_roster:
+            digit_generation, segment_requests = _segment_digit_plan(job_id, fps)
+            _, contrast_requests = _segment_digit_plan(job_id, fps, contrast=True)
+            already_sampled = sorted({segment for crops in segment_requests.values() for segment, *_ in crops})
+            _, opening_requests = _segment_digit_plan(
+                job_id, fps, opening_only=True, exclude=already_sampled,
+            )
+        # Capture the track generation before selecting either set of digit crops.
+        crop_plan = _crop_plan(job_id, clusters, points_by_track, fps,
+                               read_digits=digit_roster is not None, reset_crops=review_needed)
 
         # ...then decode appearance histograms AND crop JPEGs in ONE shared
         # forward sweep over the union of both frame sets (motion windows below
         # keep their own bounded, per-event decoding).
-        sweep = _decode_sweep(cap, fps, app_plan["requests"] if app_plan else {}, crop_plan)
+        sweep = _decode_sweep(cap, fps, app_plan["requests"] if app_plan else {},
+                              crop_plan, segment_requests, contrast_requests, opening_requests)
         crops_written = sweep["crops_written"]
         if app_plan:
             app_written = _appearance_finish(app_plan, sweep["hists"], job_id, now)
+        if digit_roster:
+            rejected_lineup: set[str] = set()
+            model_path = settings.bumper_digit_model_path
+            try:
+                hints = read_opening_bumpers(model_path, digit_roster, sweep["digit_crops"], rejected=rejected_lineup)
+                segment_readings = read_bumper_segments(
+                    model_path, digit_roster, sweep["segment_crops"],
+                    contrast_crops=sweep["contrast_crops"], opening_crops=sweep["opening_crops"],
+                )
+            except Exception as error:
+                segment_readings = {}
+                _log(job_id, "warn", f"Bumper digit reader skipped: {error}")
+            else:
+                confirmed = {track for track, hint in hints.items() if hint["reads"] >= 2
+                             and hint.get("span_seconds", 0) >= MIN_CONSENSUS_SECONDS}
+                try:
+                    tight_lineup = read_tight_bumpers(
+                        model_path, digit_roster, sweep["tight_lineup"], confirmed | rejected_lineup, opening=True,
+                    )
+                    tight_lineup = {track: hint for track, hint in tight_lineup.items()
+                                    if track not in hints or hints[track]["team_key"] == hint["team_key"]}
+                    teams_read = Counter(hint["team_key"] for hint in (hints | tight_lineup).values())
+                    hints.update({track: {**hint, "tight": True} for track, hint in tight_lineup.items()
+                                  if teams_read[hint["team_key"]] == 1})
+                except Exception as error:
+                    _log(job_id, "warn", f"Tight bumper lineup retry skipped: {error}")
+                try:
+                    extra_reads = read_tight_bumpers(model_path, digit_roster, sweep["tight_segments"], segment_readings)
+                    segment_readings.update({segment: {**read, "tight": True} for segment, read in extra_reads.items()})
+                except Exception as error:
+                    _log(job_id, "warn", f"Tight bumper segment retry skipped: {error}")
+            digit_suggestions = len(hints)
 
         skipped_events = 0
         if flagged and motion_available:
@@ -1122,12 +1356,21 @@ def run_evidence_pass(job_id: str) -> dict:
 
     frames = sweep["frames"] + mot["frames"]
     # re-solve so the fresh evidence takes effect (retried: it writes too)
-    _retry_locked(lambda: solve_job(job_id))
+    bumper_written = 0
+    if segment_readings is not None and digit_generation is not None:
+        bumper_written = _retry_locked(lambda: _replace_bumper_evidence(
+            job_id, digit_generation, segment_readings, now,
+            review_needed=review_needed, opening_hints=hints,
+        ))
+    elif review_needed:
+        _retry_locked(lambda: solve_job(job_id))
 
     summary = {
         "appearance": app_written,
         "motion": mot["written"],
         "crops": crops_written,
+        "digit_suggestions": digit_suggestions,
+        "bumper_evidence": bumper_written,
         "events": mot.get("events", 0),
         "frames": frames,
         "seconds": round(time.perf_counter() - started, 3),
@@ -1146,6 +1389,7 @@ def _summary_line(summary: dict) -> str:
         )
     return (
         f"Evidence pass: {summary['appearance']} appearance + {summary['motion']} motion rows, "
-        f"{summary.get('crops', 0)} crops; "
+        f"{summary.get('crops', 0)} crops, {summary.get('digit_suggestions', 0)} opening reads, "
+        f"{summary.get('bumper_evidence', 0)} bumper evidence rows; "
         f"{summary['frames']} frames decoded, {summary['events']} events, {summary['seconds']}s"
     )

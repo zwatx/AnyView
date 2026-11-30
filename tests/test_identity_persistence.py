@@ -6,7 +6,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from server.app.config import settings
 from server.app.db import dumps, loads, one, rows, tx, utcnow
 from server.app.inference import DetectionPipeline
-from server.app.tracking import ByteTrackLayer
+from server.app.tracking import ByteTrackLayer, SideTrackAssignments
 
 MATCH = "2026persist_qm1"
 JOB = "job_persist_test"
@@ -16,7 +16,7 @@ def _pipeline_with_recovery():
     """Build a DetectionPipeline shell around a real tracker and drive a lost →
     recovered red track so a recovery event is produced, then hand-populate the
     accumulated track_data the way process() would."""
-    pipe = DetectionPipeline.__new__(DetectionPipeline)
+    pipe = DetectionPipeline(None)
     pipe.tracker = ByteTrackLayer(fps=1.0, max_lost_seconds=30.0)
     pipe.track_data = {}
     pipe.total_detections = 0
@@ -156,7 +156,7 @@ def test_station_assignment_uses_multiple_opening_observations(temp_db):
                 (MATCH, station, team),
             )
 
-    pipe = DetectionPipeline.__new__(DetectionPipeline)
+    pipe = DetectionPipeline(None)
     pipe.tracker = ByteTrackLayer()
     pipe.total_detections = 6
 
@@ -200,6 +200,38 @@ def test_station_assignment_uses_multiple_opening_observations(temp_db):
     assert [row["team_key"] for row in persisted] == ["frc11", "frc22", "frc33"]
     centers = [sum(loads(row["bbox_json"])[1::2]) / 2 for row in persisted]
     assert centers == [100, 300, 500]
+
+
+def test_station_prior_follows_first_main_observation_after_an_inset_handoff(temp_db):
+    pipe = DetectionPipeline(None)
+    pipe.side_assignments = SideTrackAssignments()
+    pipe.side_assignments.events.append({
+        "event_type": "spawn", "frame_start": 10, "frame_end": 10,
+        "track_ids": [1], "risk": .85, "components": {"reason": "side_slot_handoff"},
+    })
+    with tx() as conn:
+        conn.execute("INSERT INTO inference_jobs (job_id, status, updated_at) VALUES (?, 'processing', ?)",
+                     (JOB, utcnow()))
+        for tid in (1, 2, 3):
+            conn.execute("INSERT INTO match_alliances (match_key,alliance,station,team_key) VALUES (?,'red',?,?)",
+                         (MATCH, tid, f"frc{tid}"))
+            points = [
+                {"frame_index": i, "video_ts": float(i), "bbox": [0, tid * 100, 20, tid * 100 + 10],
+                 "confidence": .9, "field_x": .25 * tid, "field_y": .5}
+                for i in (10, 11)
+            ]
+            if tid == 1:
+                points.insert(0, {**points[0], "frame_index": 0, "video_ts": 0., "view_id": "inset"})
+            pipe.track_data[tid] = {"points": points, "start_frame": points[0]["frame_index"],
+                                    "end_frame": 11, "lost_count": 0, "reacquired_count": 0}
+
+    pipe.save_tracks(JOB, MATCH)
+
+    assert rows(
+        "SELECT s.start_frame, e.team_key FROM identity_evidence e JOIN track_segments s USING(segment_id) "
+        "WHERE e.source = 'prior' AND s.track_id = ?",
+        (f"{JOB}_1",),
+    ) == [{"start_frame": 10, "team_key": "frc1"}]
 
 
 def test_resave_remaps_manual_pin_to_regenerated_segment(temp_db):

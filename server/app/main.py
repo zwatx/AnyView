@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import mimetypes
+import os
 import re
 import shutil
 import subprocess
@@ -16,19 +18,25 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.concurrency import run_in_threadpool
 
+from .bumper_digits import lineup_suggestions
 from .config import settings
 from .db import dumps, init_db, loads, one, rows, tx, utcnow
 from .homography import fit_homography
 from .evidence import crops_payload, run_evidence_pass
 from .execution import inference_executor
-from .inference import InferenceCancelled, _append_job_log, run_video_inference
-from .identity import solve_job
-from .models import AppSettingsIn, CalibrationIn, EventFollowIn, IdentityEvidenceIn, JobRequestIn, LocalVideoInferenceIn, MatchNotesIn, StorageCleanIn, TbaSettingsIn, TbaSyncIn, TbaTestIn, WatchBotIn
+from .inference import (
+    DEFAULT_DETECTOR, RECORDED_DETECTORS, InferenceCancelled, _append_job_log,
+    detector_path, load_side_views, preferred_recorded_detector, run_video_inference, saved_camera_role,
+)
+from .identity import opening_lineup, solve_job
+from .models import AppSettingsIn, CalibrationIn, EventFollowIn, IdentityEvidenceIn, JobRequestIn, LocalVideoInferenceIn, MatchNotesIn, OpeningLineupIn, RetrackIn, StorageCleanIn, TbaSettingsIn, TbaSyncIn, TbaTestIn, WatchBotIn
+from .models import TagCalibrationIn
 from .sync import run_sync, sync_status
+from .tag_calibration import MIN_TAGS, fit_camera, load_layout, scan_tags
 from .tba import get_tba_settings, match_auto_summary, set_setting, sync_tba_event_detail, sync_tba_events, test_tba_connection
 from .watchbot import (
     download_video,
-    reset_watch_bots_on_startup,
+    restart_watch_bots_on_startup,
     runner_snapshot,
     shutdown_watch_bots,
     start_watch_bot,
@@ -58,7 +66,7 @@ async def lifespan(_app: FastAPI):
         )
         for job in interrupted_jobs:
             _append_job_log(conn, job["job_id"], "warn", "Job interrupted by application restart; retry is available")
-    reset_watch_bots_on_startup()
+    restart_watch_bots_on_startup()
     try:
         yield
     finally:
@@ -78,7 +86,7 @@ _ALLOWED_API_HOSTS = {"localhost", "127.0.0.1", "::1", "testserver"}
 _LOCAL_BROWSER_HOSTS = {"localhost", "127.0.0.1", "::1"}
 _snapshot_lock = threading.Lock()
 _snapshot_cache: dict[str, object] = {"etag": None, "value": None}
-_job_source_lock = threading.Lock()
+_job_source_lock = threading.RLock()
 _ACTIVE_JOB_STATUSES = {"processing", "active", "running"}
 _MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024
 _UPLOAD_DISK_RESERVE_BYTES = 64 * 1024 * 1024
@@ -202,6 +210,8 @@ def _storage_rows() -> list[dict[str, object]]:
 
 def _settings_payload() -> dict[str, object]:
     tba = get_tba_settings()
+    recorded_detector = preferred_recorded_detector()
+    model = detector_path(recorded_detector)
     return {
         "tba": {
             # never echo the key itself back to the client
@@ -213,8 +223,14 @@ def _settings_payload() -> dict[str, object]:
         "inference_defaults": _setting("inference.defaults", _default_inference_settings()),
         "storage": _storage_rows(),
         "model": {
-            "model_path": str(settings.model_path),
-            "model_exists": settings.model_path.exists(),
+            "model_path": str(model),
+            "model_exists": model.is_file(),
+            "default_detector": recorded_detector,
+            "detectors": [
+                {"id": model_id, "name": name}
+                for model_id, (name, _) in RECORDED_DETECTORS.items()
+                if detector_path(model_id).is_file()
+            ],
         },
     }
 
@@ -685,22 +701,42 @@ def get_job_logs(job_id: str) -> list[dict]:
     )
 
 
-@app.get("/api/jobs/{job_id}/source-video")
-def get_job_source_video(job_id: str) -> FileResponse:
-    job = one("SELECT source_type, source_ref, params_json FROM inference_jobs WHERE job_id = ?", (job_id,))
-    if not job:
-        raise HTTPException(status_code=404, detail="job not found")
-    params = loads(job.get("params_json", "{}"), {})
-    candidates = [
-        params.get("source_video_path"),
-        job.get("source_ref"),
-    ]
-    for candidate in candidates:
+def _job_video_source(job: dict, params: dict) -> Path | None:
+    for candidate in (params.get("source_video_path"), job.get("source_ref")):
         path = _owned_file_path(candidate, settings.upload_dir, settings.output_dir)
         if path is not None:
-            media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-            return FileResponse(path, media_type=media_type)
-    raise HTTPException(status_code=404, detail="source video not found")
+            return path
+    return None
+
+
+@app.get("/api/jobs/{job_id}/shift-order")
+def get_job_shift_order(job_id: str) -> dict:
+    from .scoreboard import read_shift_order
+
+    job = one("SELECT * FROM inference_jobs WHERE job_id = ?", (job_id,))
+    if not job:
+        raise HTTPException(status_code=404, detail="job not found")
+    params = loads(job.get("params_json"), {})
+    key = str(job.get("match_key") or job.get("event_key") or "")
+    year = int(key[:4]) if re.match(r"^\d{4}", key) else None
+    start = params.get("match_start_video_ts") or params.get("source_video_offset_seconds") or 0
+    try:
+        start = max(0.0, float(start))
+    except (TypeError, ValueError):
+        start = 0.0
+    return read_shift_order(_job_video_source(job, params), year=year, start=start)
+
+
+@app.get("/api/jobs/{job_id}/source-video")
+def get_job_source_video(job_id: str) -> FileResponse:
+    job = one("SELECT source_ref, params_json FROM inference_jobs WHERE job_id = ?", (job_id,))
+    if not job:
+        raise HTTPException(status_code=404, detail="job not found")
+    path = _job_video_source(job, loads(job["params_json"], {}))
+    if path is None:
+        raise HTTPException(status_code=404, detail="source video not found")
+    media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    return FileResponse(path, media_type=media_type)
 
 
 @app.get("/api/jobs/{job_id}/annotated-video")
@@ -740,10 +776,35 @@ def _identity_payload(job_id: str) -> dict[str, object]:
             (match_key,),
         ):
             teams.setdefault(r["alliance"], []).append(r["team_key"])
+    with tx() as conn:
+        lineup = opening_lineup(conn, job_id)
+        # Detector artifacts keep provisional IDs. Expose a few exact frame
+        # observations so the replay can join old and new artifacts alike.
+        video_anchors = conn.execute(
+            """
+            SELECT t.track_id, t.alliance, p.frame_index, p.bbox_json
+            FROM tracks t JOIN track_points p ON p.id IN (
+                SELECT id FROM track_points WHERE track_id = t.track_id
+                ORDER BY frame_index, id LIMIT 4
+            )
+            WHERE t.job_id = ? AND t.ignored = 0
+            """, (job_id,),
+        ).fetchall()
+    suggestions = lineup_suggestions(job_id)
+    for track in lineup:
+        reading = suggestions.get(track["track_id"])
+        if isinstance(reading, dict) and reading.get("team_key") in teams.get(track["alliance"], []):
+            track["bumper_read"] = reading
     return {
         "ok": True,
         "job_id": job_id,
         "teams": teams,
+        "lineup": lineup,
+        "video_track_anchors": [
+            {"track_id": anchor["track_id"], "alliance": anchor["alliance"],
+             "frame_index": anchor["frame_index"], "bbox": loads(anchor["bbox_json"], [])}
+            for anchor in video_anchors
+        ],
         "events": rows("SELECT * FROM track_events WHERE job_id = ? ORDER BY frame_start", (job_id,)),
         "clusters": rows(
             "SELECT * FROM review_clusters WHERE job_id = ? ORDER BY rank", (job_id,)
@@ -757,6 +818,53 @@ def _identity_payload(job_id: str) -> dict[str, object]:
         ),
         "crops": crops_payload(job_id),
     }
+
+
+@app.put("/api/jobs/{job_id}/identity/lineup")
+def save_opening_lineup(job_id: str, payload: OpeningLineupIn) -> dict[str, object]:
+    with tx() as conn:
+        job = conn.execute("SELECT status, match_key FROM inference_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if not job:
+            raise HTTPException(status_code=404, detail="job not found")
+        if job["status"] != "complete":
+            raise HTTPException(status_code=409, detail="opening lineup is available after tracking completes")
+        lineup = {row["segment_id"]: row for row in opening_lineup(conn, job_id)}
+        roster = {
+            (row["alliance"], row["team_key"])
+            for row in conn.execute(
+                "SELECT alliance, team_key FROM match_alliances WHERE match_key = ?", (job["match_key"],),
+            )
+        }
+        if not payload.assignments.keys() <= lineup.keys():
+            raise HTTPException(status_code=409, detail="opening tracks changed; reload the lineup")
+        assigned = {
+            segment: payload.assignments.get(segment, row["manual_team_key"])
+            for segment, row in lineup.items()
+        }
+        selected = [(lineup[segment]["alliance"], team) for segment, team in assigned.items() if team is not None]
+        if any(pair not in roster for pair in selected):
+            raise HTTPException(status_code=400, detail="choose teams from each robot's alliance")
+        if len(selected) != len(set(selected)):
+            raise HTTPException(status_code=400, detail="each team can be assigned to only one opening track")
+        conn.executemany(
+            """
+            INSERT INTO identity_evidence
+              (evidence_id, job_id, segment_id, team_key, source, weight, details_json, created_at)
+            VALUES (?, ?, ?, ?, 'manual', 50.0, '{"opening_lineup":true}', ?)
+            ON CONFLICT(job_id, segment_id) WHERE source = 'manual'
+            DO UPDATE SET team_key = excluded.team_key, weight = excluded.weight,
+                          details_json = excluded.details_json, created_at = excluded.created_at
+            """,
+            [(f"{job_id}_manual_{uuid4().hex[:8]}", job_id, segment, team, utcnow())
+             for segment, team in payload.assignments.items()],
+        )
+        solve_job(job_id, conn=conn)
+        if any(
+            row["manual_team_key"] and row["team_key"] != row["manual_team_key"]
+            for row in opening_lineup(conn, job_id)
+        ):
+            raise HTTPException(status_code=409, detail="these assignments conflict with saved identity evidence")
+    return _identity_payload(job_id)
 
 
 @app.get("/api/jobs/{job_id}/identity")
@@ -898,11 +1006,7 @@ def solve_job_identity(job_id: str) -> dict[str, object]:
 
 @app.post("/api/jobs/{job_id}/identity/evidence-pass")
 def run_job_evidence_pass(job_id: str) -> dict[str, object]:
-    """Run the Phase-3 appearance + motion evidence pass on demand, then re-solve.
-
-    No-op-friendly: exits fast without decoding video when the job has no
-    low-confidence segments and no flagged events.
-    """
+    """Refresh identity evidence and any available opening bumper suggestions."""
     if not one("SELECT 1 FROM inference_jobs WHERE job_id = ?", (job_id,)):
         raise HTTPException(status_code=404, detail="job not found")
     summary = run_evidence_pass(job_id)
@@ -933,12 +1037,16 @@ def _run_queued_video_job(job_id: str, payload: JobRequestIn) -> None:
             False,
         )
         duration = float(payload.params.get("match_duration_seconds") or 163.0)
+        manual_start = payload.params.get("manual_match_start_seconds")
         run_video_inference(
             video_path=payload.upload_path or "",
             event_key=payload.event_key,
             match_key=payload.match_key,
             job_id=job_id,
             calibration_id=payload.calibration_id,
+            side_calibration_ids=payload.side_calibration_ids,
+            auto_calibrate=payload.params.get("calibration_mode", "auto") == "auto",
+            model_id=payload.model_id or DEFAULT_DETECTOR,
             confidence=float(payload.params.get("confidence", 0.35)),
             iou_threshold=float(payload.params.get("iou_threshold", 0.45)),
             frame_stride=max(1, int(payload.params.get("frame_stride", 1))),
@@ -947,9 +1055,11 @@ def _run_queued_video_job(job_id: str, payload: JobRequestIn) -> None:
             max_frames=max_frames,
             detect_match_bounds=detect_bounds,
             match_duration_seconds=duration,
+            manual_match_start_seconds=float(manual_start) if manual_start is not None else None,
             cancel_check=lambda: inference_executor.is_cancel_requested(job_id),
         )
     except InferenceCancelled:
+        _mark_job_cancelled(job_id)
         return
     except Exception as exc:
         with tx() as conn:
@@ -1048,7 +1158,7 @@ def _mark_job_cancelled(job_id: str) -> None:
     with tx() as conn:
         updated = conn.execute(
             "UPDATE inference_jobs SET status = 'cancelled', error = NULL, updated_at = ?"
-            " WHERE job_id = ? AND status != 'complete'",
+            " WHERE job_id = ? AND status NOT IN ('complete', 'cancelled')",
             (utcnow(), job_id),
         )
         if updated.rowcount:
@@ -1072,6 +1182,21 @@ def _reject_unavailable_inference(job_id: str, detail: str, status_code: int = 5
 
 @app.post("/api/jobs")
 def create_job(payload: JobRequestIn) -> dict[str, object]:
+    if payload.model_id is not None and payload.model_id not in RECORDED_DETECTORS:
+        raise HTTPException(status_code=400, detail="unknown local detector")
+    try:
+        load_side_views(payload.calibration_id, payload.side_calibration_ids)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    params = payload.params.copy()
+    params["calibration_mode"] = "existing" if payload.calibration_id else (
+        "none" if params.get("calibration_mode") == "none" else "auto"
+    )
+    params["calibration_id"] = payload.calibration_id
+    params.pop("side_calibration_ids", None)
+    if payload.side_calibration_ids:
+        params["side_calibration_ids"] = payload.side_calibration_ids
+    payload = payload.model_copy(update={"model_id": payload.model_id or preferred_recorded_detector(), "params": params})
     job_id = f"job_{uuid4().hex[:12]}"
     now = utcnow()
 
@@ -1106,18 +1231,18 @@ def create_job(payload: JobRequestIn) -> dict[str, object]:
                 (
                     job_id, job_id,
                     payload.event_key, payload.match_key,
-                    payload.model_id or "onnx-local",
+                    payload.model_id or DEFAULT_DETECTOR,
                     "queued", 0,
                     payload.source_type,
                     payload.upload_path or payload.source_url,
-                    dumps(payload.params),
+                    dumps(params),
                     now, now,
                 ),
             )
-    if not settings.model_path.exists():
+    if not detector_path(payload.model_id).is_file():
         _reject_unavailable_inference(
             job_id,
-            "local inference model is unavailable; cloud inference is not configured",
+            "the selected local inference model is unavailable; cloud inference is not configured",
         )
     if tba_match_key:
         if not inference_executor.submit(
@@ -1135,6 +1260,103 @@ def create_job(payload: JobRequestIn) -> dict[str, object]:
     return {"ok": True, "job_id": job_id}
 
 
+def _queue_stored_job_video(job: dict, params: dict, payload: JobRequestIn) -> dict[str, object]:
+    promoted = None
+    with _job_source_lock:
+        source = _job_video_source(job, params)
+        if source is None:
+            raise HTTPException(status_code=404, detail="source video is unavailable")
+        upload = _owned_file_path(job["source_ref"], settings.upload_dir)
+        if upload is not None and source.samefile(upload):
+            source = upload
+        elif not source.is_relative_to(settings.upload_dir.resolve()):
+            settings.upload_dir.mkdir(parents=True, exist_ok=True)
+            promoted = settings.upload_dir / f"replay_{uuid4().hex}{source.suffix}"
+            try:
+                os.link(source, promoted)
+            except OSError:
+                try:
+                    shutil.copy2(source, promoted)
+                except OSError:
+                    promoted.unlink(missing_ok=True)
+                    raise
+            source = promoted
+        # Register the new reference before job deletion or storage cleanup can
+        # unlink the original upload or the promoted output.
+        try:
+            local = payload.model_copy(update={
+                "source_type": "upload", "upload_path": str(source), "source_url": None,
+            })
+            return create_job(local)
+        except Exception:
+            if promoted:
+                promoted.unlink(missing_ok=True)
+            raise
+
+
+@app.post("/api/jobs/{job_id}/reanalyze")
+def reanalyze_job(job_id: str, payload: JobRequestIn) -> dict[str, object]:
+    """Analyze a stored recording using a new match, calibration, or settings."""
+    job = one("SELECT status, source_ref, params_json, match_key, event_key FROM inference_jobs WHERE job_id = ?", (job_id,))
+    if not job:
+        raise HTTPException(status_code=404, detail="job not found")
+    if job["status"] in _ACTIVE_JOB_STATUSES:
+        raise HTTPException(status_code=409, detail="wait for the source job to finish before reusing its video")
+    previous = loads(job["params_json"], {})
+    match = payload.match_key if "match_key" in payload.model_fields_set else job["match_key"]
+    event = payload.event_key
+    if "event_key" not in payload.model_fields_set:
+        if match == job["match_key"]:
+            event = job["event_key"]
+        elif match:
+            row = one("SELECT event_key FROM matches WHERE match_key = ?", (match,))
+            event = row["event_key"] if row else None
+    params = payload.params.copy()
+    same_match = match == job["match_key"] and (match is not None or event == job["event_key"])
+    timing_options = ("manual_match_start_seconds", "detect_match_bounds", "auto_detect_match_bounds")
+    if job["status"] == "complete" and same_match and not any(option in params for option in timing_options):
+        # Keep the exact source-frame boundary, including a start of zero.
+        start = previous.get("match_start_video_ts")
+        if isinstance(start, (int, float)) and math.isfinite(start) and start >= 0:
+            params["manual_match_start_seconds"] = start
+            duration = previous.get("match_duration_seconds")
+            if isinstance(duration, (int, float)) and math.isfinite(duration) and duration > 0:
+                params.setdefault("match_duration_seconds", duration)
+    payload = payload.model_copy(update={"match_key": match, "event_key": event, "params": params})
+    return _queue_stored_job_video(job, previous, payload)
+
+
+@app.post("/api/jobs/{job_id}/retrack")
+def retrack_job(job_id: str, payload: RetrackIn) -> dict[str, object]:
+    """Queue a replacement analysis while the completed job remains playable."""
+    job = one("SELECT * FROM inference_jobs WHERE job_id = ?", (job_id,))
+    if not job:
+        raise HTTPException(status_code=404, detail="job not found")
+    if job["status"] != "complete":
+        raise HTTPException(status_code=409, detail="only completed jobs can be retracked")
+    params = loads(job["params_json"], {})
+    start = payload.manual_match_start_seconds
+    duration = params.get("duration_seconds")
+    if isinstance(duration, (int, float)) and duration > 0 and start >= duration:
+        raise HTTPException(status_code=400, detail="match start must be within the source video")
+    options = {
+        name: params[name]
+        for name in ("confidence", "iou_threshold", "frame_stride", "max_fps", "max_width",
+                     "detect_match_bounds", "match_duration_seconds", "calibration_id", "calibration_mode")
+        if name in params
+    }
+    options["manual_match_start_seconds"] = start
+    previous_detector = job["model_id"] if job["model_id"] in RECORDED_DETECTORS else DEFAULT_DETECTOR
+    return _queue_stored_job_video(job, params, JobRequestIn(
+        event_key=job["event_key"],
+        match_key=job["match_key"],
+        calibration_id=params.get("calibration_id"),
+        side_calibration_ids=params.get("side_calibration_ids") or [],
+        model_id=payload.model_id if payload.model_id is not None else previous_detector,
+        params=options,
+    ))
+
+
 @app.post("/api/jobs/{job_id}/retry")
 def retry_job(job_id: str) -> dict[str, object]:
     job = one("SELECT * FROM inference_jobs WHERE job_id = ?", (job_id,))
@@ -1142,6 +1364,8 @@ def retry_job(job_id: str) -> dict[str, object]:
         raise HTTPException(status_code=404, detail="job not found")
     if job.get("status") not in ("queued", "queued_for_remote", "failed", "cancelled"):
         raise HTTPException(status_code=409, detail="active or completed jobs cannot be retried")
+    if not detector_path(job.get("model_id")).is_file():
+        raise HTTPException(status_code=503, detail="the selected local inference model is unavailable")
     now = utcnow()
     with tx() as conn:
         updated = conn.execute(
@@ -1166,22 +1390,23 @@ def retry_job(job_id: str) -> dict[str, object]:
         source_url=source_ref if is_url else None,
         upload_path=None if is_url else source_ref,
         calibration_id=params.get("calibration_id"),
+        side_calibration_ids=params.get("side_calibration_ids") or [],
+        model_id=job["model_id"] if job["model_id"] in RECORDED_DETECTORS else DEFAULT_DETECTOR,
         params=params,
     )
-    if settings.model_path.exists():
-        if is_url:
-            accepted = _start_url_video_job(job_id, payload)
-        elif source_ref:
-            accepted = _start_local_video_job(job_id, payload)
-        else:
-            accepted = False
-        if not accepted:
-            with tx() as conn:
-                conn.execute(
-                    "UPDATE inference_jobs SET status = 'failed', error = ?, updated_at = ? WHERE job_id = ?",
-                    ("local inference queue is full", utcnow(), job_id),
-                )
-            raise HTTPException(status_code=503, detail="local inference queue is full")
+    if is_url:
+        accepted = _start_url_video_job(job_id, payload)
+    elif source_ref:
+        accepted = _start_local_video_job(job_id, payload)
+    else:
+        accepted = False
+    if not accepted:
+        with tx() as conn:
+            conn.execute(
+                "UPDATE inference_jobs SET status = 'failed', error = ?, updated_at = ? WHERE job_id = ?",
+                ("local inference queue is full", utcnow(), job_id),
+            )
+        raise HTTPException(status_code=503, detail="local inference queue is full")
     return {"ok": True, "job_id": job_id}
 
 
@@ -1276,7 +1501,7 @@ def _latest_complete_job(match_key: str) -> str | None:
         """
         SELECT job_id FROM inference_jobs
         WHERE match_key = ? AND status = 'complete'
-        ORDER BY completed_at DESC LIMIT 1
+        ORDER BY completed_at DESC, job_id DESC LIMIT 1
         """,
         (match_key,),
     )
@@ -1617,21 +1842,35 @@ def preview_calibration(payload: CalibrationIn) -> dict[str, object]:
 
 @app.post("/api/calibrations")
 def create_calibration(payload: CalibrationIn) -> dict[str, object]:
+    fit = fit_homography(payload.image_points, payload.field_points, payload.image_size)
+    return _save_calibration(payload, fit)
+
+
+def _save_calibration(payload: CalibrationIn, fit: dict, lens: dict | None = None) -> dict[str, object]:
     cal_id = payload.calibration_id or f"cal_{uuid4().hex[:12]}"
     now = utcnow()
-    fit = fit_homography(payload.image_points, payload.field_points, payload.image_size)
-    homography_json = dumps(fit["homography"]) if fit["homography"] is not None else None
     section = normalize_section(payload.section_of_interest)
     section_json = dumps(section) if section else None
     with tx() as conn:
-        if "section_of_interest" not in payload.model_fields_set:
-            # Callers that don't know about the field keep the stored crop.
+        row = None
+        if payload.camera_role is None or "section_of_interest" not in payload.model_fields_set:
             row = conn.execute(
-                "SELECT section_of_interest_json FROM calibrations WHERE calibration_id = ?",
+                "SELECT homography_json, section_of_interest_json FROM calibrations WHERE calibration_id = ?",
                 (cal_id,),
             ).fetchone()
+        if "section_of_interest" not in payload.model_fields_set:
+            # Callers that don't know about the field keep the stored crop.
             if row:
                 section_json = row["section_of_interest_json"]
+        role = payload.camera_role or saved_camera_role(row)
+        metadata = lens or fit["homography"]
+        if role == "side":
+            if not section_json:
+                raise HTTPException(status_code=422, detail="Draw a field area for this side camera.")
+            if metadata is None:
+                raise HTTPException(status_code=422, detail="The side camera needs a usable calibration.")
+            metadata = (lens or {"matrix": fit["homography"]}) | {"camera_role": "side"}
+        homography_json = dumps(metadata) if metadata is not None else None
         conn.execute(
             """
             INSERT INTO calibrations
@@ -1665,10 +1904,109 @@ def create_calibration(payload: CalibrationIn) -> dict[str, object]:
     return {"ok": True, "calibration_id": cal_id, **fit}
 
 
+@app.post("/api/calibrations/tags")
+def tag_calibration(payload: TagCalibrationIn) -> dict[str, object]:
+    if bool(payload.job_id) == bool(payload.match_key):
+        raise HTTPException(status_code=400, detail="Choose one recorded job or cached match.")
+    section = normalize_section(payload.section_of_interest)
+    camera_role = payload.camera_role
+    if camera_role is None and payload.calibration_id:
+        camera_role = saved_camera_role(one(
+            "SELECT homography_json FROM calibrations WHERE calibration_id = ?", (payload.calibration_id,),
+        ))
+    if payload.section_of_interest is not None and section is None:
+        raise HTTPException(status_code=422, detail="The field area must span at least 10% of the frame.")
+    if camera_role == "side" and section is None:
+        raise HTTPException(status_code=422, detail="Draw a field area for this side camera.")
+    if payload.job_id:
+        job = one("SELECT * FROM inference_jobs WHERE job_id = ?", (payload.job_id,))
+        if not job:
+            raise HTTPException(status_code=404, detail="Recorded job not found.")
+        params = loads(job["params_json"], {}) or {}
+        source = _job_video_source(job, params)
+        match_key = job.get("match_key")
+        event_key = job.get("event_key") or (match_key.split("_")[0] if match_key else None)
+        calibration_id = params.get("calibration_id")
+        if section is None and "section_of_interest" not in payload.model_fields_set and calibration_id:
+            cal = one("SELECT section_of_interest_json FROM calibrations WHERE calibration_id = ?", (calibration_id,))
+            if cal:
+                section = normalize_section(loads(cal["section_of_interest_json"]))
+    else:
+        match_key = payload.match_key
+        source = _owned_file_path(_match_video_path(match_key), settings.upload_dir)
+        event_key = match_key.split("_")[0]
+    if source is None:
+        raise HTTPException(status_code=404, detail="The source recording is unavailable.")
+    layout_event = payload.event_key or event_key or ""
+    year = payload.season or (int(layout_event[:4]) if layout_event[:4].isdigit() else 2026)
+    try:
+        layout, dimensions = load_layout(year, payload.field)
+        if payload.tag_centers:
+            if camera_role != "side" or section is None:
+                raise ValueError("Marked tag centers require a side-camera field area.")
+            for tag, (x, y) in payload.tag_centers.items():
+                if tag not in layout:
+                    raise ValueError(f"Tag {tag} is not in the selected field layout.")
+                if not (section["x1"] <= x <= section["x2"] and section["y1"] <= y <= section["y2"]):
+                    raise ValueError(f"The center for tag {tag} is outside the side-camera field area.")
+        anchors, size, decoded = scan_tags(
+            source, payload.frame_time, section, set(layout), side_view=camera_role == "side",
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    width, height = size
+    length, field_width = dimensions
+    def field_position(tag):
+        x, y, _ = layout[tag].mean(axis=0)
+        return [1 - x/length, y/field_width]
+
+    tags = [{"id": tag, "corners": (corners / [width, height]).tolist(), "field_position": field_position(tag)}
+            for tag, corners in sorted(anchors.items())]
+    result = {"ok": True, "season": year, "field": payload.field, "tags": tags,
+              "decoded_ids": decoded, "minimum_tags": MIN_TAGS, "section_of_interest": section}
+    marked = {tag: (x * width, y * height) for tag, (x, y) in payload.tag_centers.items() if tag not in anchors}
+    if camera_role == "side":
+        result["layout_tags"] = [{"id": tag, "field_position": field_position(tag)} for tag in sorted(layout)]
+        result["marked_ids"] = sorted(marked)
+    try:
+        lens = fit_camera(anchors, layout, dimensions, size, section, side_view=camera_role == "side",
+                          marked_centers=marked)
+    except ValueError as exc:
+        if payload.save:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {**result, "available": False, "reason": str(exc)}
+    result.update(available=True, rms_error=lens["rms_error"])
+    if "field_x_range" in lens:
+        result["field_x_range"] = lens["field_x_range"]
+    if "held_out_tag_error_px" in lens:
+        result["held_out_tag_error_px"] = lens["held_out_tag_error_px"]
+    if payload.save:
+        lens["tag_fit"] = {"season": year, "field": payload.field, "ids": [tag["id"] for tag in tags]}
+        if marked:
+            lens["tag_fit"].update(tag_centers={tag: payload.tag_centers[tag] for tag in marked},
+                                   source_id=payload.job_id or f"yt:{payload.match_key}", frame_time=payload.frame_time,
+                                   image_size=[width, height])
+        saved = _save_calibration(CalibrationIn(
+            calibration_id=payload.calibration_id,
+            event_key=payload.event_key if "event_key" in payload.model_fields_set else event_key,
+            camera_label=payload.camera_label.strip() or "Main camera",
+            camera_role=camera_role,
+            section_of_interest=section,
+        ), {"homography": lens["matrix"], "rms_error": lens["rms_error"]}, lens)
+        result["calibration_id"] = saved["calibration_id"]
+    return result
+
+
 # ─── Watch bots ───────────────────────────────────────────────
 
 @app.post("/api/watch-bots")
 def create_watch_bot(payload: WatchBotIn) -> dict[str, object]:
+    try:
+        load_side_views(payload.settings.get("calibration_id"), payload.settings.get("side_calibration_ids"))
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
     watch_bot_id = f"wb_{uuid4().hex[:12]}"
     now = utcnow()
     settings_json = dumps(payload.settings)
@@ -1676,14 +2014,16 @@ def create_watch_bot(payload: WatchBotIn) -> dict[str, object]:
         conn.execute(
             """
             INSERT INTO watch_bots
-              (watch_bot_id, name, stream_url, event_key, auto_track, settings_json, status, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+              (watch_bot_id, name, stream_url, event_key, enabled, auto_track,
+               settings_json, status, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 watch_bot_id,
                 payload.name,
                 payload.stream_url,
                 payload.event_key,
+                1 if payload.start else 0,
                 1 if payload.auto_track else 0,
                 settings_json,
                 "idle",
@@ -1750,7 +2090,12 @@ def delete_watch_bot(watch_bot_id: str) -> dict[str, object]:
     bot = one("SELECT 1 FROM watch_bots WHERE watch_bot_id = ?", (watch_bot_id,))
     if not bot:
         raise HTTPException(status_code=404, detail="watch bot not found")
-    stop_watch_bot(watch_bot_id)
+    stopped = stop_watch_bot(watch_bot_id)
+    if stopped.get("stopping"):
+        raise HTTPException(
+            status_code=409,
+            detail="watch bot is still stopping; wait for it to become idle before deleting",
+        )
     with tx() as conn:
         conn.execute("DELETE FROM watch_bots WHERE watch_bot_id = ?", (watch_bot_id,))
         conn.execute("DELETE FROM job_logs WHERE job_id = ?", (watch_bot_id,))
@@ -1867,6 +2212,10 @@ def offline_snapshot(request: Request) -> Response:
 
 @app.post("/api/inference/video")
 def direct_video_inference(payload: LocalVideoInferenceIn) -> dict[str, object]:
+    try:
+        load_side_views(payload.calibration_id, payload.side_calibration_ids)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
     future = inference_executor.submit_future(
         f"direct:{uuid4().hex}",
         run_video_inference,
@@ -1875,6 +2224,7 @@ def direct_video_inference(payload: LocalVideoInferenceIn) -> dict[str, object]:
         event_key=payload.event_key,
         match_key=payload.match_key,
         calibration_id=payload.calibration_id,
+        side_calibration_ids=payload.side_calibration_ids,
         confidence=payload.confidence,
         iou_threshold=payload.iou_threshold,
         frame_stride=payload.frame_stride,
@@ -1883,6 +2233,7 @@ def direct_video_inference(payload: LocalVideoInferenceIn) -> dict[str, object]:
         max_frames=payload.max_frames,
         detect_match_bounds=payload.detect_match_bounds,
         match_duration_seconds=payload.match_duration_seconds or 163.0,
+        manual_match_start_seconds=payload.manual_match_start_seconds,
     )
     if future is None:
         raise HTTPException(status_code=503, detail="local inference queue is full")

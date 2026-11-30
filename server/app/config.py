@@ -19,6 +19,9 @@ class Settings:
     output_dir: Path = data_dir / "outputs"
     db_path: Path = data_dir / "app.sqlite3"
     model_path: Path = base_dir / "server" / "best.onnx"
+    bumper_model_path: Path = data_dir / "models" / "team2102-bumpers.onnx"
+    offpalette_model_path: Path = data_dir / "models" / "team2102-offpalette.onnx"
+    bumper_digit_model_path: Path = data_dir / "models" / "team2102-digits.onnx"
     rfdetr_small_path: Path = base_dir / "server" / "rfdetr-small.pth"
     rfdetr_large_path: Path = base_dir / "server" / "rfdetr-large.pth"
     roboflow_workspace: str = os.getenv("ROBOFLOW_WORKSPACE", "zawatx")

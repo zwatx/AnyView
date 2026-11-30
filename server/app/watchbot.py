@@ -6,12 +6,14 @@ import subprocess
 import threading
 import time
 from datetime import datetime, timezone
+from math import hypot
 from pathlib import Path
 from typing import Callable
 from uuid import uuid4
 
 import cv2
 
+from .bumper_digits import lineup_suggestions, save_lineup_suggestions
 from .config import settings
 from .db import dumps, loads, one, rows, tx, utcnow
 from .execution import inference_executor
@@ -21,14 +23,17 @@ from .inference import (
     append_log,
     crop_to_section,
     get_model_adapter,
-    load_calibration,
+    load_camera_setup,
+    load_side_views,
+    preferred_recorded_detector,
     run_video_inference,
     write_job_outputs,
 )
+from .match_bounds import DEFAULT_MATCH_DURATION_SECONDS, find_scoreboard_robot_icon
 from .model_adapter import OnnxModelAdapter
 
-# One runner thread per watch bot. Runners are in-memory only — a server
-# restart returns every bot to idle.
+# One runner thread per watch bot. Threads are in-memory; persisted `enabled`
+# intent recreates them after a server restart.
 _RUNNERS: dict[str, "WatchBotRunner"] = {}
 _RUNNERS_LOCK = threading.Lock()
 
@@ -41,18 +46,23 @@ DEFAULTS = {
     "infer_fps": 10.0,          # sampling rate for inference during a match
     "max_width": 960,           # working resolution for inference
     "min_robots_start": 4,      # robots on the field to call a match start
-    "start_consecutive": 3,     # consecutive positive samples required
+    "start_consecutive": 3,     # consecutive official-icon samples required
+    "start_arm_seconds": 1.0,   # observe staged robots before motion can trigger
+    "start_motion_pixels": 8.0, # robot-center movement at the 640px detector scale
+    "start_moving_robots": 2,    # this many moving robots indicates match play
+    "start_motion_consecutive": 2,
+    "allow_motion_start": False, # opt in only for fixed feeds without a scoreboard
     "end_seconds": 12.0,        # this long below the threshold ends the match
-    "min_match_seconds": 30.0,  # ignore blips shorter than this
-    "max_match_seconds": 240.0, # hard stop (163 s match + buffer)
+    "min_match_seconds": 150.0, # do not treat normal broadcast cutaways as match end
+    "max_match_seconds": 185.0, # official 163 s match + field/broadcast buffer
+    "match_cooldown_seconds": 60.0,
     "calibration_id": None,
     "auto_pair_schedule": True,
     "refine_after_capture": True,  # re-run the recording at refine_fps once the match ends
     "refine_fps": 20.0,            # upload-grade sampling rate for the refinement pass
 }
 
-# Refinement passes run one at a time so a re-inference never competes with
-# the live inference worker of the next match for the model/CPU.
+# Refinement passes run one at a time to bound their own model/CPU load.
 _REFINE_LOCK = threading.Lock()
 
 
@@ -60,6 +70,8 @@ _REFINE_LOCK = threading.Lock()
 
 _DIRECT_PREFIXES = ("rtsp://", "rtmp://", "udp://", "srt://")
 _DIRECT_SUFFIXES = (".m3u8", ".mp4", ".ts", ".mkv", ".flv", ".mov", ".avi")
+_STREAM_OPEN_TIMEOUT_MS = 15_000
+_STREAM_READ_TIMEOUT_MS = 10_000
 
 
 def _yt_dlp_cmd() -> list[str] | None:
@@ -181,7 +193,15 @@ def guess_match_key(event_key: str | None) -> str | None:
         return None
     now_epoch = datetime.now(timezone.utc).timestamp()
     candidates = rows(
-        "SELECT match_key, scheduled_time, actual_time FROM matches WHERE event_key = ?",
+        """
+        SELECT m.match_key, m.scheduled_time, m.actual_time
+        FROM matches m
+        WHERE m.event_key = ? AND m.status != 'played'
+          AND NOT EXISTS (
+            SELECT 1 FROM inference_jobs j
+            WHERE j.match_key = m.match_key AND j.status IN ('processing', 'complete')
+          )
+        """,
         (event_key,),
     )
     best_key, best_delta = None, 15 * 60.0  # within 15 minutes of schedule
@@ -197,6 +217,29 @@ def guess_match_key(event_key: str | None) -> str | None:
     return best_key
 
 
+def _moving_robot_count(previous: list, current: list, min_distance: float) -> int:
+    """Greedily match same-alliance detections and count meaningful movement."""
+    available = list(previous)
+    moved = 0
+    for detection in current:
+        x1, y1, x2, y2 = detection.bbox
+        center = ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
+        candidates = []
+        for index, prior in enumerate(available):
+            if getattr(prior, "label", None) != getattr(detection, "label", None):
+                continue
+            px1, py1, px2, py2 = prior.bbox
+            distance = hypot(center[0] - (px1 + px2) / 2.0, center[1] - (py1 + py2) / 2.0)
+            candidates.append((distance, index))
+        if not candidates:
+            continue
+        distance, index = min(candidates)
+        available.pop(index)
+        if distance >= min_distance:
+            moved += 1
+    return moved
+
+
 # ─── Runner ──────────────────────────────────────────────────
 
 class _MatchCapture:
@@ -205,10 +248,18 @@ class _MatchCapture:
     WORKER_JOIN_TIMEOUT = 120.0
     WORKER_ABORT_JOIN_TIMEOUT = 2.0
 
-    def __init__(self, runner: "WatchBotRunner", frame_shape, fps: float, start_video_ts: float) -> None:
+    def __init__(
+        self,
+        runner: "WatchBotRunner",
+        frame_shape,
+        fps: float,
+        start_video_ts: float,
+        start_reason: str = "unknown",
+    ) -> None:
         self.runner = runner
         self.fps = fps
         self.start_video_ts = start_video_ts
+        self.start_reason = start_reason
         self.job_id = f"job_{uuid4().hex[:12]}"
         self.match_key = (
             guess_match_key(runner.event_key)
@@ -223,6 +274,11 @@ class _MatchCapture:
         self.writer = cv2.VideoWriter(
             str(self.video_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, self.frame_size,
         )
+        if not self.writer.isOpened():
+            self.writer.release()
+            raise RuntimeError(f"could not open match recording at {self.video_path}")
+        self.next_write_ts = start_video_ts
+        self.frames_written = 0
         self.queue: queue.Queue = queue.Queue(maxsize=64)
         self.frames: list[dict] = []
         self.dropped = 0
@@ -233,6 +289,7 @@ class _MatchCapture:
         self.finalized = False
         self.last_robot_count = 0
         self.last_robot_ts = start_video_ts
+        self.last_inference_ts = start_video_ts
         # fps here is the tracker's lost-timeout unit — source frames, not the
         # sampled inference rate.
         self.pipeline = DetectionPipeline(
@@ -240,8 +297,10 @@ class _MatchCapture:
             confidence=runner.opts["confidence"],
             iou_threshold=runner.opts["iou_threshold"],
             homography=runner.homography,
+            camera_lens=getattr(runner, "camera_lens", None),
             fps=fps,
             section=runner.section,
+            side_views=getattr(runner, "side_views", ()),
         )
         now = utcnow()
         params = {
@@ -253,7 +312,10 @@ class _MatchCapture:
             "max_width": runner.opts["max_width"],
             "calibration_id": runner.opts.get("calibration_id"),
             "video_path": str(self.video_path),
+            "start_reason": start_reason,
         }
+        if runner.opts.get("side_calibration_ids"):
+            params["side_calibration_ids"] = runner.opts["side_calibration_ids"]
         with tx() as conn:
             conn.execute(
                 """
@@ -277,7 +339,17 @@ class _MatchCapture:
         self.worker.start()
 
     def add_frame(self, frame, video_ts: float) -> None:
-        self.writer.write(frame)
+        interval = 1.0 / self.fps
+        while video_ts + interval * 0.01 >= self.next_write_ts:
+            self.writer.write(frame)
+            self.frames_written += 1
+            self.next_write_ts += interval
+
+    def normalize_frame(self, frame):
+        """Keep a capture stable if a reconnected stream changes resolution."""
+        if (frame.shape[1], frame.shape[0]) != self.frame_size:
+            return cv2.resize(frame, self.frame_size, interpolation=cv2.INTER_AREA)
+        return frame
 
     def submit_for_inference(self, frame, frame_index: int, video_ts: float) -> None:
         self.ensure_worker_healthy()
@@ -316,6 +388,7 @@ class _MatchCapture:
                     "detections": dets,
                 })
                 self.last_robot_count = len(dets)
+                self.last_inference_ts = video_ts
                 if len(dets) >= 2:
                     self.last_robot_ts = video_ts
         except BaseException as exc:
@@ -388,7 +461,10 @@ class _MatchCapture:
             track_count = self.pipeline.save_tracks(self.job_id, self.match_key)
             self.params.update(outputs)
             self.params["frames_processed"] = len(self.frames)
+            self.params["frames_recorded"] = self.frames_written
             self.params["total_detections"] = self.pipeline.total_detections
+            if self.params.get("side_calibration_ids"):
+                self.params["side_fusion"] = self.pipeline.side_fusion
             self.params["dropped_inference_frames"] = self.dropped
             self.params["source_fps"] = self.fps
             self.params["effective_fps"] = self.runner.opts["infer_fps"]
@@ -439,10 +515,15 @@ class _MatchCapture:
                     match_key=self.match_key,
                     job_id=stage_job_id,
                     calibration_id=self.runner.opts.get("calibration_id"),
+                    side_calibration_ids=self.runner.opts.get("side_calibration_ids"),
+                    auto_calibrate=self.runner.opts.get("calibration_mode", "auto") == "auto",
+                    model_id=preferred_recorded_detector(),
                     confidence=self.runner.opts["confidence"],
                     iou_threshold=self.runner.opts["iou_threshold"],
                     max_fps=refine_fps,
                     max_width=self.runner.opts["max_width"],
+                    detect_match_bounds=self.start_reason == "official start icon",
+                    match_duration_seconds=DEFAULT_MATCH_DURATION_SECONDS,
                 )
             except Exception as exc:
                 self._discard_staged_job(stage_job_id)
@@ -517,6 +598,12 @@ class _MatchCapture:
         # the stage directory, then swap the whole directory at publish time.
         stage_crop_dir = settings.output_dir / f"{stage_job_id}_crops"
         if stage_crop_dir.exists():
+            hints = lineup_suggestions(stage_job_id)
+            if hints:
+                save_lineup_suggestions(stage_job_id, {
+                    track.replace(stage_job_id, target, 1): hint
+                    for track, hint in hints.items() if track.startswith(f"{stage_job_id}_")
+                })
             for crop in list(stage_crop_dir.iterdir()):
                 renamed = crop.name.replace(stage_job_id, target)
                 if renamed != crop.name:
@@ -663,8 +750,9 @@ class WatchBotRunner(threading.Thread):
         self.error = error
         with tx() as conn:
             conn.execute(
-                "UPDATE watch_bots SET status = ?, updated_at = ? WHERE watch_bot_id = ?",
-                (state, utcnow(), self.watch_bot_id),
+                "UPDATE watch_bots SET status = ?, last_error = ?, updated_at = ?"
+                " WHERE watch_bot_id = ?",
+                (state, error, utcnow(), self.watch_bot_id),
             )
             conn.execute(
                 "UPDATE live_sessions SET state = ?, updated_at = ? WHERE session_id = ?",
@@ -708,7 +796,19 @@ class WatchBotRunner(threading.Thread):
     def _open_capture(self) -> tuple[cv2.VideoCapture, float]:
         resolved = resolve_stream_url(self.stream_url)
         self.is_file = Path(resolved).expanduser().exists()
-        cap = cv2.VideoCapture(resolved)
+        if self.is_file:
+            cap = cv2.VideoCapture(resolved)
+        else:
+            cap = cv2.VideoCapture(
+                resolved,
+                cv2.CAP_FFMPEG,
+                [
+                    cv2.CAP_PROP_OPEN_TIMEOUT_MSEC,
+                    _STREAM_OPEN_TIMEOUT_MS,
+                    cv2.CAP_PROP_READ_TIMEOUT_MSEC,
+                    _STREAM_READ_TIMEOUT_MS,
+                ],
+            )
         if not cap.isOpened():
             raise RuntimeError(f"could not open stream: {self.stream_url}")
         fps = float(cap.get(cv2.CAP_PROP_FPS) or 0) or 30.0
@@ -716,119 +816,211 @@ class WatchBotRunner(threading.Thread):
             fps = 30.0
         return cap, fps
 
+    def _open_capture_with_retry(self, state: str) -> tuple[cv2.VideoCapture, float] | None:
+        attempt = 0
+        while not self.stop_event.is_set():
+            try:
+                opened = self._open_capture()
+            except Exception as exc:
+                attempt += 1
+                self._log("warn", f"Stream open failed — retrying (attempt {attempt}): {exc}")
+                self._set_state(state, str(exc))
+                if self.stop_event.wait(min(30.0, 2.0 * attempt)):
+                    return None
+                continue
+            if attempt:
+                self._log("ok", f"Stream connected after {attempt} failed attempt{'s' if attempt != 1 else ''}")
+            return opened
+        return None
+
     def _run_stream(self) -> None:
         if not settings.model_path.exists():
             raise RuntimeError(f"model not found at {settings.model_path}")
         self._log("info", f"Deploying watch bot on {self.stream_url}")
         # model classes: 0 = Blue Robots, 1 = Red Robots
         self.adapter = get_model_adapter(settings.model_path, labels=["blue", "red"])
-        self.homography, self.section = load_calibration(self.opts.get("calibration_id"))
+        self.homography, self.section, self.camera_lens = load_camera_setup(self.opts.get("calibration_id"))
+        self.side_views = load_side_views(self.opts.get("calibration_id"), self.opts.get("side_calibration_ids"))
         if self.opts.get("calibration_id") and self.homography is None:
             self._log("warn", f"Calibration {self.opts['calibration_id']} has no usable homography — captures will run without top-down")
         if self.section is not None:
             self._log("info", "Detection limited to the calibration's section of interest")
 
-        cap, fps = self._open_capture()
-        self._log("ok", f"Stream open at {fps:g} fps — watching for match start "
-                        f"(≥{self.opts['min_robots_start']} robots × {self.opts['start_consecutive']} samples)")
+        opened = self._open_capture_with_retry("connecting")
+        if opened is None:
+            self._log("info", "Watch bot stopped before the stream opened")
+            return
+        cap, fps = opened
+        self._log(
+            "ok",
+            f"Stream open at {fps:g} fps — watching for the official start icon or "
+            f"sustained motion with ≥{self.opts['min_robots_start']} robots",
+        )
         self._set_state("watching")
 
         detect_interval = max(1, round(fps / self.opts["detect_fps"]))
         infer_interval = max(1, round(fps / self.opts["infer_fps"]))
-        consecutive_hits = 0
+        official_hits = 0
+        motion_hits = 0
+        armed_since: float | None = None
+        previous_detections: list = []
+        cooldown_until = 0.0
         capture: _MatchCapture | None = None
         frame_index = -1
-        reconnects = 0
+        video_ts = 0.0
 
-        while not self.stop_event.is_set():
-            ok, frame = cap.read()
-            if not ok:
-                if capture:
-                    self._end_match(capture, "stream ended")
-                    capture = None
-                if getattr(self, "is_file", False):
-                    # a local file / finished VOD has no more frames coming
-                    self._log("info", "Reached the end of the video")
-                    break
-                if reconnects >= 3:
-                    self._log("err", "Stream ended and could not be reopened")
-                    self._set_state("error", "stream ended")
-                    return
-                reconnects += 1
-                self._log("warn", f"Stream read failed — reconnecting ({reconnects}/3)")
-                cap.release()
-                time.sleep(2.0 * reconnects)
-                try:
-                    cap, fps = self._open_capture()
+        try:
+            while not self.stop_event.is_set():
+                ok, frame = cap.read()
+                if not ok:
+                    official_hits = 0
+                    motion_hits = 0
+                    armed_since = None
+                    previous_detections = []
+                    if getattr(self, "is_file", False):
+                        # a local file / finished VOD has no more frames coming
+                        if capture:
+                            self._end_match(capture, "stream ended", resume=False)
+                            capture = None
+                        self._log("info", "Reached the end of the video")
+                        break
+                    self._log("warn", "Stream read failed — reconnecting")
+                    cap.release()
+                    opened = self._open_capture_with_retry("reconnecting")
+                    if opened is None:
+                        break
+                    cap, fps = opened
                     detect_interval = max(1, round(fps / self.opts["detect_fps"]))
                     infer_interval = max(1, round(fps / self.opts["infer_fps"]))
-                except Exception as exc:
-                    self._log("warn", f"Reconnect failed: {exc}")
-                continue
-            reconnects = 0
-            frame_index += 1
-            self.frames_read += 1
-            video_ts = frame_index / fps
-
-            if capture is None:
-                # WATCHING — cheap sampled detection until a match starts
-                if frame_index % detect_interval != 0:
+                    self._set_state("match" if capture else "watching")
+                    self._log("ok", f"Stream reconnected at {fps:g} fps")
                     continue
-                robots = self._count_robots(frame)
-                self.last_robot_count = robots
-                consecutive_hits = consecutive_hits + 1 if robots >= self.opts["min_robots_start"] else 0
-                if consecutive_hits >= self.opts["start_consecutive"]:
-                    consecutive_hits = 0
-                    self.matches_detected += 1
-                    self.last_detection_at = utcnow()
-                    if not self.auto_track:
-                        self._log("info", "Match start detected (auto-track off — not capturing)")
-                        continue
-                    capture = _MatchCapture(self, frame.shape, fps, video_ts)
-                    self.current_job_id = capture.job_id
-                    self._set_state("match")
-                    with tx() as conn:
-                        conn.execute(
-                            "UPDATE live_sessions SET guessed_match_key = ?, updated_at = ? WHERE session_id = ?",
-                            (capture.match_key, utcnow(), self.session_id),
-                        )
-                    self._log("ok", f"Match start detected → job {capture.job_id}"
-                                    + (f" ({capture.match_key})" if capture.match_key else ""))
-            else:
-                # MATCH — record every frame, submit sampled frames for inference
-                capture.ensure_worker_healthy()
-                capture.add_frame(frame, video_ts)
-                if frame_index % infer_interval == 0:
-                    capture.submit_for_inference(frame, frame_index, video_ts)
-                self.last_robot_count = capture.last_robot_count
-                elapsed = video_ts - capture.start_video_ts
-                quiet = video_ts - capture.last_robot_ts
-                if elapsed >= self.opts["max_match_seconds"]:
-                    self._end_match(capture, "max match length reached")
-                    capture = None
-                elif elapsed >= self.opts["min_match_seconds"] and quiet >= self.opts["end_seconds"]:
-                    self._end_match(capture, "field went quiet")
-                    capture = None
+                frame_index += 1
+                self.frames_read += 1
+                if frame_index:
+                    video_ts += 1.0 / fps
 
-        if capture:
-            self._end_match(capture, "watch bot stopped")
-        cap.release()
+                if capture is None:
+                    # WATCHING — staged robots arm the watcher; the official
+                    # scoreboard icon or sustained robot motion starts capture.
+                    if frame_index % detect_interval != 0:
+                        continue
+                    if video_ts < cooldown_until:
+                        continue
+                    detections = self._robot_detections(frame)
+                    robots = len(detections)
+                    self.last_robot_count = robots
+                    if robots < self.opts["min_robots_start"]:
+                        official_hits = 0
+                        motion_hits = 0
+                        armed_since = None
+                        previous_detections = detections
+                        continue
+
+                    if armed_since is None:
+                        armed_since = video_ts
+                    icon_found = find_scoreboard_robot_icon(frame) is not None
+                    official_hits = official_hits + 1 if icon_found else 0
+                    moving = _moving_robot_count(
+                        previous_detections,
+                        detections,
+                        float(self.opts["start_motion_pixels"]),
+                    )
+                    armed = video_ts - armed_since >= float(self.opts["start_arm_seconds"])
+                    motion_positive = (
+                        bool(self.opts.get("allow_motion_start"))
+                        and armed
+                        and moving >= int(self.opts["start_moving_robots"])
+                    )
+                    motion_hits = motion_hits + 1 if motion_positive else 0
+                    previous_detections = detections
+
+                    start_reason = None
+                    if official_hits >= self.opts["start_consecutive"]:
+                        start_reason = "official start icon"
+                    elif motion_hits >= self.opts["start_motion_consecutive"]:
+                        start_reason = "sustained robot motion"
+                    if start_reason:
+                        official_hits = 0
+                        motion_hits = 0
+                        armed_since = None
+                        previous_detections = []
+                        self.matches_detected += 1
+                        self.last_detection_at = utcnow()
+                        if not self.auto_track:
+                            self._log("info", f"Match start detected by {start_reason} (auto-track off — not capturing)")
+                            cooldown_until = video_ts + float(self.opts["match_cooldown_seconds"])
+                            continue
+                        capture = _MatchCapture(
+                            self,
+                            frame.shape,
+                            fps,
+                            video_ts,
+                            start_reason=start_reason,
+                        )
+                        self.current_job_id = capture.job_id
+                        self._set_state("match")
+                        with tx() as conn:
+                            conn.execute(
+                                "UPDATE live_sessions SET guessed_match_key = ?, updated_at = ? WHERE session_id = ?",
+                                (capture.match_key, utcnow(), self.session_id),
+                            )
+                        frame = capture.normalize_frame(frame)
+                        capture.add_frame(frame, video_ts)
+                        capture.submit_for_inference(frame, frame_index, video_ts)
+                        self._log("ok", f"Match start detected by {start_reason} → job {capture.job_id}"
+                                        + (f" ({capture.match_key})" if capture.match_key else ""))
+                else:
+                    # MATCH — record every frame, submit sampled frames for inference
+                    capture.ensure_worker_healthy()
+                    frame = capture.normalize_frame(frame)
+                    capture.add_frame(frame, video_ts)
+                    if frame_index % infer_interval == 0:
+                        capture.submit_for_inference(frame, frame_index, video_ts)
+                    self.last_robot_count = capture.last_robot_count
+                    elapsed = video_ts - capture.start_video_ts
+                    quiet = video_ts - capture.last_robot_ts
+                    inference_fresh = video_ts - capture.last_inference_ts <= 2.0
+                    if elapsed >= self.opts["max_match_seconds"]:
+                        self._end_match(capture, "max match length reached")
+                        capture = None
+                        cooldown_until = video_ts + float(self.opts["match_cooldown_seconds"])
+                    elif (
+                        elapsed >= self.opts["min_match_seconds"]
+                        and inference_fresh
+                        and quiet >= self.opts["end_seconds"]
+                    ):
+                        self._end_match(capture, "field went quiet")
+                        capture = None
+                        cooldown_until = video_ts + float(self.opts["match_cooldown_seconds"])
+        finally:
+            try:
+                if capture:
+                    reason = "watch bot stopped" if self.stop_event.is_set() else "watch bot interrupted"
+                    self._end_match(capture, reason, resume=False)
+            finally:
+                cap.release()
         self._log("info", "Watch bot stopped")
 
-    def _count_robots(self, frame) -> int:
+    def _robot_detections(self, frame) -> list:
         frame, _, _ = crop_to_section(frame, self.section)
         h, w = frame.shape[:2]
         target_w = 640
         if w > target_w:
             frame = cv2.resize(frame, (target_w, max(1, round(h * target_w / w))), interpolation=cv2.INTER_AREA)
-        dets = self.adapter.predict(frame, confidence=self.opts["confidence"], iou_threshold=self.opts["iou_threshold"])
-        return len(dets)
+        return self.adapter.predict(
+            frame,
+            confidence=self.opts["confidence"],
+            iou_threshold=self.opts["iou_threshold"],
+        )
 
-    def _end_match(self, capture: _MatchCapture, reason: str) -> None:
+    def _end_match(self, capture: _MatchCapture, reason: str, *, resume: bool = True) -> None:
         self._log("info", f"Match end ({reason}) — finalizing job {capture.job_id}")
-        capture.finalize(reason)
-        self.current_job_id = None
-        if not self.stop_event.is_set():
+        try:
+            capture.finalize(reason)
+        finally:
+            self.current_job_id = None
+        if resume and not self.stop_event.is_set():
             self._set_state("watching")
 
     # ── runtime snapshot for the API ──
@@ -852,6 +1044,12 @@ def start_watch_bot(watch_bot_id: str) -> dict[str, object]:
     bot = one("SELECT * FROM watch_bots WHERE watch_bot_id = ?", (watch_bot_id,))
     if not bot:
         raise KeyError("watch bot not found")
+    with tx() as conn:
+        conn.execute(
+            "UPDATE watch_bots SET enabled = 1, last_error = NULL, updated_at = ?"
+            " WHERE watch_bot_id = ?",
+            (utcnow(), watch_bot_id),
+        )
     with _RUNNERS_LOCK:
         existing = _RUNNERS.get(watch_bot_id)
         if existing and existing.is_alive():
@@ -862,7 +1060,12 @@ def start_watch_bot(watch_bot_id: str) -> dict[str, object]:
     return {"ok": True, **runner.snapshot()}
 
 
-def stop_watch_bot(watch_bot_id: str) -> dict[str, object]:
+def stop_watch_bot(watch_bot_id: str, timeout: float = 12.0) -> dict[str, object]:
+    with tx() as conn:
+        conn.execute(
+            "UPDATE watch_bots SET enabled = 0, updated_at = ? WHERE watch_bot_id = ?",
+            (utcnow(), watch_bot_id),
+        )
     with _RUNNERS_LOCK:
         runner = _RUNNERS.get(watch_bot_id)
     if not runner or not runner.is_alive():
@@ -873,7 +1076,8 @@ def stop_watch_bot(watch_bot_id: str) -> dict[str, object]:
             )
         return {"ok": True, "was_running": False}
     runner.stop()
-    return {"ok": True, "was_running": True}
+    runner.join(timeout=timeout)
+    return {"ok": True, "was_running": True, "stopping": runner.is_alive()}
 
 
 def runner_snapshot(watch_bot_id: str) -> dict[str, object] | None:
@@ -894,7 +1098,14 @@ def shutdown_watch_bots(timeout: float = 10.0) -> int:
     return sum(runner.is_alive() for runner in runners)
 
 
-def reset_watch_bots_on_startup() -> None:
-    """Runners don't survive a server restart — reflect that in the DB."""
+def restart_watch_bots_on_startup() -> int:
+    """Restore watchers that were enabled before the server restarted."""
+    enabled_ids = [
+        row["watch_bot_id"]
+        for row in rows("SELECT watch_bot_id FROM watch_bots WHERE enabled = 1")
+    ]
     with tx() as conn:
         conn.execute("UPDATE watch_bots SET status = 'idle' WHERE status != 'idle'")
+    for watch_bot_id in enabled_ids:
+        start_watch_bot(watch_bot_id)
+    return len(enabled_ids)

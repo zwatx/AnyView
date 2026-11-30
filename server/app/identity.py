@@ -13,9 +13,8 @@ State space per alliance: permutations mapping the 3 slots (stations 1..3) to th
 
 Scoring is deliberately simple, monotonic, and tunable rather than a calibrated
 probability model:
-  * Evidence: a state earns +weight for every evidence row whose (segment, team)
-    matches how the state assigns that segment's slot, summed over the span the
-    segment is active.
+  * Evidence: a state earns +weight once for each evidence row whose team
+    matches its assignment at that segment's midpoint.
   * Transitions: staying identity-stable across an event scores a bonus that
     shrinks linearly toward ~0 as risk rises; flipping the event's participants
     scores 0. So a flip NEVER wins on risk alone — it needs evidence — but a
@@ -25,9 +24,38 @@ probability model:
 from __future__ import annotations
 
 import math
+from bisect import bisect_right
 from itertools import permutations
 
 from .db import dumps, loads, tx, utcnow
+
+OPENING_LINEUP_SECONDS = 15.0
+
+
+def opening_lineup(conn, job_id: str) -> list[dict]:
+    """Return the first segment of each physical track observed during the opening."""
+    return conn.execute(
+        """
+        SELECT s.segment_id, t.track_id, t.alliance, t.station, s.team_key,
+               s.start_frame, s.end_frame, MIN(p.video_ts) AS video_ts,
+               e.team_key AS manual_team_key
+        FROM tracks t
+        JOIN track_segments s ON s.segment_id = (
+            SELECT segment_id FROM track_segments
+            WHERE track_id = t.track_id ORDER BY start_frame, segment_id LIMIT 1
+        )
+        JOIN track_points p ON p.track_id = t.track_id
+          AND p.frame_index BETWEEN s.start_frame AND s.end_frame
+        LEFT JOIN identity_evidence e ON e.job_id = t.job_id
+          AND e.segment_id = s.segment_id AND e.source = 'manual'
+        WHERE t.job_id = ? AND t.ignored = 0
+          AND COALESCE(p.match_ts, p.video_ts) >= 0
+          AND COALESCE(p.match_ts, p.video_ts) < ?
+        GROUP BY s.segment_id
+        ORDER BY t.alliance DESC, t.station
+        """,
+        (job_id, OPENING_LINEUP_SECONDS),
+    ).fetchall()
 
 # Below this per-event flip margin (best path minus best alternative-choice path),
 # the assignment at that event is ambiguous and gets flagged for human review.
@@ -84,60 +112,100 @@ def _changed_slots(a: tuple, b: tuple, slots: list[int]) -> set[int]:
     return {slots[i] for i in range(len(slots)) if a[i] != b[i]}
 
 
-def solve_job(job_id: str) -> dict:
+REFERENCE_EVIDENCE = "reference_detector"
+
+
+def solve_job(job_id: str, *, conn=None) -> dict:
     """Solve identity for a job and persist segment teams + event margins.
 
     Returns a summary dict. No-op-friendly: if a job has no team list for an
     alliance, that alliance's segments are left unassigned.
     """
+    if conn is None:
+        with tx() as transaction:
+            return solve_job(job_id, conn=transaction)
+
     now = utcnow()
     summary = {"segments_assigned": 0, "events_flagged": 0, "alliances": []}
-    with tx() as conn:
-        teams_by_alliance = _load_teams(conn, job_id)
-        segments = _load_segments(conn, job_id)
-        events = _load_events(conn, job_id)
-        evidence = _load_evidence(conn, job_id)
-        event_evidence = _load_event_evidence(conn, job_id)
+    teams_by_alliance = _load_teams(conn, job_id)
+    segments = _load_segments(conn, job_id)
+    events = _load_events(conn, job_id)
+    evidence = _load_evidence(conn, job_id)
+    event_evidence = _load_event_evidence(conn, job_id)
 
-        for alliance in ("red", "blue"):
-            teams = teams_by_alliance.get(alliance, [])
-            segs = [s for s in segments if s["alliance"] == alliance]
-            evs = [e for e in events if e["alliance"] == alliance]
-            # evidence rows only score against this alliance's states, so filter
-            # here rather than relying on slot values (identical for both).
-            evd = [
-                r for r in evidence
-                if r["_seg"] is not None
-                and ("red" if r["_seg"]["tid"] <= 3 else "blue") == alliance
-            ]
-            if not teams or not segs:
-                continue
-            result = _solve_alliance(_SLOTS, teams, segs, evs, evd, event_evidence)
-            summary["alliances"].append(alliance)
-            for seg in segs:
-                team, conf = result["seg_team"].get(seg["segment_id"], (None, None))
-                conn.execute(
-                    "UPDATE track_segments SET team_key = ?, confidence = ?, updated_at = ? WHERE segment_id = ?",
-                    (team, conf, now, seg["segment_id"]),
-                )
-                if team is not None:
-                    summary["segments_assigned"] += 1
-            for ev in evs:
-                margin = result["event_margin"].get(ev["event_id"])
-                chosen = result["event_chosen"].get(ev["event_id"])
-                status = ev["status"]
-                if status in ("auto", "needs_review") and margin is not None:
-                    status = "needs_review" if margin < MARGIN_THRESHOLD else "auto"
-                    if status == "needs_review":
-                        summary["events_flagged"] += 1
-                conn.execute(
-                    "UPDATE track_events SET margin = ?, chosen_json = ?, status = ?, updated_at = ? WHERE event_id = ?",
-                    (margin, dumps(chosen) if chosen is not None else None, status, now, ev["event_id"]),
-                )
+    for alliance in ("red", "blue"):
+        teams = teams_by_alliance.get(alliance, [])
+        segs = [s for s in segments if s["alliance"] == alliance]
+        evs = [e for e in events if e["alliance"] == alliance]
+        # evidence rows only score against this alliance's states, so filter
+        # here rather than relying on slot values (identical for both).
+        evd = [
+            r for r in evidence
+            if r["_seg"] is not None
+            and ("red" if r["_seg"]["tid"] <= 3 else "blue") == alliance
+        ]
+        if not teams or not segs:
+            continue
+        pins = {row["segment_id"]: row["team_key"] for row in evd
+                if row["source"] == "manual" and row["team_key"] in teams}
+        if pins:
+            evd = [row for row in evd if row["source"] != REFERENCE_EVIDENCE]
+        evd = [row for row in evd if row["source"] != "bumper" or row["segment_id"] not in pins]
+        result = _solve_alliance(_SLOTS, teams, segs, evs, _weight_bumper_evidence(evd, teams), event_evidence)
+        # Other segments can still pull a pinned assignment off its team.
+        if any(row["source"] == "bumper" for row in evd) and any(
+            result["seg_team"][segment][0] != team for segment, team in pins.items()
+        ):
+            without_bumpers = [row for row in evd if row["source"] != "bumper"]
+            result = _solve_alliance(_SLOTS, teams, segs, evs, without_bumpers, event_evidence)
+        summary["alliances"].append(alliance)
+        for seg in segs:
+            team, conf = result["seg_team"].get(seg["segment_id"], (None, None))
+            conn.execute(
+                "UPDATE track_segments SET team_key = ?, confidence = ?, updated_at = ? WHERE segment_id = ?",
+                (team, conf, now, seg["segment_id"]),
+            )
+            if team is not None:
+                summary["segments_assigned"] += 1
+        for ev in evs:
+            margin = result["event_margin"].get(ev["event_id"])
+            chosen = result["event_chosen"].get(ev["event_id"])
+            status = ev["status"]
+            if status in ("auto", "needs_review") and margin is not None:
+                status = "needs_review" if margin < MARGIN_THRESHOLD else "auto"
+                if status == "needs_review":
+                    summary["events_flagged"] += 1
+            conn.execute(
+                "UPDATE track_events SET margin = ?, chosen_json = ?, status = ?, updated_at = ? WHERE event_id = ?",
+                (margin, dumps(chosen) if chosen is not None else None, status, now, ev["event_id"]),
+            )
 
-        _update_track_majority(conn, job_id, now)
-        _build_clusters(conn, job_id, now)
+    _update_track_majority(conn, job_id, now)
+    _build_clusters(conn, job_id, now)
     return summary
+
+
+def _weight_bumper_evidence(evidence: list[dict], teams: list[str]) -> list[dict]:
+    """Keep short bursts of blurry reads from outweighing sustained evidence."""
+    bumpers = [row for row in evidence if row["source"] == "bumper" and row["team_key"] in teams]
+    if not any(row["contrast"] for row in bumpers):
+        return evidence
+
+    # With evidence for two different teams, the remaining roster spot can
+    # be inferred. Station order is too speculative to steer that inference.
+    ignore_stations = len({row["team_key"] for row in bumpers}) >= 2
+    weighted = []
+    for row in evidence:
+        if row["source"] == "prior" and ignore_stations:
+            continue
+        if row["source"] == "bumper" and row["contrast"]:
+            # Nearby frames often repeat the same optical error. Taper short
+            # spans, and cap fallback votes below a regular clear read (4).
+            span = min(row["span_seconds"], 15)
+            weight = min(row["weight"], 1.0, max(0.15, 0.5 * (span / 10) ** 2))
+            row = {**row, "weight": weight}
+        weighted.append(row)
+    return weighted
 
 
 def _event_evidence_bonus(prev_state, post_state, ev_rows) -> float:
@@ -172,74 +240,72 @@ def _solve_alliance(slots, teams, segments, events, evidence, event_evidence=Non
     n_states = len(states)
     events = sorted(events, key=lambda e: (e["frame_start"], e["event_id"]))
 
-    # segment -> slot; and the ordered event frames bounding each span
     boundaries = [e["frame_start"] for e in events]
+    segment_span = {
+        seg["segment_id"]: bisect_right(boundaries, (seg["start_frame"] + seg["end_frame"]) / 2)
+        for seg in segments
+    }
+    span_scores = [[0.0] * n_states for _ in range(len(events) + 1)]
+    for row in evidence:
+        span = segment_span.get(row["segment_id"])
+        if span is None:
+            continue
+        slot = _slot_of(row["_seg"]["tid"])
+        # An unrelated event must not duplicate the evidence on this slot.
+        for s, state in enumerate(states):
+            if state[slot] == row["team_key"]:
+                span_scores[span][s] += row["weight"]
 
-    def span_evidence(state, lo, hi):
-        """Sum evidence weight the state earns for segments active in [lo, hi)."""
-        total = 0.0
-        for ev_row in evidence:
-            seg = ev_row["_seg"]  # pre-filtered to this alliance by the caller
-            if seg is None:
-                continue
-            # segment active in this span if it overlaps [lo, hi)
-            if seg["end_frame"] < lo or seg["start_frame"] >= hi:
-                continue
-            if state.get(_slot_of(seg["tid"])) == ev_row["team_key"]:
-                total += ev_row["weight"]
-        return total
-
-    # span index i covers [span_lo[i], span_hi[i]); there are len(events)+1 spans
-    span_lo = [-math.inf] + boundaries
-    span_hi = boundaries + [math.inf]
+    state_values = [_tup(state, slots) for state in states]
+    changes = [[_changed_slots(before, after, slots) for after in state_values] for before in state_values]
+    transitions = []
+    for event in events:
+        participants = set(event["slots"])
+        rows = event_evidence.get(event["event_id"], [])
+        transitions.append([
+            [(_transition_bonus(event["risk"], bool(changes[p][s])), _event_evidence_bonus(states[p], states[s], rows))
+             if changes[p][s] <= participants else (-math.inf, 0.0) for s in range(n_states)]
+            for p in range(n_states)
+        ])
 
     # forward Viterbi
     # score[i][s] = best total up to and including span i in state s
-    score = [[0.0] * n_states for _ in range(len(span_lo))]
-    back = [[0] * n_states for _ in range(len(span_lo))]
-    for s in range(n_states):
-        score[0][s] = span_evidence(states[s], span_lo[0], span_hi[0])
-    for i in range(1, len(span_lo)):
-        ev = events[i - 1]
-        part = set(ev["slots"])
-        ev_rows = event_evidence.get(ev["event_id"], [])
+    score = [[0.0] * n_states for _ in span_scores]
+    back = [[0] * n_states for _ in span_scores]
+    score[0] = span_scores[0].copy()
+    for i in range(1, len(span_scores)):
+        transition = transitions[i - 1]
         for s in range(n_states):
             best_prev, best_val = 0, -math.inf
             for p in range(n_states):
-                changed = _changed_slots(_tup(states[p], slots), _tup(states[s], slots), slots)
-                # only participating slots may change at this event
-                if changed - part:
-                    continue
-                val = (
-                    score[i - 1][p]
-                    + _transition_bonus(ev["risk"], bool(changed))
-                    + _event_evidence_bonus(states[p], states[s], ev_rows)
-                )
+                continuity, pairing = transition[p][s]
+                val = score[i - 1][p] + continuity + pairing
                 if val > best_val:
                     best_val, best_prev = val, p
-            score[i][s] = (best_val if best_val > -math.inf else 0.0) + span_evidence(
-                states[s], span_lo[i], span_hi[i]
-            )
+            score[i][s] = (best_val if best_val > -math.inf else 0.0) + span_scores[i][s]
             back[i][s] = best_prev
 
     # best final state → backtrack the path
-    last = len(span_lo) - 1
+    last = len(span_scores) - 1
     best_final = max(range(n_states), key=lambda s: score[last][s])
     best_score = score[last][best_final]
-    path = [0] * len(span_lo)
+    path = [0] * len(span_scores)
     path[last] = best_final
     for i in range(last, 0, -1):
         path[i - 1] = back[i][path[i]]
 
+    # The best path through any given state is its best prefix plus its best
+    # suffix. Reuse that result across all constrained event-margin queries.
+    suffix = [[0.0] * n_states for _ in span_scores]
+    for i in range(last - 1, -1, -1):
+        future = [weight + remaining for weight, remaining in zip(span_scores[i + 1], suffix[i + 1])]
+        suffix[i] = [max(continuity + pairing + value for (continuity, pairing), value in zip(row, future))
+                     for row in transitions[i]]
+
     # per-segment team from the span its midpoint falls in
     seg_team = {}
     for seg in segments:
-        mid = (seg["start_frame"] + seg["end_frame"]) / 2.0
-        idx = 0
-        for i in range(len(span_lo)):
-            if span_lo[i] <= mid < span_hi[i]:
-                idx = i
-                break
+        idx = segment_span[seg["segment_id"]]
         team = states[path[idx]].get(_slot_of(seg["tid"]))
         seg_team[seg["segment_id"]] = (team, None)
 
@@ -258,14 +324,13 @@ def _solve_alliance(slots, teams, segments, events, evidence, event_evidence=Non
     event_margin, event_chosen = {}, {}
     for k, ev in enumerate(events):
         i = k + 1  # span index after this event
-        event_chosen[ev["event_id"]] = _tup(states[path[i]], slots)
+        event_chosen[ev["event_id"]] = state_values[path[i]]
         if len(ev["slots"]) < 2:
             event_margin[ev["event_id"]] = None
             continue
-        forbidden = tuple((sl, states[path[i]][sl]) for sl in ev["slots"])
-        best_alt = _best_path_forcing_change(
-            states, slots, events, span_lo, span_hi, span_evidence, i, forbidden, event_evidence
-        )
+        participants = set(ev["slots"])
+        best_alt = max((score[i][s] + suffix[i][s] for s in range(n_states) if changes[path[i]][s] & participants),
+                       default=-math.inf)
         event_margin[ev["event_id"]] = round(best_score - best_alt, 4) if best_alt > -math.inf else None
 
     # confidence: squashed margin of the segment's own ADJACENT boundaries only.
@@ -297,49 +362,6 @@ def _solve_alliance(slots, teams, segments, events, evidence, event_evidence=Non
         seg_team[seg["segment_id"]] = (team, conf)
 
     return {"seg_team": seg_team, "event_margin": event_margin, "event_chosen": event_chosen}
-
-
-def _best_path_forcing_change(
-    states, slots, events, span_lo, span_hi, span_evidence, event_i, forbidden, event_evidence=None
-):
-    """Best full-path score subject to: just after boundary event_i, the state
-    does NOT assign the participating slots as `forbidden` (a tuple of
-    (slot, team) pairs). Standard max-margin via a constrained Viterbi rerun.
-    """
-    event_evidence = event_evidence or {}
-    n_states = len(states)
-    ev_of = {i + 1: e for i, e in enumerate(events)}
-
-    def matches_forbidden(state):
-        return all(state[sl] == team for sl, team in forbidden)
-
-    fwd = [[0.0] * n_states for _ in range(len(span_lo))]
-    for s in range(n_states):
-        fwd[0][s] = span_evidence(states[s], span_lo[0], span_hi[0])
-    for i in range(1, len(span_lo)):
-        ev = ev_of[i]
-        part = set(ev["slots"])
-        ev_rows = event_evidence.get(ev["event_id"], [])
-        for s in range(n_states):
-            if i == event_i and matches_forbidden(states[s]):
-                fwd[i][s] = -math.inf  # forbid the chosen post-event assignment
-                continue
-            best_val = -math.inf
-            for p in range(n_states):
-                changed = _changed_slots(_tup(states[p], slots), _tup(states[s], slots), slots)
-                if changed - part:
-                    continue
-                val = (
-                    fwd[i - 1][p]
-                    + _transition_bonus(ev["risk"], bool(changed))
-                    + _event_evidence_bonus(states[p], states[s], ev_rows)
-                )
-                if val > best_val:
-                    best_val = val
-            fwd[i][s] = (best_val if best_val > -math.inf else -math.inf) + span_evidence(
-                states[s], span_lo[i], span_hi[i]
-            )
-    return max(fwd[-1])
 
 
 def _confidence(margin: float) -> float:
@@ -440,11 +462,18 @@ def _load_evidence(conn, job_id):
     }
     out = []
     for r in conn.execute(
-        "SELECT segment_id, team_key, weight FROM identity_evidence WHERE job_id = ?", (job_id,)
+        "SELECT segment_id, team_key, source, weight, details_json FROM identity_evidence WHERE job_id = ?", (job_id,)
     ).fetchall():
+        details = loads(r["details_json"], {}) if r["source"] == "bumper" else {}
+        contrast = isinstance(details, dict) and details.get("contrast") is True
+        span = details.get("span_seconds") if contrast else None
         out.append({
+            "segment_id": r["segment_id"],
             "team_key": r["team_key"],
+            "source": r["source"],
             "weight": r["weight"] or 0.0,
+            "contrast": contrast,
+            "span_seconds": span if isinstance(span, (int, float)) and math.isfinite(span) and span >= 0 else 0.0,
             "_seg": seg_by_id.get(r["segment_id"]),
         })
     return out

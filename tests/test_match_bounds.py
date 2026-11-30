@@ -12,7 +12,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from server.app import inference as inference_module
 from server.app import main as main_module
 from server.app.db import one, rows
-from server.app.match_bounds import _robot_icon_template, detect_match_bounds, find_robot_icon
+from server.app.match_bounds import (
+    _robot_icon_template,
+    detect_match_bounds,
+    find_robot_icon,
+    find_scoreboard_robot_icon,
+)
 from server.app.model_adapter import Detection
 from server.app.models import JobRequestIn, LocalVideoInferenceIn
 
@@ -79,6 +84,17 @@ def test_find_robot_icon_returns_none_when_absent():
     assert find_robot_icon(frame_with_icon()) is None
 
 
+def test_scoreboard_detector_finds_low_resolution_official_icon():
+    frame = np.full((360, 640, 3), 245, dtype=np.uint8)
+    icon = cv2.cvtColor(_robot_icon_template(16), cv2.COLOR_GRAY2BGR)
+    frame[28:44, 312:328] = icon
+
+    match = find_scoreboard_robot_icon(frame)
+
+    assert match is not None
+    assert match.bbox == (312, 28, 328, 44)
+
+
 def test_detect_match_bounds_requires_stable_icon_and_returns_match_window(tmp_path):
     video_path = tmp_path / "official.mp4"
     frames = [frame_with_icon() for _ in range(10)]
@@ -142,6 +158,61 @@ def test_run_video_inference_processes_only_match_window_and_persists_match_time
     assert approx(detections["frames"][0]["match_ts"], 0.0)
     assert approx(detections["frames"][0]["detections"][0]["match_ts"], 0.0)
     assert detections["frames"][-1]["frame_index"] <= 20
+
+
+def test_sparse_replay_passes_the_exact_sampled_frames_to_detector(monkeypatch, tmp_path, temp_db):
+    video = tmp_path / "sampled.mp4"
+    write_video(video, [np.full((80, 120, 3), index * 11, np.uint8) for index in range(20)])
+    sampled_pixels = []
+
+    class SamplingAdapter(DummyAdapter):
+        def predict(self, frame, **kwargs):
+            sampled_pixels.append(frame.copy())
+            return super().predict(frame, **kwargs)
+
+    monkeypatch.setattr(inference_module, "OnnxModelAdapter", SamplingAdapter)
+    result = inference_module.run_video_inference(
+        str(video), manual_match_start_seconds=.4, match_duration_seconds=1.0, max_fps=3.0,
+    )
+    assert result["frames_processed"] == 3
+    params = json.loads(one("SELECT params_json FROM inference_jobs WHERE job_id=?", (result["job_id"],))["params_json"])
+    saved = json.loads(Path(params["detections_path"]).read_text())
+    indices = [frame["frame_index"] for frame in saved["frames"]]
+    assert indices == [4, 8, 11]
+    cap = cv2.VideoCapture(str(video))
+    expected = []
+    try:
+        for i in range(12):
+            ok, frame = cap.read()
+            assert ok
+            if i in indices:
+                expected.append(frame)
+    finally:
+        cap.release()
+    for actual, original in zip(sampled_pixels, expected, strict=True):
+        np.testing.assert_array_equal(actual, original)
+
+
+def test_manual_start_reprocesses_original_frames(monkeypatch, tmp_path, temp_db):
+    video_path = tmp_path / "source.mp4"
+    write_video(video_path, [frame_with_icon() for _ in range(20)], fps=10)
+    monkeypatch.setattr(inference_module, "OnnxModelAdapter", DummyAdapter)
+
+    result = inference_module.run_video_inference(
+        str(video_path), detect_match_bounds=True,
+        manual_match_start_seconds=0.375, match_duration_seconds=0.3,
+    )
+
+    params = json.loads(one(
+        "SELECT params_json FROM inference_jobs WHERE job_id = ?", (result["job_id"],),
+    )["params_json"])
+    assert params["manual_match_start_seconds"] == 0.375
+    assert params["match_start_video_ts"] == 0.4
+    assert params["match_bounds_detection"] is None
+    with open(params["detections_path"]) as handle:
+        frames = json.load(handle)["frames"]
+    assert [frame["frame_index"] for frame in frames] == [4, 5, 6]
+    assert [frame["match_ts"] for frame in frames] == [0, 0.1, 0.2]
 
 
 def test_enabled_detection_fails_truthfully_when_start_is_missing(tmp_path, temp_db):

@@ -18,14 +18,13 @@ class Detection:
     label: str = "robot"
     field_x: float | None = None
     field_y: float | None = None
+    view_id: str | None = None
 
 
 class OnnxModelAdapter:
-    """Thin optional ONNX Runtime wrapper for the remote inference service.
+    """Run a local YOLO-format ONNX model on OpenCV frames."""
 
-    Local competition installs should not normally run this. It exists so the
-    same server code can be deployed remotely with GPU/CPU ONNX Runtime.
-    """
+    centered_letterbox = False
 
     def __init__(self, model_path: Path, labels: list[str] | None = None) -> None:
         self.model_path = model_path
@@ -48,12 +47,16 @@ class OnnxModelAdapter:
         h, w = frame.shape[:2]
         scale = min(self.input_height / h, self.input_width / w)
         new_w, new_h = int(w * scale), int(h * scale)
-        resized = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
-        padded = np.full((self.input_height, self.input_width, 3), 114, dtype=np.uint8)
-        padded[:new_h, :new_w] = resized
-        blob = padded.astype(np.float32) / 255.0
-        blob = blob.transpose(2, 0, 1)[np.newaxis]
-        return blob, scale, scale, 0, 0
+        resized = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_LINEAR).astype(np.uint8, copy=False)
+        pad_x = (self.input_width - new_w) // 2 if self.centered_letterbox else 0
+        pad_y = (self.input_height - new_h) // 2 if self.centered_letterbox else 0
+        # Populate the model's contiguous RGB layout directly. Normalizing
+        # before copying keeps padding and channel values bit-for-bit equal.
+        normalized = cv2.dnn.blobFromImage(resized, swapRB=True)
+        normalized /= 255.0
+        blob = np.full((1, 3, self.input_height, self.input_width), np.float32(114) / 255.0, dtype=np.float32)
+        blob[:, :, pad_y:pad_y + new_h, pad_x:pad_x + new_w] = normalized
+        return blob, scale, scale, pad_x, pad_y
 
     def _postprocess(
         self,
@@ -69,29 +72,25 @@ class OnnxModelAdapter:
             output = output[0]
         if output.shape[0] < output.shape[1]:
             output = output.T
+        if output.shape[1] < 6:
+            return []
 
+        class_scores = output[:, 4:]
+        class_ids = np.argmax(class_scores, axis=1)
+        scores = class_scores[np.arange(class_ids.size), class_ids]
         detections: list[Detection] = []
-        for row in output:
-            if len(row) >= 6:
-                cx, cy, w, h = row[0], row[1], row[2], row[3]
-                class_scores = row[4:]
-                class_id = int(np.argmax(class_scores))
-                conf = float(class_scores[class_id])
-            else:
-                continue
-
-            if conf < confidence:
-                continue
-
-            x1 = (cx - w / 2) / scale_x
-            y1 = (cy - h / 2) / scale_y
-            x2 = (cx + w / 2) / scale_x
-            y2 = (cy + h / 2) / scale_y
+        for i in np.flatnonzero(scores.astype(np.float64) >= confidence):
+            cx, cy, w, h = output[i, :4]
+            class_id = int(class_ids[i])
+            x1 = (cx - w / 2 - pad_x) / scale_x
+            y1 = (cy - h / 2 - pad_y) / scale_y
+            x2 = (cx + w / 2 - pad_x) / scale_x
+            y2 = (cy + h / 2 - pad_y) / scale_y
 
             label = self.labels[class_id] if class_id < len(self.labels) else "unknown"
             detections.append(Detection(
                 bbox=(float(x1), float(y1), float(x2), float(y2)),
-                confidence=conf,
+                confidence=float(scores[i]),
                 class_id=class_id,
                 label=label,
             ))
@@ -137,6 +136,12 @@ class OnnxModelAdapter:
         blob, sx, sy, px, py = self._preprocess(frame)
         outputs = self.session.run(None, {self.input_name: blob})
         return self._postprocess(outputs[0], sx, sy, px, py, confidence, iou_threshold)
+
+
+class BumperOnnxModelAdapter(OnnxModelAdapter):
+    """Team 2102's YOLO bumper detector uses a centered letterbox."""
+
+    centered_letterbox = True
 
 
 class RFDetrModelAdapter:

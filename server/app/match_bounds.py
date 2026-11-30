@@ -67,6 +67,13 @@ def _default_templates() -> list[np.ndarray]:
     return [_robot_icon_template(size) for size in (22, 28, 34, 42, 52, 64)]
 
 
+def _scoreboard_templates() -> list[np.ndarray]:
+    # Low-resolution event streams can render the official icon at only 12–20 px.
+    # Restricting these small templates to the scoreboard region avoids the false
+    # positives they produce when scanned across field detail and sponsor panels.
+    return [_robot_icon_template(size) for size in (12, 16, 18, 22, 28, 34, 42, 52, 64)]
+
+
 def _prepare_frame(frame: np.ndarray, max_width: int = 960) -> tuple[np.ndarray, float]:
     scale = 1.0
     if frame.shape[1] > max_width:
@@ -83,8 +90,19 @@ def find_robot_icon(
     templates: list[np.ndarray] | None = None,
     threshold: float = 0.74,
     max_width: int = 960,
+    search_region: tuple[float, float, float, float] | None = None,
 ) -> IconMatch | None:
     gray, scale = _prepare_frame(frame, max_width=max_width)
+    offset_x = 0
+    offset_y = 0
+    if search_region is not None:
+        x1, y1, x2, y2 = search_region
+        h, w = gray.shape[:2]
+        offset_x = max(0, min(w - 1, round(w * x1)))
+        offset_y = max(0, min(h - 1, round(h * y1)))
+        right = max(offset_x + 1, min(w, round(w * x2)))
+        bottom = max(offset_y + 1, min(h, round(h * y2)))
+        gray = gray[offset_y:bottom, offset_x:right]
     templates = templates or _default_templates()
     best: tuple[float, tuple[int, int], np.ndarray] | None = None
     for template in templates:
@@ -99,11 +117,21 @@ def find_robot_icon(
         return None
     confidence, (x, y), template = best
     h, w = template.shape[:2]
-    x1 = int(round(x * scale))
-    y1 = int(round(y * scale))
-    x2 = int(round((x + w) * scale))
-    y2 = int(round((y + h) * scale))
+    x1 = int(round((x + offset_x) * scale))
+    y1 = int(round((y + offset_y) * scale))
+    x2 = int(round((x + offset_x + w) * scale))
+    y2 = int(round((y + offset_y + h) * scale))
     return IconMatch(frame_index=0, video_ts=0.0, confidence=confidence, bbox=(x1, y1, x2, y2))
+
+
+def find_scoreboard_robot_icon(frame: np.ndarray, *, threshold: float = 0.74) -> IconMatch | None:
+    """Find the official start icon where FIRST broadcast scoreboards render it."""
+    return find_robot_icon(
+        frame,
+        templates=_scoreboard_templates(),
+        threshold=threshold,
+        search_region=(0.40, 0.0, 0.60, 0.20),
+    )
 
 
 def detect_match_bounds(
@@ -131,7 +159,6 @@ def detect_match_bounds(
             scan_limit = round(max_scan_seconds * fps)
             max_frame = min(max_frame, scan_limit) if max_frame is not None else scan_limit
 
-        templates = _default_templates()
         recent: list[IconMatch | None] = []
         samples: list[dict[str, Any]] = []
         frame_index = 0
@@ -140,7 +167,12 @@ def detect_match_bounds(
             ok, frame = cap.read()
             if not ok:
                 break
-            match = find_robot_icon(frame, templates=templates, threshold=threshold)
+            match = find_robot_icon(
+                frame,
+                templates=_scoreboard_templates(),
+                threshold=threshold,
+                search_region=(0.40, 0.0, 0.60, 0.20),
+            )
             if match:
                 match = IconMatch(
                     frame_index=frame_index,

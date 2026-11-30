@@ -191,7 +191,7 @@ def sync_tba_event_detail(event_key: str) -> dict[str, object]:
                 match_key = match.get("key", "")
                 alliances = match.get("alliances", {})
                 actual_time = match.get("actual_time")
-                scheduled_time = match.get("time") or match.get("predicted_time")
+                scheduled_time = match.get("predicted_time") or match.get("time")
                 red_score = alliances.get("red", {}).get("score")
                 blue_score = alliances.get("blue", {}).get("score")
                 played = red_score is not None and red_score >= 0

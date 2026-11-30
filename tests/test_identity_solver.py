@@ -94,6 +94,83 @@ def _seg_teams():
     }
 
 
+def test_unrelated_recoveries_do_not_amplify_segment_evidence(temp_db):
+    with tx() as conn:
+        _seed_job(
+            conn,
+            events=[("recovery", 30, [2], 0.5), ("recovery", 60, [2], 0.5)],
+            seg_frames={1: [(0, 100)], 2: [(0, 29), (30, 59), (60, 100)], 3: [(0, 100)]},
+        )
+        conn.executemany(
+            "INSERT INTO identity_evidence (evidence_id, job_id, segment_id, team_key, source, weight, created_at)"
+            " VALUES (?, ?, ?, 'frc1', 'bumper', ?, ?)",
+            [(f"read_{tid}", JOB, _sid(tid, segment), weight, utcnow())
+             for tid, segment, weight in [(1, 0, 4), (2, 2, 5)]],
+        )
+
+    solve_job(JOB)
+    teams = _seg_teams()
+    assert teams[_sid(1, 0)] != "frc1"
+    assert all(teams[_sid(2, segment)] == "frc1" for segment in range(3))
+
+
+@pytest.mark.parametrize("source", ["bumper", "reference_detector"])
+def test_automatic_evidence_cannot_displace_a_manual_pin(temp_db, source):
+    with tx() as conn:
+        _seed_job(conn, [], {tid: [(0, 100)] for tid in (1, 2, 3)})
+        _prior(conn, 1, "frc1")
+        conn.execute(
+            "INSERT INTO identity_evidence (evidence_id, job_id, segment_id, team_key, source, weight, created_at)"
+            " VALUES ('read', ?, ?, 'frc2', ?, 51, ?)",
+            (JOB, _sid(1, 0), source, utcnow()),
+        )
+
+    solve_job(JOB)
+    assert _seg_teams()[_sid(1, 0)] == "frc2"
+
+    with tx() as conn:
+        _manual(conn, _sid(1, 0), "frc1")
+    solve_job(JOB)
+    assert _seg_teams()[_sid(1, 0)] == "frc1"
+
+
+@pytest.mark.parametrize("alliance", ["red", "blue"])
+def test_sustained_bumper_reads_resolve_a_weak_opening_guess(temp_db, alliance):
+    # Two tracks have short, ambiguous recovery gaps. A blurry opening read
+    # agrees with the station guess, but the other track carries the same
+    # number across many later frames. There is independent evidence for the
+    # third robot, so the opening can use roster elimination.
+    with tx() as conn:
+        spans = [(0, 299), (300, 1200)]
+        _seed_job(
+            conn, [("recovery", 300, [2, 3], 0.3)],
+            {1: [(0, 1200)], 2: spans, 3: spans}, alliance=alliance,
+        )
+        for tid, team in enumerate(TEAMS, 1):
+            _prior(conn, tid, team, alliance)
+        conn.executemany(
+            "INSERT INTO identity_evidence"
+            " (evidence_id, job_id, segment_id, team_key, source, weight, details_json, created_at)"
+            " VALUES (?, ?, ?, ?, 'bumper', 4, ?, ?)",
+            [(f"opening_read_{tid}", JOB, _sid(tid, segment, alliance), team,
+              dumps({"contrast": True, "span_seconds": span}), utcnow())
+             for tid, segment, team, span in [
+                 (1, 0, "frc1", 6), (3, 0, "frc3", 6), (2, 1, "frc3", 24),
+             ]],
+        )
+
+    solve_job(JOB)
+    teams = _seg_teams()
+    assert teams[_sid(1, 0, alliance)] == "frc1"
+    assert all(teams[_sid(2, segment, alliance)] == "frc3" for segment in range(2))
+    assert all(teams[_sid(3, segment, alliance)] == "frc2" for segment in range(2))
+
+    with tx() as conn:
+        _manual(conn, _sid(3, 0, alliance), "frc3")
+    solve_job(JOB)
+    assert _seg_teams()[_sid(3, 0, alliance)] == "frc3"
+
+
 @pytest.mark.parametrize("alliance", ["red", "blue"])
 def test_priors_only_follow_the_station_guess_and_flag_high_risk_event(temp_db, alliance):
     # single conflict between slots 1 and 2 with no evidence to move identity;
