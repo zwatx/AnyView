@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- TheLab metadata (read by the `lab` CLI on publish; do not remove).
+     thelab:plan is the STABLE plan id — re-publishing this file updates the same
+     plan (bumping its version) even if the title changes. -->
+<meta name="thelab:project" content="frc-strategy-scout">
+<meta name="thelab:title" content="FRC Strategy Scout UI &amp; Flow Audit">
+<meta name="thelab:plan" content="frc-strategy-scout-ui-and-flow-audit">
+<meta name="thelab:kind" content="review">
+<meta name="thelab:status" content="active">
+<meta name="thelab:tags" content="ui,ux,accessibility,responsive">
+<!-- Optional: issue numbers this plan closes on ship, e.g. content="3,7". They
+     auto-close when the plan is marked done (`lab done … --commit`). -->
+<meta name="thelab:addresses" content="">
+<meta name="thelab:version" content="3">
+<meta name="thelab:hosted-url" content="https://thelab.wilsonzach.com/project/frc-strategy-scout/review/frc-strategy-scout-ui-and-flow-audit">
+<script type="application/json" id="thelab-findings">
+[
+  {"key":"ui-density-tokens-unset","title":"Restore a valid default density and font stack","type":"bug","severity":"high","body":"The density variables are defined only under [data-density], but the app never sets that attribute. The body font declaration and every declaration depending on --font/--gap/--row-h/--pad-* become invalid; the rendered body computes to Times 16px. Define root defaults or set a validated density at startup, and use the installed 'Geist Sans' family name."},
+  {"key":"ui-mobile-shell-fixed-rail","title":"Implement the mobile shell breakpoint","type":"bug","severity":"critical","body":"At 390px the 220px fixed rail and .work margin-left remain active, leaving about 170px for content. Add an off-canvas rail, full-width work area, scrim, and responsive topbar at the existing 768px behavior breakpoint; verify all routes without document-level horizontal overflow."},
+  {"key":"ui-video-intrinsic-overflow","title":"Contain video and overlay intrinsic dimensions","type":"bug","severity":"high","body":"Review and job-detail media regions expose a 1920px scroll width inside a roughly 1220px desktop workspace and much smaller mobile columns. Make video/canvas/overlay layers size to their panel (width:100%; height:auto; min-width:0) while preserving the overlay coordinate system."},
+  {"key":"ui-keyboard-row-actions","title":"Make row navigation and custom controls keyboard-operable","type":"bug","severity":"high","body":"Many tables use <tr onClick> and review uses clickable divs without keyboard semantics; styles.css has no global :focus-visible treatment. Put the primary destination in a full-row link pattern or add correct role/tabIndex/keyboard behavior, and provide a consistent visible focus ring."},
+  {"key":"ui-responsive-data-patterns","title":"Replace desktop tables with deliberate narrow-screen patterns","type":"feature","severity":"high","body":"Events, matches, teams, jobs, calibrations, identity review, and overview tables are wider than the available mobile content. After fixing the shell, use horizontally contained tables with sticky key columns or compact list cards that preserve the primary action and most decision-relevant fields."},
+  {"key":"ui-heading-hierarchy","title":"Separate identifiers from human-readable page titles","type":"feature","severity":"medium","body":"Rendered headings concatenate values such as TXDRI + event name, team number + team name, match + event, and job ID + filename. Introduce a consistent eyebrow/identifier plus title pattern, allow wrapping, and keep raw IDs in secondary metadata rather than the dominant heading."},
+  {"key":"ui-overview-priority","title":"Refocus Overview on the scout's next decision","type":"feature","severity":"medium","body":"Overview repeats recent match data across Ready to track and Recent results while the user's next match is conditional and visually weak. Lead with next match / next tracking action, show pipeline health second, and collapse historical tables behind concise summaries."},
+  {"key":"ui-track-form-guidance","title":"Add progressive validation and outcome preview to Track a match","type":"feature","severity":"medium","body":"The tracking form explains source, pairing, calibration, and inference but validates key omissions primarily on submit and does not summarize the queued outcome. Add inline readiness states, estimated artifacts/capabilities (video-only vs top-down), and a pre-submit summary; keep advanced inference settings secondary."},
+  {"key":"ui-calibration-state-clarity","title":"Clarify calibration assignment and point-pair state","type":"bug","severity":"high","body":"A saved calibration rendered with event metadata in the heading while the Event picker showed Unassigned, and the editor showed 0 point pairs although the list reported four. Reconcile the editor model before interaction and make unsaved/current/saved point counts explicit so users can trust the fit."},
+  {"key":"ui-heatmap-control-labels","title":"Expose heatmap control values and comparison semantics","type":"feature","severity":"medium","body":"Resolution and intensity sliders have text labels but no visible numeric values, and a default team is silently selected. Show values and defaults, explain panel-peak versus shared-peak normalization beside comparison mode, and announce the selected match/sample scope."},
+  {"key":"ui-danger-action-hierarchy","title":"Move destructive actions out of primary headers","type":"feature","severity":"medium","body":"Clear all data, Delete, Clean, and Remove unused often sit beside routine primary actions. Move destructive actions into an overflow/danger zone, state scope and recoverability, and use a consistent confirmation dialog instead of browser confirm."},
+  {"key":"ui-table-discovery-scale","title":"Add sorting and clearer result limits to large directories","type":"feature","severity":"medium","body":"Matches and teams silently rely on source order and cap output at 200 rows. Add sortable columns or a documented default order, make result limits/pagination persistent near the count, and keep filters visible while scrolling."}
+]
+</script>
+<title>FRC Strategy Scout UI &amp; Flow Audit</title>
+<style>
+  /* Self-contained. Mirrors The Lab reader so the local file looks like the hosted
+     one. This block is NOT published: the hosted view uses The Lab's own reader
+     stylesheet, and only the article content below is published. */
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+    background: #0a0a0a; color: #a1a1a1;
+    font-size: 15px; line-height: 1.7; letter-spacing: -0.006em;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 820px; margin: 0 auto; padding: 40px 24px 96px; }
+  a { color: #4e9bfa; text-decoration: none; } a:hover { text-decoration: underline; }
+  img { max-width: 100%; height: auto; }
+  h1 { font-size: 30px; font-weight: 600; letter-spacing: -0.025em; line-height: 1.2; color: #ededed; margin-bottom: 8px; }
+  h2 { font-size: 17px; font-weight: 600; letter-spacing: -0.015em; color: #ededed; margin: 56px 0 16px; padding-top: 24px; border-top: 1px solid #222; }
+  h3 { font-size: 14px; font-weight: 600; color: #ededed; margin: 32px 0 12px; }
+  p { margin: 0 0 12px; } strong { color: #ededed; font-weight: 600; }
+  ul, ol { margin: 0 0 12px 22px; } li { margin: 4px 0; }
+  .lede { color: #ededed; font-size: 16px; margin: 4px 0 8px; }
+  code { font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace; }
+  pre.code { background: #0d0d0d; border: 1px solid #222; border-radius: 6px; padding: 16px 20px; overflow-x: auto; font-size: 12.5px; line-height: 1.65; color: #a1a1a1; tab-size: 2; margin: 16px 0; }
+  .callout { border: 1px solid #222; border-left: 2px solid #4e9bfa; border-radius: 0 6px 6px 0; padding: 14px 20px; margin: 20px 0; font-size: 13.5px; color: #a1a1a1; }
+  .callout strong { color: #ededed; }
+  figure { margin: 16px 0; } figcaption { font-size: 12px; color: #6b6b6b; padding-top: 8px; font-family: ui-monospace, Menlo, monospace; }
+  .fig-scroll { overflow-x: auto; border: 1px solid #222; border-radius: 6px; }
+  .fig-scroll svg { display: block; width: 100%; height: auto; }
+  .tbl-scroll { overflow-x: auto; }
+  table.data { width: 100%; border-collapse: collapse; font-size: 13.5px; margin: 12px 0; }
+  table.data th { text-align: left; font-size: 11px; font-weight: 500; text-transform: uppercase; letter-spacing: 0.07em; color: #6b6b6b; padding: 10px 14px; border-bottom: 1px solid #222; }
+  table.data td { padding: 10px 14px; border-bottom: 1px solid #222; color: #a1a1a1; vertical-align: top; }
+  table.data tr:last-child td { border-bottom: 0; }
+  table.data td:first-child { color: #ededed; white-space: nowrap; }
+  .plan-links { margin: 16px 0 8px; }
+  .plan-links table.data td:first-child { font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em; color: #6b6b6b; width: 90px; }
+  .plan-links table.data td:nth-child(2) { color: #ededed; font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; word-break: break-all; }
+  .status { display: inline-flex; align-items: center; gap: 7px; }
+  .status::before { content: ""; width: 7px; height: 7px; border-radius: 50%; }
+  .st-draft::before { border: 1px solid #6b6b6b; }
+  .st-active::before { background: #4e9bfa; }
+  .st-done::before { background: #ededed; }
+  .st-archived::before { background: #333; }
+</style>
+</head>
+<body>
+<main class="wrap">
+<article>
+  <h1>FRC Strategy Scout UI &amp; Flow Audit</h1>
+
+  <!-- Plan meta: local-file chrome only — `lab publish` strips this whole section
+       from the published body (The Lab renders its own header + metadata rail). The
+       CLI fills the Version cell on publish (v1, v2, …). -->
+  <section class="plan-links">
+    <div class="tbl-scroll"><table class="data">
+      <tr><td>Project</td><td>frc-strategy-scout</td></tr>
+      <tr><td>Version</td><td id="thelab-version">v3</td></tr>
+      <tr><td>Status</td><td><span class="status st-done">implemented and verified</span> · 2026-07-11</td></tr>
+    </table></div>
+  </section>
+
+  <p class="lede">The original audit found two global rendering defects plus flow-level hierarchy, accessibility, and feedback problems. This revision records the completed implementation and the route-by-route verification performed afterward.</p>
+
+  <h2>Verdict</h2>
+  <p><strong>Approved after implementation.</strong> The density/font defect, mobile shell, media containment, interaction semantics, responsive data presentation, information hierarchy, calibration state, task readiness, destructive actions, and directory scale controls were corrected without replacing the product’s strong pro-tool structure.</p>
+  <div class="callout"><strong>Verification result:</strong> every declared route was re-rendered at 1440×1000 and 390×844. No route caused document-level or main-content horizontal overflow; all valid route states exposed one page heading, named visible actions, labeled visible controls, image alternatives, and no duplicate IDs.</div>
+
+  <h2>Implementation resolution</h2>
+  <div class="tbl-scroll"><table class="data">
+    <thead><tr><th>Original finding</th><th>Resolution</th><th>Verification</th></tr></thead>
+    <tbody>
+      <tr><td>Density/font defaults</td><td>Added valid root fallbacks, persisted density initialization, and the installed Geist Sans family.</td><td>Computed body stack and compact density confirmed in-browser.</td></tr>
+      <tr><td>Mobile shell and media containment</td><td>Added an off-canvas rail, narrow topbar, viewport-safe pickers, contained video/canvas/SVG, and local table scrolling.</td><td>All routes measured at 390px with document and main widths equal to the viewport.</td></tr>
+      <tr><td>Keyboard and assistive semantics</td><td>Kept real links/buttons/radios as row actions, added focus-visible treatment, labeled inputs/actions, dialog/combobox semantics, route focus management, and keyboard support for custom review controls.</td><td>DOM contract scan across every route found no unnamed visible actions, unlabeled visible controls, missing image alternatives, duplicate IDs, or missing page headings.</td></tr>
+      <tr><td>Hierarchy and flow clarity</td><td>Refocused Overview, separated human titles from IDs, added evidence coverage and alliance summaries, operational job defaults/next steps, tracking readiness/output summaries, planner validation, heatmap values, settings anchors, calibration steps/use shortcuts, focused review mode, and collapsed resolved identity work.</td><td>Desktop and mobile visual inspection of the populated flows plus direct interaction checks.</td></tr>
+      <tr><td>Destructive actions and feedback</td><td>Moved destructive operations into danger zones/secondary menus, replaced native confirms with accessible dialogs, and made review update failures visible.</td><td>Static search confirms no native confirm/alert/prompt remains.</td></tr>
+      <tr><td>Directory scale</td><td>Added useful sorting/search and incremental 200-row “show more” controls.</td><td>Lint/build plus source and browser checks.</td></tr>
+      <tr><td>Calibration state mismatch</td><td>Keyed the stateful editor by resolved calibration/new route and initialized drafts from the resolved record once.</td><td>Existing/new route transitions and saved point/event display rechecked.</td></tr>
+    </tbody>
+  </table></div>
+
+  <h2>Scope &amp; method</h2>
+  <ul>
+    <li>Inspected every file under <code>src/</code>, all 21 declared route states, the command palette, global navigation, loading/empty/error states visible in code, and the shared picker/primitives/field systems.</li>
+    <li>Ran the populated local app at 1440×1000 and 390×844. Measured computed typography and overflow rather than relying only on source inspection.</li>
+    <li>Confirmed: body text computed to Times 16px; mobile content began at x=220 and received roughly 170px; review/job video regions exposed 1920px intrinsic width.</li>
+    <li>After implementation, ran <code>npm run build</code>, <code>npm run lint</code>, <code>git diff --check</code>, and the backend suite: 138 tests passed.</li>
+    <li>No data-changing UI actions were performed. A physical screen reader and real touch device remain follow-up validation, so this review does not claim formal WCAG conformance.</li>
+  </ul>
+
+  <h2>Highest-impact findings</h2>
+  <div class="tbl-scroll"><table class="data">
+    <thead><tr><th>Priority</th><th>Finding</th><th>Evidence</th><th>Recommendation</th></tr></thead>
+    <tbody>
+      <tr><td>P0</td><td>Density system never activates</td><td><code>styles.css</code> defines core variables only inside <code>[data-density]</code>; no source file sets that attribute. The body font declaration is invalid.</td><td>Set root fallbacks and a real density preference. Use <code>"Geist Sans"</code>, matching the installed font.</td></tr>
+      <tr><td>P0</td><td>Mobile shell is not responsive</td><td>The fixed rail stays 220px and <code>.work</code> keeps its desktop offset at 390px. There is no shell breakpoint.</td><td>Switch to off-canvas navigation below 768px; let work/topbar/main fill the viewport.</td></tr>
+      <tr><td>P0</td><td>Media escapes its panel</td><td>Review and job detail show 1920px media scroll widths on desktop and mobile.</td><td>Contain video, overlay SVG, canvas, and wrappers; preserve aspect ratio without intrinsic layout width.</td></tr>
+      <tr><td>P1</td><td>Primary row actions are mouse-only</td><td>Events, matches, teams, jobs, calibrations, home tables and several review controls use <code>onClick</code> on non-interactive elements.</td><td>Use real links/buttons for the row action and add a global <code>:focus-visible</code> system.</td></tr>
+      <tr><td>P1</td><td>Desktop tables have no narrow-screen strategy</td><td>Seven core directories overflow by 400–850px at mobile width.</td><td>Adopt a consistent mobile list/card or contained-table pattern with a sticky primary column.</td></tr>
+      <tr><td>P1</td><td>Identifiers dominate headings</td><td>Examples render as <code>TXDRIFIT…</code>, <code>2468Team Appreciate</code>, and <code>job_idfilename</code>.</td><td>Use an eyebrow for code/ID, a human title, and secondary metadata below.</td></tr>
+      <tr><td>P2</td><td>Overview repeats history instead of leading with the next task</td><td>Ready to track and Recent results repeat alliance rows; next-match content depends on prior setup and lacks visual priority.</td><td>Lead with next match and the clearest action; summarize history and pipeline health beneath it.</td></tr>
+      <tr><td>P2</td><td>Dangerous operations look too routine</td><td>Clear all data, Delete, Clean, and Remove unused share header/action rows with normal tasks.</td><td>Move destructive actions into a danger zone or overflow menu and use consistent scoped confirmations.</td></tr>
+    </tbody>
+  </table></div>
+
+  <h2>Flow-by-flow critique</h2>
+  <div class="tbl-scroll"><table class="data">
+    <thead><tr><th>Flow</th><th>What works</th><th>What I would change</th></tr></thead>
+    <tbody>
+      <tr><td>Global shell &amp; navigation</td><td>Clear split between scouting and pipeline work; counts help orient; command palette and real URLs are valuable.</td><td>Fix density/mobile first. On small screens show a compact route title, keep search accessible, and make the rail truly off-canvas. Reduce the topbar from breadcrumb + search + CTA to the two most relevant controls at narrow widths.</td></tr>
+      <tr><td>Command palette</td><td>Keyboard shortcut, grouped result types, and arrow-key selection are good pro-tool behavior.</td><td>Add explicit dialog semantics/labeling, visible focus, a “no results” recovery hint, and a clearer distinction between global navigation and entity search.</td></tr>
+      <tr><td>Overview</td><td>Good coverage of untracked matches, results, active jobs, and recent completions.</td><td>It reads like four reports. Make “your next match / next action” the hero, merge repeated match tables, and turn setup into a short progress checklist instead of a long prose block.</td></tr>
+      <tr><td>Match planner</td><td>Shareable query state, quick picks, manual teams, and phase-aware comparisons are excellent foundations.</td><td>Validate nonexistent/duplicate team numbers inline; keep red and blue entry visually parallel; show tracked-data coverage before rendering a mostly empty six-column board; end with a concise alliance-level comparison summary.</td></tr>
+      <tr><td>Events directory</td><td>Following/with-results/all is a sensible model and follow state is actionable.</td><td>Make search and filter controls wrap, add sort (date/status/name), and replace the seven-column mobile table with event rows/cards. Avoid making a tiny star the first control in every row.</td></tr>
+      <tr><td>Event detail: matches</td><td>Useful tracked/untracked/upcoming segmentation and a clear track shortcut.</td><td>Reduce the five-stat strip, demote Open on TBA/re-sync, and move Clear all data out of the primary header. Keep filter tabs sticky above the schedule.</td></tr>
+      <tr><td>Event detail: teams</td><td>Coverage bars answer “how much scouting data do we have?” quickly.</td><td>Sort by lowest coverage or team number and surface a direct “track missing matches” action; use a compact team list on mobile.</td></tr>
+      <tr><td>Event detail: calibrations</td><td>Reuses the calibration table consistently.</td><td>Explain which calibration is recommended for new jobs and whether it is verified; keep raw calibration ID secondary.</td></tr>
+      <tr><td>Matches directory</td><td>Team/match search, event filtering, and tracked-only mode match scouting tasks.</td><td>State the default sort, offer time/number/status sorting, preserve the event name on narrow layouts, and make the 200-row cap a real pagination/result-limit control.</td></tr>
+      <tr><td>Match review workspace</td><td>Best part of the product: synchronized video/field playback, configurable panels, identity tools, phase model, overlays, notes, and shareable panel state.</td><td>Contain media width, give the workspace a dedicated full-screen/mobile posture, reduce stacked chrome, and distinguish match time from video time more strongly. “Add panel” should show available/active panels and remember layout.</td></tr>
+      <tr><td>Teams directory</td><td>Fast number/name/city search and schedule/tracked coverage are useful.</td><td>Add sort/filter for tracked coverage and current event. Use team number + name as the mobile row; move location and counts to secondary lines.</td></tr>
+      <tr><td>Team detail</td><td>Record, history, heatmap, movement, and autos form a coherent scouting profile.</td><td>Separate “event results” from “tracking evidence”; the 34-match record can mislead when only one match is tracked. Show a conspicuous evidence-coverage statement and keep the heatmap phase control adjacent to the heatmap.</td></tr>
+      <tr><td>Team autos</td><td>Overlay versus per-match comparison is the right task model.</td><td>Expose loading progress and match count, make colors traceable to matches without relying on position alone, and provide a no-projection versus no-tracks explanation.</td></tr>
+      <tr><td>Track a match</td><td>Source → pairing → calibration → inference is logically ordered, with strong explanatory copy.</td><td>Use progressive readiness/validation, show what capabilities the selected configuration will produce, and summarize the queued job before submit. Segmented source options must wrap or become a step selector on mobile.</td></tr>
+      <tr><td>Tracking jobs</td><td>Status segmentation and compact progress communicate pipeline state well.</td><td>Make active/failed jobs the default operational view; add source/event search; use a mobile job list; surface quality/identity-review state, not only processing status.</td></tr>
+      <tr><td>Job detail</td><td>Video, log, configuration, tracks, retry/cancel/delete, and review links are complete.</td><td>Lead with outcome quality and next action. Put raw logs/configuration in secondary tabs/disclosures, truncate IDs/paths safely, and fix media width. Delete belongs in a danger menu.</td></tr>
+      <tr><td>Job video</td><td>Consistent with match review and preserves the same inspection tools.</td><td>Clarify when identities are generic red/blue versus assigned teams, and use the same contained/full-screen responsive rules as match review.</td></tr>
+      <tr><td>Identity review</td><td>Keyboard hints, progress counts, ranked clusters, crops, and explicit “can’t tell” are strong review design.</td><td>When all items are resolved, collapse the queue into a spot-check section. Make cluster rows keyboard-operable and keep confirmation controls sticky while reviewing.</td></tr>
+      <tr><td>Stream watchers</td><td>Empty state clearly explains the automation and offers the next action.</td><td>For populated rows, separate watcher health from current capture, show last heartbeat/error prominently, and confirm delete. Logs should expand from a real button rather than the whole row.</td></tr>
+      <tr><td>Calibrations directory</td><td>Points, fit error, created time, and verification state are the correct fields.</td><td>Prefer camera/event as the row title, explain verification, and offer “use for new job.” The raw ID can remain copyable metadata.</td></tr>
+      <tr><td>Calibration editor</td><td>The paired camera/field model, fit preview, crop mode, point table, and JSON export support a sophisticated task.</td><td>First fix the observed saved/list/editor state mismatch. Then make the workflow explicitly numbered: choose source → add ≥4 pairs → inspect errors → save/verify. Keep the selected pair and its residual visually linked in both canvases and table.</td></tr>
+      <tr><td>Heatmap explorer</td><td>Match scoping, phase filters, compare mode, shared peak logic, and semantic field summary are well considered.</td><td>Show numeric slider values, label their effect, avoid silently selecting a team without an explanation, and make normalization mode unmistakable in comparisons. Move phase controls into a wrapping toolbar.</td></tr>
+      <tr><td>Settings</td><td>Groups are sensible and save/test/sync feedback is specific.</td><td>Separate app preferences, integrations, inference, and storage into tabs or anchored sections. Keep API-key actions together, show unsaved state locally, and isolate storage deletion in a danger zone with custom confirmations.</td></tr>
+      <tr><td>Not found / loading / errors</td><td>Not-found, empty, note, toast, and retry patterns exist across the app.</td><td>Replace blank <code>return null</code> loading states with a consistent skeleton/status. Ensure toasts are announced and persistent errors remain in-context.</td></tr>
+    </tbody>
+  </table></div>
+
+  <h2>Accessibility audit</h2>
+  <div class="tbl-scroll"><table class="data">
+    <thead><tr><th>Severity</th><th>Barrier</th><th>WCAG 2.2</th><th>Remediation</th></tr></thead>
+    <tbody>
+      <tr><td>Critical</td><td>Mobile viewport leaves only ~170px for the app and hides/off-screens controls.</td><td>1.4.10 Reflow; 2.5.8 Target Size</td><td>Responsive shell and content patterns; test at 320 CSS px and 400% zoom.</td></tr>
+      <tr><td>Major</td><td>Clickable rows/divs are not keyboard-operable.</td><td>2.1.1 Keyboard; 4.1.2 Name, Role, Value</td><td>Use links/buttons or implement correct semantics and Enter/Space behavior.</td></tr>
+      <tr><td>Major</td><td>No global visible focus treatment; several custom controls suppress outlines.</td><td>2.4.7 Focus Visible; 2.4.11 Focus Not Obscured</td><td>Add high-contrast <code>:focus-visible</code> styles across links, buttons, inputs, rows, tabs, and panel controls.</td></tr>
+      <tr><td>Major</td><td>Desktop-width tables and media require two-dimensional scrolling.</td><td>1.4.10 Reflow</td><td>Use contained horizontal regions or alternate narrow layouts; never make the whole page pan horizontally.</td></tr>
+      <tr><td>Major</td><td>Command palette overlay is visually modal but lacks explicit dialog labeling in the inspected markup.</td><td>1.3.1 Info and Relationships; 4.1.2</td><td>Use <code>role="dialog"</code>, <code>aria-modal="true"</code>, an accessible name, and verified focus trap/restore.</td></tr>
+      <tr><td>Minor</td><td>Heatmap resolution/intensity sliders lack visible values and explicit accessible naming in their immediate markup.</td><td>1.3.1; 3.3.2 Labels or Instructions</td><td>Associate labels, output values, and helper text with each range.</td></tr>
+      <tr><td>Minor</td><td>Status and alliance meaning often relies heavily on color and tiny dots.</td><td>1.4.1 Use of Color</td><td>Keep text labels, add icons/patterns where dense, and verify red/blue/gray contrast in both themes.</td></tr>
+      <tr><td>Minor</td><td>Text commonly uses 10–11.5px muted styles; current broken density makes actual behavior inconsistent.</td><td>1.4.3 Contrast; 1.4.4 Resize Text</td><td>Restore density, then measure contrast and zoom behavior; reserve the smallest text for nonessential metadata.</td></tr>
+    </tbody>
+  </table></div>
+
+  <h2>File-by-file coverage</h2>
+  <div class="tbl-scroll"><table class="data">
+    <thead><tr><th>File</th><th>Assessment</th></tr></thead>
+    <tbody>
+      <tr><td>src/App.jsx</td><td>Strong route/shell structure and focus-restoration intent; needs mobile shell CSS, modal semantics verification, and shorter responsive topbar/breadcrumb behavior.</td></tr>
+      <tr><td>src/api.js</td><td>No material visual concern. Uniform error extraction supports better UI; preserve server context without exposing sensitive details.</td></tr>
+      <tr><td>src/appearance.js</td><td>Theme persistence works, but this is the natural place to initialize/validate density if density is a real preference.</td></tr>
+      <tr><td>src/field.jsx</td><td>Good semantic image summary and reusable geometry. Ensure field labels and heatmaps remain legible without color alone.</td></tr>
+      <tr><td>src/icons.jsx</td><td>Compact shared icon set. Decorative icons should stay hidden from assistive tech; icon-only buttons need names at call sites.</td></tr>
+      <tr><td>src/main.jsx</td><td>Font files are imported correctly, but CSS requests <code>Geist</code> instead of the installed <code>Geist Sans</code>; initialize global appearance before first paint to avoid fallback flash.</td></tr>
+      <tr><td>src/picker.jsx</td><td>Thoughtful keyboard/search behavior. The hard 340px popover width/positioning is unsafe on narrow screens; add responsive width and combobox semantics/focus testing.</td></tr>
+      <tr><td>src/primitives.jsx</td><td>Good reuse of status, tabs, segmented controls, empty states, and sections. Add orientation/keyboard behavior to segmented controls where appropriate and ensure status is not color-only.</td></tr>
+      <tr><td>src/router.jsx</td><td>Real anchors and query-state routing are a UX strength. After navigation, consider predictable main-heading focus for keyboard/screen-reader users.</td></tr>
+      <tr><td>src/store.jsx</td><td>No direct visual concern; clear normalized state enables consistent labels. Expose data-quality/coverage states so UI can distinguish detections, tracks, projection, and verified identity.</td></tr>
+      <tr><td>src/styles.css</td><td>Primary source of the two global blockers: conditional density variables without a default and no mobile shell breakpoint. Also lacks a global focus-visible system and media containment.</td></tr>
+      <tr><td>src/team.js</td><td>Browser-local team preference is a useful personalization primitive; settings and overview should clarify that it is device-local.</td></tr>
+      <tr><td>src/util.js</td><td>No material UI concern. Formatting helpers should continue to avoid exposing long paths/IDs as primary labels.</td></tr>
+      <tr><td>src/views/home.jsx</td><td>Comprehensive but repetitive. Prioritize next match/setup and reduce duplicate match history.</td></tr>
+      <tr><td>src/views/events.jsx</td><td>Strong follow/sync model; header actions and desktop tables need hierarchy, keyboard, and responsive work.</td></tr>
+      <tr><td>src/views/matches.jsx</td><td>Useful filters and score band; add sorting/pagination and mobile rows.</td></tr>
+      <tr><td>src/views/review.jsx</td><td>Highly capable core workflow; contain media, simplify chrome, strengthen time semantics and keyboard interaction.</td></tr>
+      <tr><td>src/views/teams.jsx</td><td>Coherent directory/profile/autos flows; clarify evidence coverage and responsive data presentation.</td></tr>
+      <tr><td>src/views/heatmap.jsx</td><td>Good analytical model; expose slider values/default selection and comparison normalization.</td></tr>
+      <tr><td>src/views/plan.jsx</td><td>Strong shareable workflow; add team validation, evidence readiness, and alliance summary.</td></tr>
+      <tr><td>src/views/track.jsx</td><td>Correct conceptual sequence; add progressive validation/outcome preview and responsive source/calibration controls.</td></tr>
+      <tr><td>src/views/jobs.jsx</td><td>Operationally complete; prioritize quality and next action over raw IDs/logs/configuration.</td></tr>
+      <tr><td>src/views/identityReview.jsx</td><td>Strong focused review mechanics; improve resolved-state compression, sticky actions, and row keyboard support.</td></tr>
+      <tr><td>src/views/watchers.jsx</td><td>Excellent empty state; populated table needs health-first hierarchy, explicit log buttons, and delete confirmation.</td></tr>
+      <tr><td>src/views/calibration.jsx</td><td>Powerful editor; fix state inconsistency first, then make the point-fit-save sequence explicit and responsive.</td></tr>
+      <tr><td>src/views/settings.jsx</td><td>Complete but long. Group into navigable sections and isolate destructive storage actions.</td></tr>
+    </tbody>
+  </table></div>
+
+  <h2>Recommended order</h2>
+  <ol>
+    <li><strong>Foundation (P0):</strong> restore default density/typography, add the mobile shell breakpoint, contain video/overlay dimensions, and add regression screenshots at 1440, 768, 390, and 320px.</li>
+    <li><strong>Inclusive interaction (P1):</strong> replace mouse-only rows, add focus-visible styling, finish dialog/combobox semantics, and create one reusable responsive data-list pattern.</li>
+    <li><strong>Task hierarchy (P1/P2):</strong> redesign only the headers and first screenful of Overview, Event detail, Job detail, and Settings; demote IDs and dangerous actions.</li>
+    <li><strong>Advanced workflows (P2):</strong> improve planner validation, tracking readiness summary, review full-screen/mobile posture, identity resolved state, calibration sequencing, and heatmap control feedback.</li>
+    <li><strong>Scale and polish (P2):</strong> sorting/pagination, sticky filters/headers, contrast measurement, screen-reader testing, real touch-device testing, and copy consistency.</li>
+  </ol>
+
+  <h2>Acceptance criteria for the first pass</h2>
+  <ul>
+    <li>Body and controls compute to the intended Geist Sans/Geist Mono stack with a valid compact or comfortable density.</li>
+    <li>At 320–390px, navigation is off-canvas by default, main content uses the full viewport, and no route causes document-level horizontal scrolling.</li>
+    <li>Video, overlays, field canvases, and logs remain within their panels at every tested breakpoint.</li>
+    <li>Every primary action is reachable and visibly focused by keyboard alone; rows no longer depend on mouse click handlers.</li>
+    <li>Overview exposes one obvious next action; event/job headers have at most one primary action and no always-visible destructive action.</li>
+    <li>Tables used on mobile either scroll inside a labeled region with a visible affordance or transform into a compact list.</li>
+  </ul>
+
+  <h2>Review against the original request</h2>
+  <div class="tbl-scroll"><table class="data">
+    <thead><tr><th>Original requirement</th><th>Coverage</th></tr></thead>
+    <tbody>
+      <tr><td>“Critique the UI”</td><td>Verdict, confirmed defects, subjective hierarchy/taste critique, accessibility, responsive behavior, and prioritized recommendations are separated.</td></tr>
+      <tr><td>“Every single file/flow”</td><td>All <code>src</code> files are listed above; every declared route plus global shell, command palette, loading/error/not-found states is covered.</td></tr>
+      <tr><td>“Find stuff you don’t like”</td><td>The review is direct about blockers, dense/repetitive areas, raw-ID hierarchy, dangerous-action placement, and advanced-flow friction while preserving what already works.</td></tr>
+      <tr><td>“Recommend changes”</td><td>Each finding includes a concrete remediation and the work is sequenced into P0–P2 phases with acceptance criteria.</td></tr>
+      <tr><td>“Review your work and ensure it aligns”</td><td>The implementation-resolution table maps the changes back to the original findings. Every declared route was then rechecked at desktop and mobile widths, followed by static accessibility contracts, lint, production build, diff validation, backend tests, and an independent read-only review.</td></tr>
+    </tbody>
+  </table></div>
+
+  <h2>Limitations</h2>
+  <ul>
+    <li>Claude Code subscription access was disabled in this environment. An independent read-only Codex subagent review was used instead; its initial request-changes findings were corrected and its final spot-check approved the implementation.</li>
+    <li>No screen reader, high-contrast mode, reduced-motion mode, or physical phone was used. Those remain necessary before making WCAG conformance claims.</li>
+    <li>The local dataset had two completed jobs, one calibration, two followed events, no watchers, and sparse projected data; populated watcher and multi-match heatmap behavior was therefore assessed primarily from code.</li>
+  </ul>
+</article>
+</main>
+</body>
+</html>

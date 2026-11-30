@@ -37,3 +37,6 @@ data
 
 # Model weights not meant for the repo (best.onnx is tracked deliberately)
 *.pth
+
+# Local agent scratch, benchmarks, and screenshots
+work/

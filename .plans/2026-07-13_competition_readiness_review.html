@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- TheLab metadata (read by the `lab` CLI on publish; do not remove).
+     thelab:plan is the STABLE plan id — re-publishing this file updates the same
+     plan (bumping its version) even if the title changes. -->
+<meta name="thelab:project" content="frc-strategy-scout">
+<meta name="thelab:title" content="competition readiness review">
+<meta name="thelab:plan" content="competition-readiness-review">
+<meta name="thelab:kind" content="review">
+<meta name="thelab:status" content="done">
+<meta name="thelab:tags" content="competition,watchbot">
+<!-- Optional: issue numbers this plan closes on ship, e.g. content="3,7". They
+     auto-close when the plan is marked done (`lab done … --commit`). -->
+<meta name="thelab:addresses" content="">
+<meta name="thelab:version" content="1">
+<meta name="thelab:hosted-url" content="https://thelab.wilsonzach.com/project/frc-strategy-scout/review/competition-readiness-review">
+<title>competition readiness review</title>
+<style>
+  /* Self-contained. Mirrors The Lab reader so the local file looks like the hosted
+     one. This block is NOT published: the hosted view uses The Lab's own reader
+     stylesheet, and only the article content below is published. */
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+    background: #0a0a0a; color: #a1a1a1;
+    font-size: 15px; line-height: 1.7; letter-spacing: -0.006em;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 820px; margin: 0 auto; padding: 40px 24px 96px; }
+  a { color: #4e9bfa; text-decoration: none; } a:hover { text-decoration: underline; }
+  img { max-width: 100%; height: auto; }
+  h1 { font-size: 30px; font-weight: 600; letter-spacing: -0.025em; line-height: 1.2; color: #ededed; margin-bottom: 8px; }
+  h2 { font-size: 17px; font-weight: 600; letter-spacing: -0.015em; color: #ededed; margin: 56px 0 16px; padding-top: 24px; border-top: 1px solid #222; }
+  h3 { font-size: 14px; font-weight: 600; color: #ededed; margin: 32px 0 12px; }
+  p { margin: 0 0 12px; } strong { color: #ededed; font-weight: 600; }
+  ul, ol { margin: 0 0 12px 22px; } li { margin: 4px 0; }
+  .lede { color: #ededed; font-size: 16px; margin: 4px 0 8px; }
+  code { font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace; }
+  pre.code { background: #0d0d0d; border: 1px solid #222; border-radius: 6px; padding: 16px 20px; overflow-x: auto; font-size: 12.5px; line-height: 1.65; color: #a1a1a1; tab-size: 2; margin: 16px 0; }
+  .callout { border: 1px solid #222; border-left: 2px solid #4e9bfa; border-radius: 0 6px 6px 0; padding: 14px 20px; margin: 20px 0; font-size: 13.5px; color: #a1a1a1; }
+  .callout strong { color: #ededed; }
+  figure { margin: 16px 0; } figcaption { font-size: 12px; color: #6b6b6b; padding-top: 8px; font-family: ui-monospace, Menlo, monospace; }
+  .fig-scroll { overflow-x: auto; border: 1px solid #222; border-radius: 6px; }
+  .fig-scroll svg { display: block; width: 100%; height: auto; }
+  .tbl-scroll { overflow-x: auto; }
+  table.data { width: 100%; border-collapse: collapse; font-size: 13.5px; margin: 12px 0; }
+  table.data th { text-align: left; font-size: 11px; font-weight: 500; text-transform: uppercase; letter-spacing: 0.07em; color: #6b6b6b; padding: 10px 14px; border-bottom: 1px solid #222; }
+  table.data td { padding: 10px 14px; border-bottom: 1px solid #222; color: #a1a1a1; vertical-align: top; }
+  table.data tr:last-child td { border-bottom: 0; }
+  table.data td:first-child { color: #ededed; white-space: nowrap; }
+  .plan-links { margin: 16px 0 8px; }
+  .plan-links table.data td:first-child { font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em; color: #6b6b6b; width: 90px; }
+  .plan-links table.data td:nth-child(2) { color: #ededed; font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; word-break: break-all; }
+  .status { display: inline-flex; align-items: center; gap: 7px; }
+  .status::before { content: ""; width: 7px; height: 7px; border-radius: 50%; }
+  .st-draft::before { border: 1px solid #6b6b6b; }
+  .st-active::before { background: #4e9bfa; }
+  .st-done::before { background: #ededed; }
+  .st-archived::before { background: #333; }
+</style>
+</head>
+<body>
+<main class="wrap">
+<article>
+  <h1>Competition readiness review</h1>
+
+  <!-- Plan meta: local-file chrome only — `lab publish` strips this whole section
+       from the published body (The Lab renders its own header + metadata rail). The
+       CLI fills the Version cell on publish (v1, v2, …). -->
+  <section class="plan-links">
+    <div class="tbl-scroll"><table class="data">
+      <tr><td>Project</td><td>frc-strategy-scout</td></tr>
+      <tr><td>Version</td><td id="thelab-version">v1</td></tr>
+      <tr><td>Status</td><td><span class="status st-done">done</span> · 2026-07-13</td></tr>
+    </table></div>
+  </section>
+
+  <p class="lede">Ready for a venue-stream trial: automated match capture now uses an official-start signal with a motion fallback, survives routine stream and process failures, and has been exercised with the production model on real 2026 event footage.</p>
+
+  <h2>Verdict</h2>
+  <p><strong>No software blocker remains in the tested path.</strong> The original watcher treated four visible robots as match start, which could capture field setup, shift auto and teleop timing, split a match on one failed read, and crash when production inference called the ONNX adapter. Those failures now have regression coverage and the real-video smoke test completes one non-empty recording and one finalized job.</p>
+  <div class="callout"><strong>Competition gate:</strong> run one practice-match trial against the exact venue feed and saved calibration before leaving the watcher unattended. Broadcast overlays and camera crops vary by event, so repository tests cannot certify the venue signal itself.</div>
+
+  <h2>Implemented behavior</h2>
+  <div class="tbl-scroll"><table class="data">
+    <thead><tr><th>Area</th><th>Current behavior</th><th>Why it matters</th></tr></thead>
+    <tbody>
+      <tr><td>Start</td><td>Staged robots arm the watcher; three official scoreboard-icon samples start capture. Fixed feeds can explicitly enable a two-sample multi-robot motion fallback.</td><td>Static robots and broadcast camera motion do not look like match play by default.</td></tr>
+      <tr><td>Stop</td><td>Quiet detection is suppressed until 150 seconds and requires fresh inference; 185 seconds is the hard cap, followed by a 60-second cooldown.</td><td>Mid-match cutaways do not end a capture and post-match field shots do not immediately create duplicates.</td></tr>
+      <tr><td>Reconnect</td><td>Reads retry with capped backoff until stopped; logical time remains monotonic, changed resolutions are normalized, and changed FPS is resampled to the writer cadence.</td><td>Network outages no longer disable an enabled watcher or distort post-reconnect playback.</td></tr>
+      <tr><td>Lifecycle</td><td>Stream reads are bounded, stop waits for the runner, delete refuses while stopping, and enabled watchers resume after restart.</td><td>Operators receive truthful state and unattended watchers recover from backend restarts.</td></tr>
+      <tr><td>Results</td><td>Refinement reruns official-bound detection; failed refinement preserves live results atomically.</td><td>Final phase timing uses the official match window when the broadcast signal is present.</td></tr>
+      <tr><td>Pairing</td><td>Predicted TBA time is preferred; played and already-captured matches are excluded.</td><td>Delays and reconnects are less likely to attach footage to the wrong teams.</td></tr>
+    </tbody>
+  </table></div>
+
+  <h2>Verification</h2>
+  <ul>
+    <li><code>.venv/bin/python -m pytest -q</code> — 154 passed.</li>
+    <li><code>.venv/bin/python -m ruff check server tests</code>, Python compile, and <code>pip check</code> — passed.</li>
+    <li><code>npm run lint</code>, <code>npm run build</code>, and <code>npm audit --audit-level=high</code> — passed with zero reported vulnerabilities.</li>
+    <li>Production-model smoke test on <code>2026txdri_f1m1.mp4</code> — official icon detected, one non-empty MP4 written, one job finalized complete.</li>
+    <li>Official-bound detector checked against two local 2026 event videos at different resolutions — both detected.</li>
+    <li>Isolated FastAPI health/CRUD and Vite proxy startup, ONNX model load, OpenCV FFmpeg/MP4 writing, yt-dlp, ffmpeg, and available disk space — passed.</li>
+    <li>Two independent read-only reviews approved the final lifecycle, migration, API/UI-state, reconnect, and cadence behavior.</li>
+  </ul>
+
+  <h2>Event-day checks</h2>
+  <div class="tbl-scroll"><table class="data">
+    <thead><tr><th>Check</th><th>Pass condition</th><th>If it fails</th></tr></thead>
+    <tbody>
+      <tr><td>Venue feed</td><td>Watcher reaches <code>watching</code>; logs show the stream FPS with no persisted error.</td><td>Use the direct HLS/RTSP URL when available and inspect the retained error text.</td></tr>
+      <tr><td>Calibration crop</td><td>The section of interest includes the full field; the official scoreboard icon remains outside the crop and is still scanned.</td><td>Re-save the event calibration before the first scored match.</td></tr>
+      <tr><td>Practice start</td><td>One job starts at the official icon or first sustained robot motion, not while robots sit staged.</td><td>Keep the broadcast feed with the standard top-center FIRST scoreboard; otherwise verify the fixed-camera motion fallback.</td></tr>
+      <tr><td>Practice stop</td><td>The same job remains active through cutaways and completes once near match end.</td><td>Review watcher logs and keep the 185-second safety cap; do not shorten the 150-second quiet guard.</td></tr>
+      <tr><td>Restart</td><td>Restarting the backend returns an enabled watcher to <code>connecting</code>, then <code>watching</code>.</td><td>Press Stop to clear persisted enablement, correct the stream, then Watch.</td></tr>
+    </tbody>
+  </table></div>
+
+  <h2>Residual risk</h2>
+  <p>No automated test can reproduce the event venue's exact encoder, overlay placement, packet loss, or camera framing. The watcher now fails visibly and preserves captures through the tested failure modes, but the one-practice-match venue trial remains the final go/no-go check.</p>
+</article>
+</main>
+</body>
+</html>
